@@ -21,7 +21,7 @@ constexpr int kOutKSplit = 8;  // out_proj [hidden][val_w]: its k split
 
 // LIB: the device library the instance is compiled into (0: its own file's, 1: the 128-GRF gdn_core_v2.cpp). A kernel
 // name in two device images is ambiguous: the runtime runs one of them
-template <int VR, bool SWISH, int NR, int NP, int ABI, int KM, bool TREE, int LIB>
+template <int VR, bool SWISH, int NR, int NP, int ABI, int KM, bool TREE, int LIB, bool CHUNK>
 class GdnCoreK;
 
 template <int N>
@@ -79,9 +79,15 @@ inline esimd::simd<float, VR> conv4(esimd::simd<float, VR * kGdnTaps> wt, const 
   return esimd::simd<float, VR>(__builtin_elementwise_fma(w3.data(), u.data(), r.data()));
 }
 
-template <int VR, bool SWISH, int NR, int NP, int ABI, int KM, bool TREE = false, int LIB = 0>
+// CHUNK (the 8-row tree instance): call `chunk` (0, 1, 2) of a segment of up to 2 KM rows with up to 2 KM
+// replayed rows. Per (value head, segment) from its accept word A: A <= KM: call 0 replays [0, A) and runs new rows
+// [0, KM), call 1 new rows [KM, rows); A > KM: call 0 replays [0, KM) (its window into wmid), call 1 replays [KM, A) (from
+// wmid) and runs new rows [0, KM), call 2 new rows [KM, rows). Rows are global in the tree word, the aux bits, tree_S, the
+// logs and core_out; a call past new row 0 restores its first row's parent from tree_S (the call with rows [0, KM) saves
+// every parent of a later row); a tap before the call's rows reads the step's projections. Same values, same bits.
+template <int VR, bool SWISH, int NR, int NP, int ABI, int KM, bool TREE = false, int LIB = 0, bool CHUNK = false>
 sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, const GdnWeights &w, const GdnState &st, int parity, const float *ystep,
-                 bf16 *core_out) {
+                 bf16 *core_out, int chunk = 0, bf16 *wmid = nullptr) {
   constexpr int kItems = kD / VR;
   constexpr int kM = KM, kTMax = 2 * KM;  // rows per segment this instance stages (4, or 8)
   constexpr int kAbW = 16;  // k elements per a / b load
@@ -112,7 +118,7 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
   const int seg_code = st.seg_rows;  // seg_het = unequal segments (records give each one's rows)
   const bf16 *conv = w.conv, *alog = w.a_log, *dtb = w.dt_bias, *nw = w.norm, *wa = w.a, *wb = w.b;
   float *treeS = st.tree_S;
-  return q.parallel_for<GdnCoreK<VR, SWISH, NR, NP, ABI, KM, TREE, LIB>>(
+  return q.parallel_for<GdnCoreK<VR, SWISH, NR, NP, ABI, KM, TREE, LIB, CHUNK>>(
       sycl::nd_range<2>({static_cast<size_t>(nseg), static_cast<size_t>(vh) * kItems}, {1, kItems}), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
         esimd::slm_init<kSlm>();
         // a (segment, value head) grid: the ids come from the launch, not from a division by the run-time head count in every item
@@ -127,7 +133,23 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
         const size_t slot = segm ? static_cast<size_t>(sgr[kSegSlot]) : 0;
         // the tree word and the previous step's accepted-row mask (0 / 0: a chain)
         const uint64_t tw = TREE ? rec_word(sgr, kSegTree, kSegTreeHi) : 0ull, pmask = TREE ? rec_word(sgr, kSegPath, kSegPathHi) : 0ull;
-        auto prow = [&](int r) SYCL_ESIMD_FUNCTION { return TREE ? path_row(pmask, r) : r; };
+        int ra = 0, rn = 0, na = 0, nn = 0, Afull = 0;
+        const int sfull = srows;
+        if constexpr (CHUNK) {
+          Afull = acc0 < 0 ? 0 : (acc0 > 2 * kM ? 2 * kM : acc0);
+          if (Afull <= kM) {
+            if (chunk == 0) rn = Afull, nn = sfull < kM ? sfull : kM;
+            else if (chunk == 1) na = kM, nn = sfull - kM;
+          } else {
+            if (chunk == 0) rn = kM;
+            else if (chunk == 1) ra = kM, rn = Afull - kM, nn = sfull < kM ? sfull : kM;
+            else na = kM, nn = sfull - kM;
+          }
+          if (nn < 0) nn = 0;
+          if (chunk > 0 && rn == 0 && nn == 0) return;
+          srows = nn;
+        }
+        auto prow = [&](int r) SYCL_ESIMD_FUNCTION { return TREE ? path_row(pmask, ra + r) : r; };
         const float *ycur = yst + static_cast<size_t>(r0) * ldy;
         const float *yprev = (par ? y0 : y1) + slot * sY;
         float *ylog = (par ? y1 : y0) + slot * sY;  // this step's rows, for the sequence's next step
@@ -135,8 +157,15 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
         float *abcur = (par ? ab1 : ab0) + slot * sA;
         const bf16 *winR = (par ? wn0 : wn1) + slot * sW;
         bf16 *winW = (par ? wn1 : wn0) + slot * sW;
+        if constexpr (CHUNK) {
+          if (chunk > 0) winR = Afull > kM && chunk == 1 ? wmid + slot * sW : winW;
+          if (chunk == 0 && Afull > kM) winW = wmid + slot * sW;
+        }
         // a current row j of the segment (rows past it repeat its last row: finite, never kept)
-        auto crow = [&](int j) SYCL_ESIMD_FUNCTION { return static_cast<size_t>(j < srows ? j : srows - 1); };
+        auto crow = [&](int j) SYCL_ESIMD_FUNCTION {
+          if constexpr (CHUNK) return static_cast<size_t>(na + j < sfull ? na + j : sfull - 1);
+          return static_cast<size_t>(j < srows ? j : srows - 1);
+        };
 
         // ---- 0: every global load ----
         float *Sp = S + slot * sS + (static_cast<size_t>(hv) * kD + i * VR) * kD;
@@ -234,16 +263,17 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
           for (int j = 0; j < 2 * kM; ++j) part[j] = esimd::reduce<float>(acc[j], std::plus<>());
           esimd::slm_block_store<float, 2 * kM>(slm_off(kAbBase + i * 2 * kM), part);
         }
-        const int A = acc0 < 0 ? 0 : (acc0 > kM ? kM : acc0);
+        const int A = CHUNK ? rn : (acc0 < 0 ? 0 : (acc0 > kM ? kM : acc0));
         const int T = A + srows;
-        const int last = commit_new ? T - 1 : A - 1;  // the row after which S and the window are committed (-1: before any)
+        // CHUNK: a committing 1-row step commits after its row in the call that holds it (T = rn + nn there)
+        const int last = CHUNK ? (commit_new ? T - 1 : rn - 1) : (commit_new ? T - 1 : A - 1);  // the row after which S and the window are committed (-1: before any)
 
         // TREE: each current row's parent, grandparent and great-grandparent (-1 / -2 / -3: the window entries)
         int te1[kM], te2[kM], te3[kM];
         if constexpr (TREE) {
 #pragma unroll
           for (int j = 0; j < kM; ++j) {
-            te1[j] = tree_parent(tw, j);
+            te1[j] = tree_parent(tw, CHUNK ? na + j : j);
             te2[j] = te1[j] >= 0 ? tree_parent(tw, te1[j]) : te1[j] - 1;
             te3[j] = te2[j] >= 0 ? tree_parent(tw, te2[j]) : te2[j] - 1;
           }
@@ -258,8 +288,8 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
             esimd::block_store<bf16, VR>(winW + CC + ch0[G], esimd::simd<bf16, VR>(w1));
             esimd::block_store<bf16, VR>(winW + 2 * CC + ch0[G], esimd::simd<bf16, VR>(w2));
           };
-          if (last < 0 && owner) commit();
-          const bool tconv = TREE && (tw & kTreeFlag);  // a chain record runs the chain loop over every row
+          if (last < 0 && owner && (!CHUNK || chunk == 0)) commit();
+          const bool tconv = TREE && (CHUNK || (tw & kTreeFlag));  // a chain record runs the chain loop over every row
           for (int t = 0; t < (tconv ? A : T); ++t) {
             const int sr = t < A ? t : kM + t - A;
             const esimd::simd<float, VR> u = round_bf16<VR>(esimd::slm_block_load<float, VR>(slm_off((sr * 3 + G) * kD + i * VR)));
@@ -279,7 +309,8 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
             const esimd::simd<float, VR> c0 = w0, c1 = w1, c2 = w2;
             auto tap = [&](int e) SYCL_ESIMD_FUNCTION {
               esimd::simd<float, VR> v;
-              if (e >= 0) v = round_bf16<VR>(esimd::slm_block_load<float, VR>(slm_off(((kM + e) * 3 + G) * kD + i * VR)));
+              if (CHUNK && e >= 0 && e < na) v = round_bf16<VR>(esimd::block_load<float, VR>(ycur + static_cast<size_t>(e) * ldy + ch0[G]));
+              else if (e >= 0) v = round_bf16<VR>(esimd::slm_block_load<float, VR>(slm_off(((kM + e - (CHUNK ? na : 0)) * 3 + G) * kD + i * VR)));
               else v = e == -1 ? c2 : e == -2 ? c1 : c0;
               return v;
             };
@@ -333,8 +364,8 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
         if (i == 0) {
 #pragma unroll
           for (int r = 0; r < kM; ++r) {
-            abcur[static_cast<size_t>(r) * ldab + hv] = abn[r];
-            abcur[static_cast<size_t>(r) * ldab + vh + hv] = abn[kM + r];
+            abcur[static_cast<size_t>(CHUNK ? na + r : r) * ldab + hv] = abn[r];
+            abcur[static_cast<size_t>(CHUNK ? na + r : r) * ldab + vh + hv] = abn[kM + r];
           }
         }
         esimd::simd<float, kTMax> av(0.f), bv(0.f);
@@ -356,6 +387,14 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
         // TREE: row j's saved state (a branch row: a later row is its child) in tree_S, per (step row, head)
         auto tree_slot = [&](int j) SYCL_ESIMD_FUNCTION { return treeS + ((static_cast<size_t>(r0 + j) * vh + hv) * kD + i * VR) * kD; };
         const uint64_t aux = TREE ? rec_word(sgr, kSegTreeAux, kSegTreeAux2) : 0ull;  // side / save / restore rows (rows.hpp)
+        uint32_t xsave = 0;  // CHUNK, the call with new rows [0, KM): the parents of later calls' rows
+        if constexpr (CHUNK) {
+          if (na == 0)
+            for (int k = kM; k < sfull; ++k) {
+              const int p = tree_parent(tw, k);
+              if (p >= 0 && p < kM) xsave |= 1u << p;
+            }
+        }
         esimd::simd<float, TREE ? VR * kD : 16> Shold;  // the holder's state around a side leaf
         const bool save_reg = kSaveSlm && ((aux >> 48) & 1u);  // a tree's only saved state: in SLM (kSaveBase)
         for (int t = 0; t < T; ++t) {
@@ -363,17 +402,17 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
           if constexpr (TREE) {
             if (t >= A) {
               const int j = t - A;
-              if ((aux >> (32 + j)) & 1u) {  // the parent's saved state back
+              if (((aux >> (32 + (CHUNK ? na + j : j))) & 1u) || (CHUNK && na > 0 && j == 0)) {  // the parent's saved state back
                 if (save_reg) {
 #pragma unroll
                   for (int jj = 0; jj < VR; ++jj) Sb.template select<kD, 1>(jj * kD) = esimd::slm_block_load<float, kD>(slm_off(kSaveBase + (i * VR + jj) * kD));
                 } else {
-                  const float *src = tree_slot(tree_parent(tw, j));
+                  const float *src = tree_slot(tree_parent(tw, CHUNK ? na + j : j));
 #pragma unroll
                   for (int jj = 0; jj < VR; ++jj) Sb.template select<kD, 1>(jj * kD) = esimd::block_load<float, kD>(src + jj * kD);
                 }
               }
-              side = (aux >> j) & 1u;
+              side = (aux >> (CHUNK ? na + j : j)) & 1u;
             }
           }
           const esimd::simd<float, kD> kr = esimd::slm_block_load<float, kD>(slm_off(kConvBase + (t * 3 + 1) * kD));
@@ -421,13 +460,13 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
             if (side) Sb = Shold;
           }
           if constexpr (TREE) {
-            if (t >= A && ((aux >> (16 + t - A)) & 1u)) {  // a later in-place row's parent: its state for it
+            if (t >= A && (((aux >> (16 + (CHUNK ? na : 0) + t - A)) & 1u) || (CHUNK && ((xsave >> (t - A)) & 1u)))) {  // a later in-place row's parent: its state for it
               const int j = t - A;
               if (save_reg) {
 #pragma unroll
                 for (int jj = 0; jj < VR; ++jj) esimd::slm_block_store<float, kD>(slm_off(kSaveBase + (i * VR + jj) * kD), Sb.template select<kD, 1>(jj * kD));
               } else {
-                float *dst = tree_slot(j);
+                float *dst = tree_slot(CHUNK ? na + j : j);
 #pragma unroll
                 for (int jj = 0; jj < VR; ++jj) esimd::block_store<float, kD>(dst + jj * kD, Sb.template select<kD, 1>(jj * kD));
               }
@@ -447,7 +486,7 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
           esimd::simd<float, VR> gate = sigmoid_v<VR>(zb);
           if constexpr (SWISH) gate = zb * gate;  // silu(z) = z sigmoid(z)
           const esimd::simd<float, VR> y = om * rr * wn * gate;
-          esimd::block_store<bf16, VR>(core_out + static_cast<size_t>(r0 + r) * VW + hv * kD + i * VR, esimd::simd<bf16, VR>(y));
+          esimd::block_store<bf16, VR>(core_out + static_cast<size_t>(r0 + (CHUNK ? na : 0) + r) * VW + hv * kD + i * VR, esimd::simd<bf16, VR>(y));
         }
         // ---- 5: several sequences: this step's q | k | v rows into the slot's log (from the SLM stage;
         // last, so no store waits on a load) ----
@@ -456,7 +495,7 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
           for (int G = 0; G < 3; ++G) {
             if (!(G == 2 || hv % rep == 0)) continue;  // q / k: the first value head of each key head keeps them
             for (int r = 0; r < srows; ++r)
-              esimd::block_store<float, VR>(ylog + static_cast<size_t>(r) * ldy + ch0[G],
+              esimd::block_store<float, VR>(ylog + static_cast<size_t>(CHUNK ? na + r : r) * ldy + ch0[G],
                                             esimd::slm_block_load<float, VR>(slm_off(((kM + r) * 3 + G) * kD + i * VR)));
           }
         }
@@ -493,6 +532,10 @@ sycl::event core_launch_km(sycl::queue &q, const GdnShape &s, int rows, const bf
                    const float *ystep, bf16 *core_out);
 XEN_GDN_V2_DECL(core_launch8_v2)
 XEN_GDN_V2_DECL(core_launch8_tree_v2)
+// a 9-16-row segment / replay past 8 rows as calls of the 8-row tree core (CHUNK), 128-GRF library
+template <bool SWISH>
+sycl::event core_launch_chunk16(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, const GdnWeights &w, const GdnState &st, int parity,
+                                const float *ystep, bf16 *core_out);
 #undef XEN_GDN_V2_DECL
 // The 8-row instances (gdn_core8.cpp, 256 GRF).
 template <bool SWISH>
