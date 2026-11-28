@@ -1332,13 +1332,381 @@ void test_tree8(xenithium::Fabric &f, const Model &m, const char *tag, bool flag
   free_card(f, d);
 }
 
+// XEN_GDN_HYB16: the 9-16-row paths against each other, bit for bit, on the same steps: the 16-row tree core (the default,
+// XL library), CHUNK16 (every such step as calls of the 8-row tree core) and HYB16 (CHUNK16 where it is faster). One sequence:
+// chains and trees of 9-16 rows after replays of 0-16 rows (2 and 3 stages), partial accepts and a rollback to the root,
+// 1-row commits after replays past 8 rows and after 9; then two sequences of 16 rows (records on slots 0 / 1) and their
+// 1-row commits. Per step: out and y of every row, then S of both slots, both windows and the step's logs (rows < R).
+void test_core16_paths(xenithium::Fabric &f, const Model &m, const char *tag) {
+  Card d = make_card(f, 0, m, 1);
+  const auto &s = d.s;
+  const int H = s.hidden, VW = s.val_w(), LR = k::kGdnWideRows;
+  constexpr int kSlots = 2, kModes = 3;
+  const int mode_id[kModes] = {1, 2, 3};
+  const char *mode_name[kModes] = {"16-row tree core", "CHUNK16", "HYB16"};
+  std::vector<void *> mem;
+  auto dev = [&](size_t bytes) {
+    void *p = f.alloc(0, std::max<size_t>(bytes, 64));
+    mem.push_back(p);
+    d.q->memset(p, 0, std::max<size_t>(bytes, 64)).wait();
+    return p;
+  };
+  auto make_state = [&]() {
+    k::GdnState g;
+    g.slot_S = k::gdn_S_elems(s);
+    g.slot_win = k::gdn_win_elems(s);
+    g.slot_y = static_cast<size_t>(LR) * d.w.qkvz.n;
+    g.slot_ab = static_cast<size_t>(LR) * s.ab_n();
+    g.log_rows = LR;
+    g.S = static_cast<float *>(dev(g.slot_S * 4 * kSlots));
+    for (int p = 0; p < 2; ++p) {
+      g.win[p] = static_cast<bf16 *>(dev(g.slot_win * 2 * kSlots));
+      g.y[p] = static_cast<float *>(dev(g.slot_y * 4 * kSlots));
+      g.ab[p] = static_cast<float *>(dev(g.slot_ab * 4 * kSlots));
+    }
+    g.seg = static_cast<int32_t *>(dev(k::kMaxSegs * k::kSegRec * 4));
+    g.tree = true;
+    g.tree_S = static_cast<float *>(dev(k::gdn_tree_S_elems(s) * 4));
+    return g;
+  };
+  std::vector<k::GdnState> gs;
+  for (int mi = 0; mi < kModes; ++mi) gs.push_back(make_state());
+  k::GdnScratch sc = d.sc;
+  sc.y = static_cast<float *>(dev(static_cast<size_t>(k::kMaxRows) * d.w.qkvz.n * 4));
+  struct SegPlan {
+    std::vector<int> par;  // parents (row 0: -1)
+    int node;  // the accepted path ends here (a 1-row step commits)
+    bool flag;  // tree words on (a chain-shaped tree too)
+  };
+  auto ch = [](int R, int node, bool flag = false) {
+    std::vector<int> p(static_cast<size_t>(R));
+    for (int j = 0; j < R; ++j) p[static_cast<size_t>(j)] = j - 1;
+    return SegPlan{p, node, flag};
+  };
+  auto tr = [](std::vector<int> p, int node) { return SegPlan{std::move(p), node, true}; };
+  const std::vector<int> t_branch = {-1, 0, 0, 2, 2, 4, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14}, t_bin = {-1, 0, 1, 1, 3, 3, 5, 5, 7, 7, 9, 9, 11, 11, 13, 13},
+                         t_two = {-1, 0, 1, 2, 3, 1, 5, 6, 0, 8, 9, 10, 11, 8, 13, 14}, t_side = {-1, 0, 1, 2, 3, 0, 5, 6, 7, 8, 5, 10, 11, 12, 13, 14},
+                         t_prod = {-1, 0, 0, 0, 0, 4, 5, 6, 0, 8, 9, 10, 0, 12, 0, 14};
+  const std::vector<std::vector<SegPlan>> plan = {
+      {ch(16, 15)},  // 16 rows, then a 16-row replay (3 stages)
+      {ch(16, 8)},
+      {tr(t_branch, 15)},  // after a 9-row replay; its path (13 rows) replayed next
+      {ch(12, 2)},
+      {ch(16, 11)},  // after 3 (2 stages)
+      {ch(1, 0)},  // a 1-row commit after a 12-row replay
+      {ch(16, 0)},  // rollback to the root
+      {tr(t_bin, 14)},
+      {ch(9, 8)},  // after a 9-row path replay
+      {ch(1, 0)},  // commit after a 9-row replay
+      {tr(t_two, 12)},
+      {ch(10, 4)},
+      {tr(t_side, 9)},
+      {ch(16, 15, true)},  // a chain-shaped tree
+      {tr(t_prod, 7)},  // a production shape after a 16-row replay
+      {ch(16, 15)},
+      {ch(1, 0)},  // commit after 16
+      {ch(16, 15), tr(t_bin, 14)},  // two sequences
+      {tr(t_branch, 9), ch(16, 3)},
+      {ch(16, 12), tr(t_prod, 14)},
+      {ch(1, 0), ch(1, 0)},
+      {ch(16, 5), ch(16, 15)},
+      {tr(t_side, 15), ch(16, 15)},
+      // one sequence again (slot 0), after replays of 8 (a tree path, parents past row 7), 6, 7, 2, 4, 8 (tree path), 3, 8 (a chain: the
+      // 8-row boundary) and 4 rows: the replays HYB16 takes, all of 0-8 with the ones above
+      {ch(16, 5)},
+      {ch(16, 6)},
+      {ch(16, 1)},
+      {tr(t_bin, 4)},
+      {tr(t_side, 15)},
+      {tr(t_branch, 3)},
+      {ch(16, 7)},
+      {ch(9, 3)},
+      {tr(t_prod, 12)}};
+  struct Seq {
+    int prev = 0, k = 0;
+    uint64_t pmask = 0;
+  };
+  std::vector<std::vector<Seq>> seqs(kModes, std::vector<Seq>(kSlots));
+  int bad_steps[kModes] = {}, first_bad[kModes] = {-1, -1, -1};
+  char what[512];
+  for (size_t i = 0; i < plan.size(); ++i) {
+    const auto &segs = plan[i];
+    const int n = static_cast<int>(segs.size()), R = static_cast<int>(segs[0].par.size());
+    std::mt19937 rng(4400u + static_cast<uint32_t>(i));
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<float> x(static_cast<size_t>(n) * R * H);
+    for (auto &v : x) v = bfr(nd(rng));
+    const auto xb = bits(x);
+    std::vector<std::vector<float>> got_o(kModes), got_y(kModes), got_S(kModes), got_w(kModes), got_l(kModes);
+    for (int mi = 0; mi < kModes; ++mi) {
+      std::vector<int32_t> w(static_cast<size_t>(k::kMaxSegs) * k::kSegRec, 0);
+      int amax = 0;
+      for (int sg = 0; sg < n; ++sg) {
+        const auto &sp = segs[static_cast<size_t>(sg)];
+        const Seq &q = seqs[static_cast<size_t>(mi)][static_cast<size_t>(sg)];
+        int32_t *r = w.data() + sg * k::kSegRec;
+        uint64_t tw = 0;
+        for (int j = 1; j < R; ++j) tw |= static_cast<uint64_t>(sp.par[static_cast<size_t>(j)]) << (4 * j);
+        if (sp.flag && R > 1) tw |= k::kTreeFlag;
+        r[k::kSegAccept] = q.prev;
+        r[k::kSegParity] = q.k & 1;
+        r[k::kSegSlot] = sg;
+        k::rec_word_set(r, k::kSegTree, k::kSegTreeHi, (tw & k::kTreeFlag) ? tw : 0);
+        k::rec_word_set(r, k::kSegPath, k::kSegPathHi, q.pmask);
+        k::rec_word_set(r, k::kSegTreeAux, k::kSegTreeAux2, (tw & k::kTreeFlag) ? k::tree_aux_word(sp.par.data(), R) : 0ull);
+        amax = std::max(amax, q.prev);
+      }
+      k::GdnState g = gs[static_cast<size_t>(mi)];
+      d.q->memcpy(const_cast<int32_t *>(g.seg), w.data(), w.size() * 4).wait();
+      d.q->memcpy(d.x, xb.data(), xb.size() * 2).wait();
+      g.seg_rows = R;
+      g.accept_max = amax;
+      g.commit = R == 1;
+      k::gdn_diag_core16(mode_id[mi]);
+      k::gdn_decode(*d.q, s, n * R, d.x, d.w, g, 0, sc, nullptr, 0, d.out);
+      d.q->wait_and_throw();
+      k::gdn_diag_core16(0);
+      got_o[mi] = rd16(*d.q, d.out, static_cast<size_t>(n) * R * H);
+      got_y[mi] = rd16(*d.q, d.sc.core, static_cast<size_t>(n) * R * VW);
+      got_S[mi] = rd(*d.q, g.S, g.slot_S * kSlots);
+      for (int p = 0; p < 2; ++p) {
+        const auto wv = rd16(*d.q, g.win[p], g.slot_win * kSlots);
+        got_w[mi].insert(got_w[mi].end(), wv.begin(), wv.end());
+      }
+      for (int sg = 0; sg < n; ++sg) {  // the step's logs (this step's parity side, rows < R)
+        const int pw = (seqs[static_cast<size_t>(mi)][static_cast<size_t>(sg)].k & 1) ? 1 : 0;
+        const auto yl = rd(*d.q, g.y[pw] + sg * g.slot_y, static_cast<size_t>(R) * d.w.qkvz.n);
+        const auto al = rd(*d.q, g.ab[pw] + sg * g.slot_ab, static_cast<size_t>(R) * s.ab_n());
+        got_l[mi].insert(got_l[mi].end(), yl.begin(), yl.end());
+        got_l[mi].insert(got_l[mi].end(), al.begin(), al.end());
+      }
+      for (int sg = 0; sg < n; ++sg) {  // the protocol: the next step replays the accepted path (a 1-row step commits)
+        Seq &q = seqs[static_cast<size_t>(mi)][static_cast<size_t>(sg)];
+        const auto &sp = segs[static_cast<size_t>(sg)];
+        std::vector<int> path;
+        for (int a = sp.node; a >= 0; a = sp.par[static_cast<size_t>(a)]) path.insert(path.begin(), a);
+        q.prev = R == 1 ? 0 : static_cast<int>(path.size());
+        q.pmask = R == 1 ? 0 : k::tree_path_word(path.data(), static_cast<int>(path.size()));
+        ++q.k;
+      }
+    }
+    auto same = [](const std::vector<float> &a, const std::vector<float> &b) {
+      return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+    };
+    for (int mi = 1; mi < kModes; ++mi) {
+      const bool so = same(got_o[mi], got_o[0]), sy = same(got_y[mi], got_y[0]), sS = same(got_S[mi], got_S[0]), sw = same(got_w[mi], got_w[0]),
+                 sl = same(got_l[mi], got_l[0]);
+      if (!(so && sy && sS && sw && sl)) {
+        ++bad_steps[mi];
+        if (first_bad[mi] < 0) first_bad[mi] = static_cast<int>(i);
+        std::printf("  %s step %zu (%d x %d rows): out %s, y %s, S %s, windows %s, logs %s\n", mode_name[mi], i, n, R, so ? "same" : "DIFF", sy ? "same" : "DIFF",
+                    sS ? "same" : "DIFF", sw ? "same" : "DIFF", sl ? "same" : "DIFF");
+      }
+    }
+  }
+  for (int mi = 1; mi < kModes; ++mi) {
+    std::snprintf(what, sizeof what,
+                  "%s 9-16-row paths: %s == the 16-row tree core over %zu steps (1 x 9-16 chains / trees, 0-16-row replays, rollback, 1-row commits, 2 x 16): "
+                  "out, y, S, windows, logs bit for bit (%d steps differ, first %d)",
+                  tag, mode_name[mi], plan.size(), bad_steps[mi], first_bad[mi]);
+    expect(bad_steps[mi] == 0, what);
+  }
+  for (void *p : mem) f.release(p);
+  free_card(f, d);
+}
+
 }  // namespace
+
+// ---- XEN_GDN_BENCH=1: the core alone, timed (xq) ----
+void bench_core(xenithium::Fabric &f) {
+  const char *kh_e = std::getenv("XEN_GDN_BENCH_KH"), *vh_e = std::getenv("XEN_GDN_BENCH_VH");
+  Model m = make_model(5120, kh_e ? std::atoi(kh_e) : 8, vh_e ? std::atoi(vh_e) : 24, 21);
+  m.s.swish = true;
+  Card d = make_card(f, 0, m, 1);
+  const auto &s = d.s;
+  sycl::queue pq(f.card_context(0), f.device(0), sycl::property_list{sycl::property::queue::in_order{}, sycl::property::queue::enable_profiling{}});
+  constexpr int kSlots = 4, LR = k::kGdnWideRows;
+  std::vector<void *> mem;
+  auto dev = [&](size_t bytes) {
+    void *p = f.alloc(0, std::max<size_t>(bytes, 64));
+    mem.push_back(p);
+    pq.memset(p, 0, std::max<size_t>(bytes, 64)).wait();
+    return p;
+  };
+  k::GdnState g;
+  g.slot_S = k::gdn_S_elems(s);
+  g.slot_win = k::gdn_win_elems(s);
+  g.slot_y = static_cast<size_t>(LR) * d.w.qkvz.n;
+  g.slot_ab = static_cast<size_t>(LR) * s.ab_n();
+  g.log_rows = LR;
+  g.S = static_cast<float *>(dev(g.slot_S * 4 * kSlots));
+  for (int q = 0; q < 2; ++q) {
+    g.win[q] = static_cast<bf16 *>(dev(g.slot_win * 2 * kSlots));
+    g.y[q] = static_cast<float *>(dev(g.slot_y * 4 * kSlots));
+    g.ab[q] = static_cast<float *>(dev(g.slot_ab * 4 * kSlots));
+  }
+  g.seg = static_cast<int32_t *>(dev(k::kMaxSegs * k::kSegRec * 4));
+  g.tree_S = static_cast<float *>(dev(k::gdn_tree_S_elems(s) * 4));
+  k::GdnScratch sc = d.sc;
+  sc.y = static_cast<float *>(dev(static_cast<size_t>(k::kMaxRows) * d.w.qkvz.n * 4));
+  std::vector<float> x(static_cast<size_t>(k::kMaxRows) * s.hidden);
+  std::mt19937 rng(5);
+  std::normal_distribution<float> nd(0.f, 1.f);
+  for (auto &v : x) v = bfr(nd(rng));
+  bf16 *xd = static_cast<bf16 *>(dev(x.size() * 2));
+  const auto xb = bits(x);
+  pq.memcpy(xd, xb.data(), xb.size() * 2).wait();
+  bf16 *outd = static_cast<bf16 *>(dev(static_cast<size_t>(k::kMaxRows) * s.hidden * 2));
+  sc.core = static_cast<bf16 *>(dev(static_cast<size_t>(k::kMaxRows) * s.val_w() * 2));
+  struct Case { int R, P, N; };
+  const Case cases[] = {{1, 0, 1}, {2, 1, 1}, {2, 2, 1}, {4, 3, 1}, {4, 4, 1}, {5, 4, 1}, {8, 4, 1}, {8, 7, 1}, {8, 8, 1}, {9, 8, 1},
+                        {12, 8, 1}, {12, 11, 1}, {16, 8, 1}, {16, 15, 1}, {16, 16, 1}, {4, 3, 4}, {4, 4, 4}, {8, 7, 2}, {8, 7, 4}};
+  const char *it_env = std::getenv("XEN_GDN_BENCH_ITERS");
+  const int iters = it_env ? std::atoi(it_env) : 200;
+  for (const Case &c : cases) {
+    std::vector<int32_t> w(static_cast<size_t>(k::kMaxSegs) * k::kSegRec, 0);
+    for (int sg = 0; sg < c.N; ++sg) {
+      w[sg * k::kSegRec + k::kSegAccept] = c.P;
+      w[sg * k::kSegRec + k::kSegParity] = 0;
+      w[sg * k::kSegRec + k::kSegSlot] = sg;
+    }
+    pq.memcpy(const_cast<int32_t *>(g.seg), w.data(), w.size() * 4).wait();
+    k::GdnState gs = g;
+    gs.seg_rows = c.R;
+    gs.accept_max = c.P;
+    gs.commit = c.R == 1;
+    const int rows = c.R * c.N;
+    double tot = 0, tq = 0;
+    for (int n = 0; n < iters + 10; ++n) {
+      const auto e = k::gdn_decode(pq, s, rows, xd, d.w, gs, 0, sc, nullptr, 0, outd);
+      pq.wait();
+      if (n < 10) continue;
+      auto us = [](const sycl::event &ev) {
+        return (ev.get_profiling_info<sycl::info::event_profiling::command_end>() - ev.get_profiling_info<sycl::info::event_profiling::command_start>()) * 1e-3;
+      };
+      tot += us(e.core);
+      tq += us(e.qkvz);
+    }
+    std::printf("BENCH rows %2d accept %2d users %d: core %7.2f us  (qkvz %7.2f us)\n", c.R, c.P, c.N, tot / iters, tq / iters);
+  }
+  // tree steps: production's draft trees (a main chain with side branches), N users, previous accept P (chain replay)
+  struct TCase { std::vector<int> par; int P, N; };
+  const std::vector<TCase> tcases = {  // production shapes (XEN_DIAG_TREES): 8 rows 1 save, 8 rows no save, 16 rows 1 save, 16 rows 2 saves
+      {{-1, 0, 1, 2, 0, 4, 4, 6}, 7, 1}, {{-1, 0, 1, 2, 0, 4, 4, 6}, 4, 1}, {{-1, 0, 1, 2, 2, 4, 5, 6}, 7, 1},
+      {{-1, 0, 1, 2, 0, 4, 0, 6}, 7, 2}, {{-1, 0, 1, 2, 0, 4, 0, 6}, 7, 3}, {{-1, 0, 1, 2, 0, 4, 0, 6}, 7, 4},
+      {{-1, 0, 0, 0, 0, 4, 5, 6, 0, 8, 9, 10, 0, 12, 0, 14}, 8, 1}, {{-1, 0, 0, 0, 0, 4, 5, 6, 0, 8, 9, 10, 0, 12, 0, 14}, 15, 1},
+      {{-1, 0, 1, 2, 2, 4, 5, 2, 7, 0, 9, 10, 0, 12, 0, 14}, 8, 1}};
+  for (const TCase &c : tcases) {
+    const int R = static_cast<int>(c.par.size());
+    uint64_t tw = k::kTreeFlag;
+    for (int j = 1; j < R; ++j) tw |= static_cast<uint64_t>(c.par[static_cast<size_t>(j)]) << (4 * j);
+    const uint64_t aux = k::tree_aux_word(c.par.data(), R);
+    std::vector<int32_t> w(static_cast<size_t>(k::kMaxSegs) * k::kSegRec, 0);
+    for (int sg = 0; sg < c.N; ++sg) {
+      int32_t *r = w.data() + sg * k::kSegRec;
+      r[k::kSegAccept] = c.P;
+      r[k::kSegParity] = 0;
+      r[k::kSegSlot] = sg;
+      k::rec_word_set(r, k::kSegTree, k::kSegTreeHi, tw);
+      k::rec_word_set(r, k::kSegTreeAux, k::kSegTreeAux2, aux);
+    }
+    pq.memcpy(const_cast<int32_t *>(g.seg), w.data(), w.size() * 4).wait();
+    k::GdnState gs = g;
+    gs.tree = true;
+    gs.seg_rows = R;
+    gs.accept_max = c.P;
+    gs.commit = false;
+    double tot = 0;
+    for (int n = 0; n < iters + 10; ++n) {
+      const auto e = k::gdn_decode(pq, s, R * c.N, xd, d.w, gs, 0, sc, nullptr, 0, outd);
+      pq.wait();
+      if (n < 10) continue;
+      tot += (e.core.get_profiling_info<sycl::info::event_profiling::command_end>() - e.core.get_profiling_info<sycl::info::event_profiling::command_start>()) * 1e-3;
+    }
+    std::printf("BENCH tree rows %2d accept %2d users %d: core %7.2f us\n", R, c.P, c.N, tot / iters);
+  }
+  // XEN_GDN_HYB16: the 9-16-row paths side by side (gdn_diag_core16: the 16-row tree core = the default, CHUNK16, HYB16); the
+  // 2 x 8 shapes run the 8-row core in every mode (reference)
+  {
+    struct C16 {
+      std::vector<int> par;
+      int P, N;
+      const char *what;
+    };
+    auto chainv = [](int R) {
+      std::vector<int> p(static_cast<size_t>(R));
+      for (int j = 0; j < R; ++j) p[static_cast<size_t>(j)] = j - 1;
+      return p;
+    };
+    const std::vector<int> t1 = {-1, 0, 0, 0, 0, 4, 5, 6, 0, 8, 9, 10, 0, 12, 0, 14}, t2 = {-1, 0, 1, 2, 2, 4, 5, 2, 7, 0, 9, 10, 0, 12, 0, 14},
+                           t8 = {-1, 0, 1, 2, 0, 4, 0, 6};
+    const std::vector<C16> c16 = {{chainv(16), 8, 1, "chain"},  {chainv(16), 15, 1, "chain"}, {chainv(16), 16, 1, "chain"}, {chainv(12), 11, 1, "chain"},
+                                  {chainv(9), 8, 1, "chain"},   {t1, 8, 1, "tree"},          {t1, 15, 1, "tree"},          {t2, 8, 1, "tree"},
+                                  {chainv(1), 16, 1, "commit"}, {chainv(16), 15, 2, "chain"}, {t1, 8, 2, "tree"},           {chainv(8), 7, 2, "chain"},
+                                  {t8, 7, 2, "tree"}};
+    const int modes[3] = {1, 2, 3};
+    const char *mname[3] = {"core16", "chunk16", "hyb16"};
+    for (int mi = 0; mi < 3; ++mi) {
+      for (const C16 &c : c16) {
+        const int R = static_cast<int>(c.par.size());
+        const bool tree = std::string(c.what) == "tree";
+        uint64_t tw = 0;
+        if (tree) {
+          tw = k::kTreeFlag;
+          for (int j = 1; j < R; ++j) tw |= static_cast<uint64_t>(c.par[static_cast<size_t>(j)]) << (4 * j);
+        }
+        const uint64_t aux = tree ? k::tree_aux_word(c.par.data(), R) : 0ull;
+        std::vector<int32_t> w(static_cast<size_t>(k::kMaxSegs) * k::kSegRec, 0);
+        for (int sg = 0; sg < c.N; ++sg) {
+          int32_t *r = w.data() + sg * k::kSegRec;
+          r[k::kSegAccept] = c.P;
+          r[k::kSegParity] = 0;
+          r[k::kSegSlot] = sg;
+          k::rec_word_set(r, k::kSegTree, k::kSegTreeHi, tw);
+          k::rec_word_set(r, k::kSegTreeAux, k::kSegTreeAux2, aux);
+        }
+        pq.memcpy(const_cast<int32_t *>(g.seg), w.data(), w.size() * 4).wait();
+        k::GdnState gs = g;
+        gs.tree = tree;
+        gs.seg_rows = R;
+        gs.accept_max = c.P;
+        gs.commit = R == 1;
+        k::gdn_diag_core16(modes[mi]);
+        double tot = 0;
+        for (int n = 0; n < iters + 10; ++n) {
+          const auto e = k::gdn_decode(pq, s, R * c.N, xd, d.w, gs, 0, sc, nullptr, 0, outd);
+          pq.wait();
+          if (n < 10) continue;
+          tot += (e.core.get_profiling_info<sycl::info::event_profiling::command_end>() - e.qkvz.get_profiling_info<sycl::info::event_profiling::command_end>()) * 1e-3;
+        }
+        k::gdn_diag_core16(0);
+        std::printf("BENCH16 %-7s %-6s rows %2d accept %2d users %d: core %7.2f us\n", mname[mi], c.what, R, c.P, c.N, tot / iters);
+      }
+    }
+  }
+  for (void *p : mem) f.release(p);
+  free_card(f, d);
+}
 
 int main() {
   try {
     const auto loader = xenithium::l0::Loader::open();
     const bool two = loader.size() > 1;
     xenithium::Fabric f(loader, two ? std::vector<size_t>{0, 1} : std::vector<size_t>{0});
+    if (const char *b = std::getenv("XEN_GDN_BENCH"); b && b[0] == '1') { bench_core(f); return 0; }
+    if (const char *t16 = std::getenv("XEN_GDN_TEST16"); t16 && t16[0] == '1') {  // only the 9-16-row checks
+      Model card = make_model(5120, 8, 24, 21);
+      card.s.swish = true;
+      k::gdn_diag_core16(3);
+      test_tree8(f, card, "27B card dims, swish gate, 16-row trees on HYB16", false, true);
+      test_tree8(f, card, "27B card dims, swish gate, 16-row trees on HYB16, every step's tree words", true, true);
+      k::gdn_diag_core16(0);
+      test_core16_paths(f, card, "27B card dims (h 5120, 8 key / 24 value heads), swish gate");
+      test_core16_paths(f, make_model(512, 2, 8, 11), "small (h 512, 2 key / 8 value heads)");
+      test_core16_paths(f, make_model(2560, 8, 24, 31), "qwen38 TP2 card dims (h 2560, 8 key / 24 value heads)");
+      std::printf(g_failures ? "FAILED: %d failure(s)\n" : "OK: %d failure(s)\n", g_failures);
+      return g_failures ? 1 : 0;
+    }
     const Model small = make_model(512, 2, 8, 11), model = make_model(2560, 16, 48, 12);
     test_one(f, small, "small (h 512, 2 key / 8 value heads)");
     test_one(f, model, "model dims (h 2560, 16 key / 48 value heads)");
@@ -1370,7 +1738,15 @@ int main() {
       // 16-row trees and 16-row replays (the 16-row tree core)
       test_tree8(f, card, "27B card dims, swish gate, 16-row trees", false, true);
       test_tree8(f, card, "27B card dims, swish gate, 16-row trees, every step's tree words", true, true);
+      // XEN_GDN_HYB16: the 16-row trees again on HYB16, then the 9-16-row paths against each other
+      k::gdn_diag_core16(3);
+      test_tree8(f, card, "27B card dims, swish gate, 16-row trees on HYB16", false, true);
+      test_tree8(f, card, "27B card dims, swish gate, 16-row trees on HYB16, every step's tree words", true, true);
+      k::gdn_diag_core16(0);
+      test_core16_paths(f, card, "27B card dims (h 5120, 8 key / 24 value heads), swish gate");
     }
+    test_core16_paths(f, small, "small (h 512, 2 key / 8 value heads)");
+    test_core16_paths(f, make_model(2560, 8, 24, 31), "qwen38 TP2 card dims (h 2560, 8 key / 24 value heads)");
     test_tree8(f, small, "small");
     // qwen38's per-card GDN (hidden 2560, no swish gate) at TP2 (8 key / 24 value heads) and TP4 (4 / 12)
     test_tree8(f, make_model(2560, 8, 24, 31), "qwen38 TP2 card dims (h 2560, 8 key / 24 value heads)");
