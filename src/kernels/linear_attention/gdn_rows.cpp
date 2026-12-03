@@ -250,6 +250,7 @@ GdnEvents gdn_rows(sycl::queue &q, const GdnShape &s, int m, const bf16 *x, cons
   if (!sc.qkvz_ready)
     ev.qkvz = traced(GdnStage::projections, w4q ? w4a16_gemm_pf(q, m, x, H, w.qkvz4.w, w.qkvz4.scales, sc.yq, ldy, w.qkvz4.n, H)
                                                 : pf_dense(q, m, w.qkvz, x, H, PfOut{sc.yq, nullptr, ldy}, sc.x8.ready ? &sc.x8 : sc.a8.on()));
+  if (!sc.qkvz_ready && w.lora && w.lora->qkv()) ev.qkvz = traced(GdnStage::projections, gdn_lora_qkv(q, m, x, w, sc.yq));  // (qkvz_ready: the caller's)
 
   // 2 a | b dots (gdn_rows_ab), unless the rows' owners made them
   if (!sc.ab_in) traced(GdnStage::projections, gdn_rows_ab(q, s, m, x, w, sc.ab, ldab));
@@ -511,7 +512,8 @@ GdnEvents gdn_rows_out(sycl::queue &q, const GdnShape &s, int m, const GdnWeight
     float *pp = sc.partial + static_cast<size_t>(lo) * H;
     return traced(w4o ? w4a16_gemm_pf(q, rows, ya, VW, w.out4.w, w.out4.scales, pp, H, H, VW) : pf_dense(q, rows, w.out, ya, VW, PfOut{pp, nullptr, H}, sc.a8.on()));
   };
-  if (wire && wire->split && wire->send) {
+  const bool out_lora = w.lora && w.lora->out.present();
+  if (wire && wire->split && wire->send && !out_lora) {  // (a LoRA out_proj: the plain sum)
     // the peer's rows first, their copy beside the own rows
     // (four cards = every other card's rows, [0, lo) and [hi, m); two: the peer's, the same launch)
     int lo = 0, hi = 0;
@@ -523,6 +525,7 @@ GdnEvents gdn_rows_out(sycl::queue &q, const GdnShape &s, int m, const GdnWeight
   } else {
     ev.out = out_gemm(0, m);
   }
+  if (out_lora) ev.out = traced(lora_apply(q, m, sc.y, w.lora->out, sc.partial, H, *w.lora->scratch));  // the out delta before the sum
   if (!wire || !wire->split) ev.reduce = traced(pair_reduce_rows(q, m, H, sc.partial, wire, wire_parity, out));
   return ev;
 }
