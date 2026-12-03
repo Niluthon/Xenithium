@@ -37,6 +37,24 @@ A published rank-32 adapter of Qwen3.8-27B that exercises every attention and ML
 512 F32 tensors: q / k / v / o on the 16 full-attention layers, gate / up / down on all 64). An adapter trained with
 PEFT's `all-linear` on this model also targets the Gated DeltaNet layers' four projections, which load too.
 
+### The Looped-Qwen adapter as a plain LoRA
+
+[`sliderforthewin/Looped-Qwen3.8-27B`](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B) (`v3.1/ckpt_200`)
+is trained to run the core layers 24..39 twice, with a gated workspace between the passes. In that checkpoint the gate
+that carries the first pass into the second is almost closed (tanh of it averages about 0.001), so the second pass
+starts from what the first started from and the adapter's effect is its LoRA. `scripts/lora/looped_qwen_to_lora.py`
+keeps exactly that LoRA (the core LoRA as the second pass runs it, the coda LoRA on layers 40..51) as a plain
+single-pass PEFT adapter, rank 16, on q / k / v / o, up / down and all four Gated DeltaNet projections:
+
+```bash
+python scripts/lora/looped_qwen_to_lora.py v3.1/ckpt_200.safetensors ~/models/looped-qwen-lora
+xenithium-server --lora ~/models/looped-qwen-lora ...
+```
+
+Served this way it runs at one pass's cost and answers like the looped model: on 55 agent tasks (two runs each,
+Hermes sessions with tools) the two score the same and use the same tokens, and the single pass finishes a task 22 %
+sooner.
+
 ## What is supported
 
 | | |
@@ -128,6 +146,20 @@ without it. One greedy workload of short and long requests; the step time is the
 Every drafted token the model checks runs through the deltas too, so the decode cost follows the rows of a step, not
 the tokens of a reply.
 
+With the Gated DeltaNet modules: the Looped-Qwen adapter above (rank 16, 168 matrices on layers 24..51, 84 of them on
+Gated DeltaNet projections; 0.12 GiB per card) on two Arc Pro B60 cards, a Swift Qwen3.8-27B W4A16 checkpoint, 4 slots,
+the DSpine drafter, against the same server without it:
+
+| | two cards |
+|---|---|
+| decode at 6 streams, per request | 79.4 → 93.8 tok/s (step 43.2 → 45.6 ms, 3.41 → 4.27 tokens per step) |
+| prompt reading, a 4,000-token prompt | 3,122 → 2,319 tok/s (−26 %) |
+| prompt reading, a 17,000-token prompt | 2,834 → 2,147 tok/s (−24 %) |
+
+The step costs 5 % more, but this adapter's replies are easier for the drafter to guess, so a request decodes faster
+with it than without. That is the adapter's doing, not the engine's; an adapter that moves the model away from what
+the drafter learned can lower acceptance instead.
+
 llama (Nanbeige4.3-33B, 65,536 context on one card and the shipped 262,144 on two, a synthetic rank-8 adapter on all
 seven projections of its 52 layers): decode step 40.2 → 43.6 ms on one card and 21.7 → 24.0 ms on two; prompt reading
 1,030 → 920 tok/s and 1,960 → 1,660 tok/s; 0.37 and 0.23 GiB per card.
@@ -143,7 +175,8 @@ seven projections of its 52 layers): decode step 40.2 → 43.6 ms on one card an
   model has not been run on those paths without an adapter.
 - The Gated DeltaNet modules are gated like the others (every card's slice of `in_proj_qkv` and `out_proj` against
   the host reference, the merged `in_proj_a` / `in_proj_b` against `bf16(W + scale·B·A)`, a zero adapter bit for bit).
-  Their cost is not in the table above: it was measured with the attention and MLP modules only.
+  Served with the Looped-Qwen adapter, greedy replies to 12 short prompts are the same text as a separate engine build
+  that applies the same deltas its own way; their cost is in the second table above.
 
 ## Extending
 
