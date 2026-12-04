@@ -1,4 +1,5 @@
-// Xenithium · arch module "qwen38": Qwen3.8-Flash-Next (HF model_type qwen4_exp).
+// Xenithium · arch module "qwen38": Qwen3.8-Flash-Next and the smaller Qwen4-35B-A3B
+// (HF model_types qwen4_exp and qwen4_moe): one decoder, two checkpoint sizes.
 //
 // The typed configuration, read from config.json and checked for the invariants the
 // engine relies on. Semantics follow the model's own configuration and checkpoint.

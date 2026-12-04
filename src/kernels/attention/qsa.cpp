@@ -695,9 +695,10 @@ sycl::event attn(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c,
         // sum 0, o 0: the partner's combine waits for them)
         if (!kWhole && tg * TPW * kTile >= ntok) return;
         auto so = [](int f) SYCL_ESIMD_FUNCTION { return static_cast<uint32_t>(f * 4); };
-        // the DPAS split: 12 heads = 8 + 4 rows; 6 heads (TP4) = one 8-row call, rows 6-7 zero (a DPAS
-        // row's sums do not depend on the other rows: each head's bits are the 12-head kernel's)
-        static_assert(G == 12 || G == 6, "attention DPAS split: 8 + 4 heads, or 6 in 8 rows");
+        // the DPAS split: 12 heads = 8 + 4 rows; 8 heads = one full 8-row call (no second accumulator, no
+        // zero rows); 6 and 4 heads (the heads split over four cards) = one 8-row call, its rows past G
+        // zero (a DPAS row's sums do not depend on the other rows: each head's bits are the 12-head kernel's)
+        static_assert(G == 12 || G == 8 || G == 6 || G == 4, "attention DPAS split: 8 + 4 heads, or 8, 6, 4 in one 8-row call");
         constexpr int kQA = G > 8 ? G : 8;  // A operand rows
         // q of this item's dims, [head][dims]: its 16-dim group, or (kLines) its quarter of the dims = four groups
         constexpr int kQd = kLines ? kD / kLq : 16;
@@ -1254,11 +1255,24 @@ sycl::event attn_kv_g(sycl::queue &q, const QsaShape &s, int rows, const QsaCach
     default: return attn<QsaKv::bf16, G, 1, TREE, SPLIT>(q, s, rows, c, sw, sc);
   }
 }
-// the attention's q heads per kv head: 12 (one / two cards, or four with the split by tokens), 6 (four cards)
+// The attention instance of this shape's split (the tokens' split, when its cards share a kv head).
+template <int G, bool TREE>
+sycl::event attn_kv_split(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c, const SegW &sw, const QsaScratch &sc, int tpw) {
+  if (s.kv_ways() > 1) return attn_kv_g<G, TREE, true>(q, s, rows, c, sw, sc, tpw);
+  return attn_kv_g<G, TREE>(q, s, rows, c, sw, sc, tpw);
+}
+// The attention's q heads per kv head (QsaShape::attn_grp). 12 / 8: a card holds whole kv heads (one or two
+// cards), or a kv head's every q head (its two cards under the tokens' split). 6 / 4: more cards than kv heads
+// split a kv head's q heads (24 / 2 over four cards, 16 / 2 over four cards), or a model with 4 per kv head.
 template <bool TREE = false>
 sycl::event attn_kv(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c, const SegW &sw, const QsaScratch &sc, int tpw = 1) {
-  if (s.kv_ways() > 1) return attn_kv_g<12, TREE, true>(q, s, rows, c, sw, sc, tpw);
-  return s.lgrp() == 6 ? attn_kv_g<6, TREE>(q, s, rows, c, sw, sc, tpw) : attn_kv_g<12, TREE>(q, s, rows, c, sw, sc, tpw);
+  switch (s.attn_grp()) {
+    case 12: return attn_kv_split<12, TREE>(q, s, rows, c, sw, sc, tpw);
+    case 8: return attn_kv_split<8, TREE>(q, s, rows, c, sw, sc, tpw);
+    case 6: return attn_kv_split<6, TREE>(q, s, rows, c, sw, sc, tpw);
+    case 4: return attn_kv_split<4, TREE>(q, s, rows, c, sw, sc, tpw);
+    default: throw std::invalid_argument("qsa attention: no instance walks " + std::to_string(s.attn_grp()) + " q heads per kv head");
+  }
 }
 // XEN_DEC_PROFILE: the stage's stamp word (QsaScratch::stamps), when the caller asked for stamps (stamp_stage)
 // sel_n_of_blocks: every row's selected-block count, min(complete blocks, 512)
@@ -1310,11 +1324,12 @@ void decode_middle(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights
   }
   stamp_stage(q, sc, QsaStage::attention);
 }
-// The heads' split and the attention kernel's groups (12 or 6 q heads per card and kv head).
+// The heads' split and the attention kernel's groups (12, 8, 6 or 4 q heads per kv head: see attn_kv).
 void check_heads(const QsaShape &s, const char *who) {
-  if (!s.split_ok() || s.grp() != 12 || (s.lgrp() != 12 && s.lgrp() != 6))
+  const int g = s.attn_grp();
+  if (!s.split_ok() || (g != 12 && g != 8 && g != 6 && g != 4))
     throw std::invalid_argument(std::string(who) + ": heads must split over the cards (whole kv heads per card, or a kv head's q heads over its cards); "
-                                "the attention kernel is built for 12 q heads per kv head, 12 or 6 per card");
+                                "the attention kernel is built for 12, 8, 6 or 4 q heads per kv head (this shape's attention takes " + std::to_string(g) + ")");
 }
 // The split by tokens' scratch and mailbox (rows: the call's rows).
 void check_pair(const QsaShape &s, const float *pend, const QsaPairMail &pm, int rows, const char *who) {

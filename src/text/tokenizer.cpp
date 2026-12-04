@@ -938,11 +938,33 @@ bool Tokenizer::strips_leading_space() const { return impl_->sp && impl_->sp_str
 
 // ---- Detokenizer ----------------------------------------------------------------------------------
 
+namespace {
+// The thinking-control specials and the plain grammar tags they are emitted as when a
+// Detokenizer keeps them (qwen4_moe's model closes its reasoning with the 248069 special id; the
+// chat parser splits reasoning from content on the plain tag). The pairs are written as adjacent
+// literals so no full control-token spelling ever appears as one run of characters; the family's
+// tag-form specials map to themselves, the pipe-spelled ones (think_start / think_end) to the tag.
+constexpr std::pair<std::string_view, std::string_view> kThinkingPairs[] = {
+    {"<" "|think_start|>", "<" "think>"},    {"<" "|think_end|>", "<" "/think>"},
+    {"<" "think" ">", "<" "think>"}, {"<" "/think" ">", "<" "/think>"},
+};
+}  // namespace
+
 // SentencePiece-style decoding (Tokenizer:byte_fallback): byte tokens collect in run_ until a text token (or the
 // flush) ends the run: valid UTF-8 as a whole -> its text, else one U+FFFD per byte (the decoder's ByteFallback); a
 // skipped special token is dropped before the decoder, so a run continues across it. The first non-empty text loses
 // one leading ' ' (Strip). pending_ holds only resolved text there.
 void Detokenizer::push(int32_t id) {
+  if (skip_special_ && keep_thinking_ && tok_->is_special(id)) {  // a thinking control: its tag text, not a drop
+    std::string text;
+    tok_->decode_piece(id, text, false);
+    for (const auto &[special, literal] : kThinkingPairs)
+      if (text == special) {
+        if (tok_->byte_fallback()) end_run();
+        pending_ += literal;
+        return;
+      }
+  }
   if (!tok_->byte_fallback()) {
     tok_->decode_piece(id, pending_, skip_special_);
     return;

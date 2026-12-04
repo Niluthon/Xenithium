@@ -16,13 +16,16 @@
 #include <unistd.h>
 
 #include "bake.hpp"
+#include "xenithium/arch/qwen38/arch.hpp"
 #include "xenithium/model/checkpoint.hpp"
+#include "xenithium/model/config.hpp"
 #include "xenithium/quant/autoround.hpp"
 
 namespace xenithium::bake {
 
 namespace q = xenithium::quant;
 namespace m = xenithium::model;
+namespace q38 = xenithium::arch::qwen38;
 
 void read_tensor_range(const m::Checkpoint &ck, const m::TensorInfo &t, uint64_t off, uint64_t bytes, void *dst) {
   if (off + bytes > t.bytes) throw std::runtime_error(t.name + ": range out of the tensor");
@@ -56,8 +59,15 @@ int cmd_synth(const Args &a) {
   const std::string src = a.str("src", home() + "/models/Qwen3.8-Flash-Next");
   const int layer = static_cast<int>(a.num("layer", 0));
   q::ArShape s;
+  // The layer's hidden / moe_inter are the checkpoint's: ArShape's own defaults are one
+  // checkpoint of the family's sizes (cmd_rtn). --experts / --topk stay this run's subset.
+  const q38::Config mc = q38::Config::parse(m::ModelConfig::load(src));
+  s.hidden = mc.hidden, s.inter = mc.moe_inter;
   s.experts = static_cast<int>(a.num("experts", 16));
   s.topk = static_cast<int>(a.num("topk", 4));
+  if (s.experts > mc.experts || s.topk > mc.topk)
+    throw std::runtime_error("the source has " + std::to_string(mc.experts) + " experts, top-" + std::to_string(mc.topk)
+                             + ": --experts " + std::to_string(s.experts) + " --topk " + std::to_string(s.topk) + " does not fit");
   const int samples = static_cast<int>(a.num("samples", 24)), seqlen = static_cast<int>(a.num("seqlen", 512));
   const int eval = static_cast<int>(a.num("eval", 8));
   q::ArConfig cfg;

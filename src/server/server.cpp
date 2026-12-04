@@ -1740,6 +1740,10 @@ struct Server::Impl final : core::EventSink {
         ch->parser = forced ? chat_fmt->parser(thinking, nullptr)
                      : no_tool_parse ? chat_fmt->parser_no_tool_calls(thinking)
                                      : chat_fmt->parser(thinking, tools_on ? &gp->tools : nullptr);
+      // A checkpoint whose model closes its reasoning with the special token id (qwen4_moe's
+      // thinking-control tokens) has that close decoded as the parser's tag text: the parser
+      // splits reasoning from content on the literal and would otherwise stream everything as reasoning.
+      ch->detok.keep_thinking(static_cast<bool>(ch->parser));
       ch->echo_text = p.prompt_text;
       ch->token_ids = token_ids;
       if (echo && sp.prompt_logprobs >= 0) ch->prompt_ids = prompt;

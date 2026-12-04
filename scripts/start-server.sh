@@ -231,9 +231,10 @@ cmd+=(--select-heads "$XEN_SELECT_HEADS")
 [[ -n "$XEN_HOT" ]] && cmd+=(--hot "$XEN_HOT")
 # MoE hot-expert ranking (qwen38): the server records it while serving and saves it every 60 s of
 # decoding and at exit; the next start places the hot set from it. auto = the model's own folder in .cache/experts/ of
-# this repo (nothing has to exist: the first run creates it).
+# this repo (nothing has to exist: the first run creates it). qwen4_moe (Qwen4-35B-A3B) is the same decoder's
+# smaller checkpoint, so it ranks too.
 moe=0
-grep -qE '"model_type": *"qwen4_exp"' "${XEN_MODEL/#\~/$HOME}/config.json" 2>/dev/null && moe=1
+grep -qE '"model_type": *"qwen4_(exp|moe)"' "${XEN_MODEL/#\~/$HOME}/config.json" 2>/dev/null && moe=1
 expert_dir=$PWD/.cache/experts/$(basename "${XEN_MODEL%/}")
 if [[ "$XEN_HOT_RANK" == auto ]]; then
   XEN_HOT_RANK=""

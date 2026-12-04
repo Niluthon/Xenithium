@@ -80,10 +80,17 @@ class Detokenizer {
   void take(std::string &out);
   // Appends everything left (an incomplete tail becomes U+FFFD).
   void flush(std::string &out);
+  // The thinking-control specials (think_start / think_end, think / think as special ids) are
+  // emitted as the parser grammar's think / think text instead of dropped: a checkpoint whose
+  // model ends its reasoning with the special token id has that close in the stream for the
+  // chat output parser, which splits reasoning from content on the literal. Off by default:
+  // the server turns it on for the generations that run through a chat output parser.
+  void keep_thinking(bool on) { keep_thinking_ = on; }
 
  private:
   const Tokenizer *tok_;
   bool skip_special_;
+  bool keep_thinking_ = false;
   std::string pending_;
   // SentencePiece-style decoding (byte_fallback): the open run of byte tokens, and whether text was released yet
   std::string run_;

@@ -16,9 +16,11 @@
 //   score(b)  = sum_h relu(iq_h . kc[b]) / sqrt(128) over the complete blocks b < (p + 1) / 4
 //   select    the top 512 blocks (ties: lowest block; all of them when there are <= 512),
 //             ascending, then the open block's tail tokens 4 nblk .. p: <= 2,051 tokens
-//   attn      softmax(q . K_sel / 16) . V_sel per q head (fp32; q head h reads kv head h / 12); a card's work-group
-//             takes its q heads of one kv head: 12 (one or two cards), 6 (four cards: the kv head on
-//             two cards, each with 6 of its q heads; the same bits per head)
+//   attn      softmax(q . K_sel / 16) . V_sel per q head (fp32; q head h reads kv head h / g, the model's
+//             q heads per kv head: 12 for 24 q / 2 kv, 8 for 16 q / 2 kv); a card's work-group takes the
+//             q heads of one kv head: all of them (12 or 8: one or two cards, or the pair that holds it
+//             under the tokens' split), or 6 (four cards over 12 heads, each card 6 of them; the same bits
+//             per head)
 //   out       bf16(bf16(attn) bf16(sigmoid(gate))) . Wo^T: per card a k slice -> fp32 partials,
 //             two-card sum (wire.hpp).
 //

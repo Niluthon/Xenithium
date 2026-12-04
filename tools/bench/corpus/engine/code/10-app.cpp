@@ -1519,8 +1519,10 @@ struct App::Impl {
           if (nd) it.detail = "MTP \xc3\x97" + std::to_string(nd) + "  " + it.detail;
         }
         // A model_type other than the arch's own (qwen3_5_moe matched by its architectures name):
-        // shown, since the engine may refuse the checkpoint at load.
-        if (ae && m->model_type != ae->model_type) {
+        // shown, since the engine may refuse the checkpoint at load. The family's other named
+        // types (alt_model_types: qwen38's qwen4_moe) are served by name too, no flag.
+        if (ae && m->model_type != ae->model_type
+            && std::find(ae->alt_model_types.begin(), ae->alt_model_types.end(), m->model_type) == ae->alt_model_types.end()) {
           it.detail = m->model_type + "?  " + it.detail;
         }
         if (arch.empty()) {

@@ -70,7 +70,7 @@ with, not the engine's name for the family, so two of the four differ from the a
 
 | Architecture | `model_type` in `config.json` |
 | --- | --- |
-| `qwen38` (Qwen3.8 Flash-Next) | `qwen4_exp` |
+| `qwen38` (Qwen3.8 Flash-Next, Qwen4-35B-A3B) | `qwen4_exp`, `qwen4_moe` |
 | `qwen35` (Qwen3.8-27B) | `qwen3_5` |
 | `llama` (Nanbeige4.3-33B) | `llama` |
 | `flint` (Recursive Flint) | `flint` |

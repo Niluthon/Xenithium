@@ -165,14 +165,16 @@ void test_select(xenithium::Fabric &f) {
 // ---------------------------------------------------------------- the decode block
 struct Model {
   k::QsaShape s;  // cards = 1
-  std::vector<float> qkv;  // [24 x (q 256 | gate 256) | k 2 x 256 | v 2 x 256][H]
+  std::vector<float> qkv;  // [q_heads x (q 256 | gate 256) | kv_heads x 256 | kv_heads x 256][H]
   std::vector<float> idx;  // [640][H]
-  std::vector<float> o;  // [H][24 x 256]
+  std::vector<float> o;  // [H][q_heads x 256]
   std::vector<float> qn, kn, iqn, ikn;
 };
-Model make_model(int H, uint32_t seed) {
+// The family's two checkpoint sizes: 24 q / 2 kv heads (12 per kv head, Qwen3.8-Flash-Next) and
+// 16 q / 2 kv (8 per kv head, Qwen4-35B-A3B). The defaults are the first one's.
+Model make_model(int H, uint32_t seed, int q_heads = 24, int kv_heads = 2) {
   Model m;
-  m.s = k::QsaShape{H, 24, 2, 1, 0, 1e-6f, k::QsaKv::i8};
+  m.s = k::QsaShape{H, q_heads, kv_heads, 1, 0, 1e-6f, k::QsaKv::i8};
   std::mt19937 rng(seed);
   std::normal_distribution<float> nd(0.f, 1.f);
   auto fill = [&](std::vector<float> &v, size_t n, float sd) {
@@ -919,9 +921,9 @@ void test_cards_owner(xenithium::Fabric &f, const Model &m, k::QsaKv kv, const c
 // (o_proj over arbitrary bf16 attn values, another k order) gets the step bound. Chunks: at 6
 // (inside the first blocks: the ring), and at 2,000 across the 512-block budget (batches with and
 // without score / select).
-Model make_int_model(int H, uint32_t seed) {
+Model make_int_model(int H, uint32_t seed, int q_heads = 24, int kv_heads = 2) {
   Model m;
-  m.s = k::QsaShape{H, 24, 2, 1, 0, 1e-6f, k::QsaKv::i8};
+  m.s = k::QsaShape{H, q_heads, kv_heads, 1, 0, 1e-6f, k::QsaKv::i8};
   std::mt19937 rng(seed);
   std::uniform_int_distribution<int> c127(-127, 127), c3(-3, 3);
   std::normal_distribution<float> nd(0.f, 1.f);
@@ -1078,8 +1080,8 @@ void test_rows(xenithium::Fabric &f, const Model &m, k::QsaKv kv, int p0, int M,
 // split: the KV split by tokens (the two-level merge: attn held to a bound; each card's half pages == one card's rows at
 // the positions it owns); its prefill instance walks a row's whole half and sends the states itself (p0 0: a row
 // without a token on one side).
-void test_rows_cards(xenithium::Fabric &f, k::QsaKv kv, int p0, int M, bool split = false) {
-  const Model m = make_int_model(2560, 29);
+void test_rows_cards(xenithium::Fabric &f, k::QsaKv kv, int p0, int M, bool split = false, const Model *model = nullptr) {
+  const Model m = model ? *model : make_int_model(2560, 29);
   const int C = static_cast<int>(f.size()), H = m.s.hidden, B = k::kQsaRowsBatch, R4 = M + 4;
   std::mt19937 rng(7300u + p0 + M);
   std::uniform_int_distribution<int> xi(-4, 4);
@@ -1896,49 +1898,61 @@ int main() {
     const bool two = loader.size() > 1;
     xenithium::Fabric f(loader, two ? std::vector<size_t>{0, 1} : std::vector<size_t>{0});
     test_select(f);
-    const Model model = make_model(2560, 21);
-    test_decode(f, model, k::QsaKv::i8, "model dims (h 2560, 24 q / 2 kv heads)");
-    test_decode(f, model, k::QsaKv::bf16, "model dims (h 2560, 24 q / 2 kv heads)");
-    test_decode(f, model, k::QsaKv::i8v4, "model dims (h 2560, 24 q / 2 kv heads)");  // K int8, V int4
-    test_segments(f, model, k::QsaKv::i8, "model dims, int8 KV:");
-    test_segments(f, model, k::QsaKv::i8v4, "model dims, int8-v4 KV:");
-    test_every(f, model, k::QsaKv::i8v4, "model dims");
-    test_every(f, model, k::QsaKv::bf16, "model dims");
-    // draft trees on one card (every KV dtype, every context), two cards (int8, one context)
-    test_tree_refusals(f, model);
-    for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) test_trees(f, 1, model, kv, {1500, 3000, 9000, 16400}, "trees");
-    if (f.size() > 1) test_trees(f, 2, model, k::QsaKv::i8, {9000}, "trees");
-    if (f.size() > 1) {
-      test_cards(f, model, k::QsaKv::i8, "int8 KV");
-      test_cards(f, model, k::QsaKv::bf16, "bf16 KV");
-      test_cards(f, model, k::QsaKv::i8v4, "int8-v4 KV");
-    }
-    if (loader.size() >= 4) {  // TP4 (a kv head on two cards, 6 q heads per card)
-      xenithium::Fabric f4(loader, {0, 1, 2, 3});
-      test_cards(f4, model, k::QsaKv::i8, "int8 KV");
-      test_cards(f4, model, k::QsaKv::bf16, "bf16 KV");
-      test_cards(f4, model, k::QsaKv::i8v4, "int8-v4 KV");
-      test_cards_owner(f4, model, k::QsaKv::i8v4, "int8-v4 KV");
-      test_cards_owner(f4, model, k::QsaKv::bf16, "bf16 KV");
-      test_rows_cards(f4, k::QsaKv::i8, 2000, 300);
-      test_rows_cards(f4, k::QsaKv::i8v4, 2000, 300);
-      for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) test_trees(f4, 4, model, kv, {3000, 16400}, "trees");
-      // the KV split by tokens
-      for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) test_cards_split(f4, model, kv, kv_name(kv));
-      test_rows_cards(f4, k::QsaKv::i8, 2000, 300, true);
-      test_rows_cards(f4, k::QsaKv::i8v4, 2000, 300, true);
-      test_rows_cards(f4, k::QsaKv::i8, 0, 300, true);  // from position 0: its row has no token on side 1 (empty states still cross)
-      for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::i8v4}) test_trees(f4, 4, model, kv, {3000, 16400}, "trees, KV split by tokens", true);
-    } else {
-      std::printf("[SKIP] four-card QSA: %zu card(s) visible\n", loader.size());
-    }
-    {
-      const Model im = make_int_model(2560, 23);
-      test_rows(f, im, k::QsaKv::i8, 6, 37, "integer data,");
-      test_rows(f, im, k::QsaKv::i8, 2000, 300, "integer data,");
-      test_rows(f, im, k::QsaKv::bf16, 2000, 300, "integer data,");
-      test_rows(f, im, k::QsaKv::i8v4, 2000, 300, "integer data,");
-    }
+    // Every gate below runs on each head geometry the attention kernel builds an instance for. Which
+    // instance a shape takes is QsaShape::attn_grp: 12 q heads per kv head (24 q / 2 kv, the Flash-Next
+    // checkpoints), 8 (16 q / 2 kv, Qwen4-35B-A3B); with the heads split over further cards, 6 and 4.
+    auto run_geometry = [&](int H, int qh, int kvh, const char *tag, const char *long_tag) {
+      const Model model = make_model(H, 21, qh, kvh);
+      const std::string seg8 = std::string(tag) + ", int8 KV:", seg4 = std::string(tag) + ", int8-v4 KV:";
+      test_decode(f, model, k::QsaKv::i8, long_tag);
+      test_decode(f, model, k::QsaKv::bf16, long_tag);
+      test_decode(f, model, k::QsaKv::i8v4, long_tag);  // K int8, V int4
+      test_segments(f, model, k::QsaKv::i8, seg8.c_str());
+      test_segments(f, model, k::QsaKv::i8v4, seg4.c_str());
+      test_every(f, model, k::QsaKv::i8v4, tag);
+      test_every(f, model, k::QsaKv::bf16, tag);
+      // draft trees on one card (every KV dtype, every context), two cards (int8, one context)
+      test_tree_refusals(f, model);
+      for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) test_trees(f, 1, model, kv, {1500, 3000, 9000, 16400}, "trees");
+      if (f.size() > 1) test_trees(f, 2, model, k::QsaKv::i8, {9000}, "trees");
+      if (f.size() > 1) {
+        test_cards(f, model, k::QsaKv::i8, "int8 KV");
+        test_cards(f, model, k::QsaKv::bf16, "bf16 KV");
+        test_cards(f, model, k::QsaKv::i8v4, "int8-v4 KV");
+      }
+      if (loader.size() >= 4) {  // TP4 (a kv head on two cards, 6 q heads per card)
+        xenithium::Fabric f4(loader, {0, 1, 2, 3});
+        const Model im = make_int_model(H, 29, qh, kvh);
+        test_cards(f4, model, k::QsaKv::i8, "int8 KV");
+        test_cards(f4, model, k::QsaKv::bf16, "bf16 KV");
+        test_cards(f4, model, k::QsaKv::i8v4, "int8-v4 KV");
+        test_cards_owner(f4, model, k::QsaKv::i8v4, "int8-v4 KV");
+        test_cards_owner(f4, model, k::QsaKv::bf16, "bf16 KV");
+        test_rows_cards(f4, k::QsaKv::i8, 2000, 300, false, &im);
+        test_rows_cards(f4, k::QsaKv::i8v4, 2000, 300, false, &im);
+        for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) test_trees(f4, 4, model, kv, {3000, 16400}, "trees");
+        // the KV split by tokens
+        for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) test_cards_split(f4, model, kv, kv_name(kv));
+        test_rows_cards(f4, k::QsaKv::i8, 2000, 300, true, &im);
+        test_rows_cards(f4, k::QsaKv::i8v4, 2000, 300, true, &im);
+        test_rows_cards(f4, k::QsaKv::i8, 0, 300, true, &im);  // from position 0: its row has no token on side 1 (empty states still cross)
+        for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::i8v4}) test_trees(f4, 4, model, kv, {3000, 16400}, "trees, KV split by tokens", true);
+      } else {
+        std::printf("[SKIP] four-card QSA: %zu card(s) visible\n", loader.size());
+      }
+      {
+        const Model im = make_int_model(H, 23, qh, kvh);
+        const std::string itag = std::string("integer data, ") + tag;
+        test_rows(f, im, k::QsaKv::i8, 6, 37, itag.c_str());
+        test_rows(f, im, k::QsaKv::i8, 2000, 300, itag.c_str());
+        test_rows(f, im, k::QsaKv::bf16, 2000, 300, itag.c_str());
+        test_rows(f, im, k::QsaKv::i8v4, 2000, 300, itag.c_str());
+      }
+    };
+    run_geometry(2560, 24, 2, "model dims", "model dims (h 2560, 24 q / 2 kv heads)");
+    run_geometry(2048, 16, 2, "qwen4_moe dims", "qwen4_moe dims (h 2048, 16 q / 2 kv heads, 8 per kv head)");
+    // 8 q / 2 kv heads over two cards: 4 per kv head, the narrowest instance the kernel builds.
+    run_geometry(2048, 8, 2, "8 q / 2 kv heads", "8 q / 2 kv heads (4 per card, the heads split over two)");
   } catch (const std::exception &e) {
     std::printf("[FAIL] exception: %s\n", e.what());
     ++g_failures;

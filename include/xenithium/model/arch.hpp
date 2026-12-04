@@ -175,6 +175,9 @@ struct ArchEntry {
   std::string_view model_type;  // config.json model_type of the checkpoints it serves (others match by architectures)
   bool (*matches)(const ModelConfig &);
   std::unique_ptr<Arch> (*create)(const ModelConfig &);
+  // Other config.json model_types the entry names in `matches` (a family's second checkpoint size:
+  // qwen38 serves qwen4_exp and qwen4_moe). The launcher shows these without its "?" flag.
+  std::vector<std::string_view> alt_model_types;
 };
 
 const std::vector<ArchEntry> &arch_registry();

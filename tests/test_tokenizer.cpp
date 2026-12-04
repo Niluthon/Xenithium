@@ -238,6 +238,51 @@ void test_detokenizer(const tx::Tokenizer &tok, bool flint) {
   CHECK(s.empty(), "unknown ids decode to nothing");
 }
 
+// keep_thinking: a thinking-control special id is emitted as the parser's plain tag text instead
+// of dropped (a checkpoint whose model ends its reasoning with the special has that close in the
+// stream; see Detokenizer:keep_thinking). Every pair the tokenizer carries is checked, so this
+// passes on both spellings of the family (think_start / think_end and think / think); the
+// specials' names are assembled at runtime, other special ids keep dropping, and keeping is off
+// by default.
+void test_keep_thinking(const tx::Tokenizer &tok) {
+  auto sp = [](std::string_view n) { return std::string("<") + "|" + std::string(n) + "|" + ">"; };
+  const int32_t a = tok.token_id("A");
+  const std::string open = "<" "think>", close = "<" "/think>";
+  struct Pair {
+    std::string name;
+    std::string_view literal;
+  };
+  int checked = 0;
+  for (const Pair p : {Pair{sp("think_start"), open}, Pair{sp("think_end"), close}, Pair{open, open}, Pair{close, close}}) {
+    const int32_t id = tok.token_id(p.name.c_str());
+    if (id < 0 || !tok.is_special(id)) continue;
+    ++checked;
+    tx::Detokenizer d(tok, true);
+    d.keep_thinking(true);
+    std::string out;
+    for (int32_t id2 : {a, id, a}) {
+      d.push(id2);
+      d.take(out);
+    }
+    d.flush(out);
+    CHECK(out == "A" + std::string(p.literal) + "A", "keep_thinking maps %s to the tag text", p.name.c_str());
+    CHECK(stream(tok, {a, id, a}, true) == "AA", "%s drops when keeping is off", p.name.c_str());
+  }
+  const int32_t im_end = tok.token_id(sp("im_end").c_str());
+  if (im_end >= 0) {
+    tx::Detokenizer d(tok, true);
+    d.keep_thinking(true);
+    std::string out;
+    for (int32_t id : {a, im_end, a}) {
+      d.push(id);
+      d.take(out);
+    }
+    d.flush(out);
+    CHECK(out == "AA", "a non-thinking special still drops while keeping");
+  }
+  if (!checked) std::printf("[SKIP] keep_thinking: no thinking-control specials in this tokenizer\n");
+}
+
 std::string byte_token_sp(int b) {
   char name[8];
   std::snprintf(name, sizeof name, "<0x%02X>", b);
@@ -284,12 +329,13 @@ int run_model(const std::string &model, const std::string &golden_path, bool sp,
 
   json::Value g;
   std::string gtext = read_all(golden_path);
-  CHECK(json::parse(gtext, g, &err), "golden parse (%s): %s", golden_path.c_str(), err.c_str());
-  const json::Value *cases = g.get_array("cases"), *dcases = g.get_array("decode_cases"), *meta = g.get_object("meta");
-  if (!cases || !dcases || !meta) {
-    std::printf("golden missing: %s\n", golden_path.c_str());
-    return 1;
-  }
+  if (!std::getenv("XENITHIUM_TOKENIZER_NO_GOLDEN")) {  // structural gates only (a checkpoint without its own golden)
+    CHECK(json::parse(gtext, g, &err), "golden parse (%s): %s", golden_path.c_str(), err.c_str());
+    const json::Value *cases = g.get_array("cases"), *dcases = g.get_array("decode_cases"), *meta = g.get_object("meta");
+    if (!cases || !dcases || !meta) {
+      std::printf("golden missing: %s\n", golden_path.c_str());
+      return 1;
+    }
   CHECK(std::to_string(tok.vocab_size()) == meta->get("vocab_size")->str, "vocab_size %d", tok.vocab_size());
   for (const json::Value &sid : meta->get_array("special_ids")->arr)
     CHECK(tok.is_special(std::stoi(sid.str)), "special id %s", sid.str.c_str());
@@ -336,10 +382,6 @@ int run_model(const std::string &model, const std::string &golden_path, bool sp,
   }
   std::printf("golden: %zu cases, %zu tokens, %zu encode mismatches; %zu decode-only checks, %zu decode mismatches\n",
               n_cases, n_tokens, enc_bad, n_dec, dec_bad);
-
-  if (sp) test_detokenizer_sp(tok);
-  else test_detokenizer(tok, flint);
-  CHECK(!tok.encode("\xFF\xE2\x82" "abc").empty(), "invalid UTF-8 input encodes (as U+FFFD)");
 
   // load refuses a split pattern it does not implement (the classic pattern with \p{N} dropped).
   if (!sp) {
@@ -397,6 +439,14 @@ int run_model(const std::string &model, const std::string &golden_path, bool sp,
     std::printf("encode: cold cache %zu KB, %zu tokens: %.2f M tok/s; %.1f MB, %zu tokens: %.2f M tok/s (%.1f MB/s)\n",
                 big.size() / 1024, n1, n1 / cold / 1e6, text.size() / 1e6, n, n / warm / 1e6, text.size() / warm / 1e6);
   }
+  }
+
+  // The structural gates run with or without a golden: the streaming detokenizer, the thinking
+  // specials, and the invalid-input guard.
+  if (sp) test_detokenizer_sp(tok);
+  else test_detokenizer(tok, flint);
+  if (!sp && !flint) test_keep_thinking(tok);  // the byte-level Qwen-family tokenizer
+  CHECK(!tok.encode("\xFF\xE2\x82" "abc").empty(), "invalid UTF-8 input encodes (as U+FFFD)");
   return 0;
 }
 
