@@ -51,6 +51,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "xenithium/core/admission.hpp"
@@ -432,6 +433,10 @@ class BatchEngine final : public Engine {
   void start(EventSink *sink) override;
   void stop() override;
   void submit(uint64_t id, std::vector<int32_t> prompt, const SamplingParams &params) override;
+  // Enqueues several requests under one lock, so the same iteration's merge window sees all of them: a
+  // caller that means "these prompts arrive together" gets one drain, not whatever the loop caught
+  // between two submit() calls.
+  void submit_many(const std::vector<std::pair<uint64_t, std::vector<int32_t>>> &reqs, const SamplingParams &params);
   void cancel(uint64_t id) override;
   Stats stats() const override;
   const ModelInfo &model() const override { return cfg_.model; }
