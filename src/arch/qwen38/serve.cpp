@@ -24,6 +24,7 @@
 #include "xenithium/arch/qwen38/runtime_vram.hpp"
 #include "xenithium/kernels/gemm/onednn_pf.hpp"
 #include "xenithium/kernels/moe/moe.hpp"
+#include "xenithium/kernels/moe/moe_rows.hpp"
 #include "xenithium/load/dense_layout.hpp"
 #include "xenithium/memory/demand.hpp"
 #include "xenithium/model/arch.hpp"
@@ -50,13 +51,18 @@ int step_rows_cap_of(const serve::Options &o) {
 }
 
 // The prefill experts' form when --prefill-moe is auto. Four cards take W4A8: their block kernels read int8 x and h on
-// s8 x s4 DPAS (prompt read +3.1..3.4 % over w4a16 at 32K-128K, KL to the reference 0.038 against w4a16's 0.047). Two
-// cards keep w4a16: their W4A8 blocks read the prompt at the same speed (the cold experts' reads set the pace there) and
-// change the numerics. One card's W4A8 is the older per-segment form, slower than the W4A16 blocks. FP8 experts have
-// one form, W8A16 (experts_option_conflict refuses the int4 forms).
+// s8 x s4 DPAS (prompt read +3.1..3.4 % over w4a16 at 32K-128K, KL to the reference 0.038 against w4a16's 0.047). One
+// card takes it where the W4A8 block kernels serve its expert columns (Qwen4-35B-A3B's 512: prompt read +9.2 % over the
+// W4A16 blocks at 32K); one card without that shape (Flash-Next's 640 columns) has only the older per-segment W4A8 and
+// keeps w4a16. Two cards keep w4a16: their W4A8 blocks read the prompt at the same speed (the cold experts' reads set the
+// pace there) and change the numerics. FP8 experts have one form, W8A16 (experts_option_conflict refuses the int4 forms).
 std::string_view prefill_moe_of(const serve::Options &o, const Config &c) {
   if (o.prefill_moe != "auto") return o.prefill_moe;
-  return o.tp == 4 && !c.fp8_experts() ? "w4a8" : "w4a16";
+  if (c.fp8_experts()) return "w4a16";
+  kernels::MoeShape card = moe_shape(c, o.tp, true);
+  card.rot = c.w_rotate;
+  const bool a8_blocks = o.tp == 4 || (o.tp == 1 && kernels::moe_rows_blk8_shape(card));
+  return a8_blocks ? "w4a8" : "w4a16";
 }
 
 // --mtp DIR, or self: the MTP layer shipped in the model's own checkpoint (Qwen4: mtp.*, in the target's expert format),

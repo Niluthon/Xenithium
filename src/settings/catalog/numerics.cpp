@@ -52,14 +52,14 @@ constexpr Setting kEntries[] = {
      .needs = {Capability::moe_numerics},
      .brief = "qwen38: precision of the expert activations while reading the prompt.\n"
          "\n"
-         "`auto`  `w4a8` on four cards, `w4a16` on one or two (the default)\n"
+         "`auto`  `w4a8` on four cards and on one card where its block kernels serve the experts (Qwen4-35B-A3B), else `w4a16` (the default)\n"
          "`w4a8`  int8 activations\n"
          "`w4a16`  the same numerics as generation\n"
          "`w4a16-fast`  bf16 activations, the 4-bit weights unpacked in fewer steps\n"
          "\n"
-         "Gives (`w4a8` on four cards): + prompt reading speed, about 3 % over `w4a16`.\n"
+         "Gives (`w4a8` on four cards): + prompt reading speed, about 3 % over `w4a16`; on one card with Qwen4-35B-A3B about 9 %.\n"
          "Takes (`w4a8`, `w4a16-fast`): - exactness: the output changes slightly.\n"
-         "Note: on two cards `w4a8` reads the prompt as fast as `w4a16` (the cold experts' reads set the pace); on one card slower."},
+         "Note: on two cards `w4a8` reads Flash-Next's prompt as fast as `w4a16` (the cold experts' reads set the pace); on one card (640 expert columns, no W4A8 block kernels) slower."},
     {.key = "XEN_PREFILL_DENSE", .flag = "--prefill-dense", .label = "Prefill dense trunk", .group = Group::numerics, .kind = Kind::choice,
      .bounds = {.choices = kPrefillDenseChoices}, .bind = bind<&serve::Options::prefill_dense>(), .value_hint = "w8a8|w8a8-row|w8a16",
      .needs = {Capability::moe_numerics}, .output = Output::numerics,
