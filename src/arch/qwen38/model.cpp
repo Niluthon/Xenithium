@@ -493,7 +493,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
         mr.row = static_cast<int32_t *>(dev(pz.moe_row));
         mr.seg = static_cast<int32_t *>(dev(pz.moe_seg));
         mr.seg_n = static_cast<int32_t *>(dev(pz.moe_seg_n));
-        // the W4A16 routed experts by 32-row block (moe_rows_gu.cpp)
+        // the W4A16 and FP8 routed experts by 32-row block (moe_rows_gu.cpp, moe_rows_fp8_blk.cpp)
         mr.blk = static_cast<int32_t *>(dev(pz.moe_blk));
         mr.blk_n = static_cast<int32_t *>(dev(pz.moe_blk_n));
         mr.h = static_cast<bf16 *>(dev(pz.moe_h));

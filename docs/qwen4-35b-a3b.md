@@ -22,7 +22,8 @@ What the engine adds for it:
   [128, 128], e4m3), the per-expert FP8 tensors (`weight` + F32 `weight_scale_inv` per 128 x 128 block) and the
   `mtp.*` layer in the validator.
 - **FP8 routed experts** (`kernels/moe/moe_fp8.hpp`): the e4m3 codes widened in the DPAS tile with their block scales
-  (W8A16), for `moe_decode` and `moe_rows`, one card or expert TP (each card holds half of every expert). The trunk
+  (W8A16), for `moe_decode` and `moe_rows`, one card or expert TP (each card holds half of every expert). A prompt's
+  experts run a work-group per block of up to 32 rows of one expert, each tile widened once per block. The trunk
   and the MTP layer's experts load from the same FP8 checkpoint. FP8 experts run without W4A8, without the rotated
   basis, without the CPU expert path and in steps of at most 32 rows: the server refuses `--prefill-moe w4a8` /
   `w4a16-fast`, `--decode-moe w4a8` and wider steps with them, naming the setting.
@@ -111,9 +112,17 @@ On one card every expert fits in VRAM (15.5 GiB of int4 blobs); the one-card pre
 RAM (`XEN_HOT` sets the count by hand). Until the pool fills they are lent back into its free pages. Once the pool is
 full a cold expert is read over PCIe in place: decode then pays about 0.12 ms per cold expert a step needs.
 
+The published FP8 checkpoint has its own presets: `models/presets/qwen4-35b-a3b-fp8.env` (the checkpoint at
+`~/models/Qwen4-35B-A3B-FP8`) and `qwen4-35b-a3b-fp8.tp2.env` (two cards, every expert in VRAM). They take the two-card
+int4 preset's prompt settings that FP8 experts accept: 8-bit K with rotated 4-bit V (`XEN_KV=int8-v4`), a long prompt's
+rows split between the cards (`XEN_PREFILL_OWNER_ROWS=1`) and its attention on integer XMX, 256 rows per launch
+(`XEN_QSA_PREFILL=xmx`, `XEN_QSA_PREFILL_ROWS=256`). The experts stay W8A16 (`XEN_PREFILL_MOE=auto`); the int4 forms
+are refused. For the checkpoint's numbers at their highest precision set `XEN_KV=bf16`, `XEN_QSA_PREFILL=simd` and
+`XEN_PREFILL_DENSE=w8a16`.
+
 ```
 ./build/xenithium-server --model ~/models/Qwen4-35B-A3B-Abliterated-W4A16-AutoRound --tp 2 --mtp self --kv int8-v4 ...
-./build/xenithium-server --model ~/models/qwen4-35b-a3b-fp8 --tp 2 --mtp self ...      # FP8 as published
+./build/xenithium-server --model ~/models/Qwen4-35B-A3B-FP8 --tp 2 --mtp self ...      # FP8 as published
 ```
 
 KV per token per card at TP2 (11 QSA layers with the MTP layer, bf16 indexer cache):
