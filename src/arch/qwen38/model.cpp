@@ -1039,9 +1039,11 @@ Model::~Model() {
   if (seg_pin_) fab_.release(seg_pin_);
   if (lg_host_) fab_.release(lg_host_);
   if (pf_ple_) fab_.release(pf_ple_);
-  for (auto &r : snaps_)
+  for (auto &r : snaps_) {
+    snap_wait(r, false);
     for (void *h : r.host)
       if (h) fab_.release(h);
+  }
 }
 
 void Model::use_slot(int slot) {

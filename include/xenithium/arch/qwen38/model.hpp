@@ -1177,12 +1177,17 @@ class Model {
     kernels::PleContext ple;
     bool used = false;
     void *host[kMaxCards] = {};
+    // Last GPU copy touching host[c] (save D2H or restore H2D); snap_free / reuse / release wait on these.
+    sycl::event ev[kMaxCards];
+    bool ev_valid[kMaxCards] = {};
   };
   std::vector<SnapRec> snaps_;
   int snap_cap_ = 0;
   void *snap_stage_[kMaxCards] = {};
+  sycl::event snap_stage_ev_[kMaxCards];  // the staging buffer's last reader per card (the next copy waits on it)
   int32_t *fork_pages_[kMaxCards] = {};
   std::vector<std::pair<void *, size_t>> snap_pieces(int c, int slot) const;  // the slot's state buffers on card c
+  void snap_wait(SnapRec &r, bool throw_err = true);
   void snap_copy(int slot, SnapRec &r, bool save);
   int pf_run_slot() const;  // prefill.cpp: the pending split call's slot, -1 = none
   // One sequence slot's host state.

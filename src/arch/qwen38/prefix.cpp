@@ -7,11 +7,13 @@
 // transfer (nothing waits); a restore copies host -> staging -> the pieces. A fork copies the source's KV pages below the
 // snapshot (every QSA layer's K / V / scales / compressed keys and the drafter's) into the destination's pages with
 // kernels:kv_copy_pages, then restores.
-#include <cstdio>
 #include <algorithm>
+#include <cstdio>
+#include <exception>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 #include "model_internal.hpp"
 #include "xenithium/kernels/attention/kv_copy.hpp"
@@ -51,24 +53,61 @@ size_t Model::snap_bytes(int c) const {
   return b;
 }
 
+// Waits for the last GPU copy that touches r.host[c] on every card (a save's device-to-host copy, a restore's
+// host-to-device copy). With throw_err false (teardown) an error of the copy is swallowed.
+void Model::snap_wait(SnapRec &r, bool throw_err) {
+  std::exception_ptr first_err;
+  for (int c = 0; c < nc_; ++c) {
+    if (!r.ev_valid[c]) continue;
+    r.ev_valid[c] = false;
+    sycl::event e = std::move(r.ev[c]);
+    r.ev[c] = sycl::event{};
+    try {
+      e.wait_and_throw();
+    } catch (...) {
+      if (!first_err) first_err = std::current_exception();
+    }
+  }
+  if (first_err && throw_err) std::rethrow_exception(first_err);
+}
+
 void Model::snap_copy(int slot, SnapRec &r, bool save) {
+  if (save) snap_wait(r);  // never overwrite r.host[c] while a prior save / restore copy of it is still queued
   for (int c = 0; c < nc_; ++c) {
     auto &q = fab_.compute(c);
     char *stage = static_cast<char *>(snap_stage_[c]);
     const auto pieces = snap_pieces(c, slot);
     size_t total = 0;
     for (const auto &p : pieces) total += p.second;
+    // The staging buffer is shared by every snapshot: its previous reader (the last save's host copy, the last
+    // restore's piece kernels) is done before it is written again. The event of that reader is the dependency; nothing
+    // waits on the host.
+    const std::vector<sycl::event> stage_free{snap_stage_ev_[c]};
     // Kernels, not d2d memcpys the next step's kernels may overtake; the host copy and the kernels on each other's
     // events explicitly (the in-order queue alone did not order a copy and a kernel on the B60, L0 v2)
     std::vector<sycl::event> deps;
-    if (!save) deps.push_back(q.memcpy(stage, r.host[c], total));
+    if (!save) {
+      sycl::event in = q.memcpy(stage, r.host[c], total, stage_free);
+      r.ev[c] = in;  // the last copy that touches r.host[c]
+      r.ev_valid[c] = true;
+      deps.push_back(in);
+    } else {
+      deps = stage_free;
+    }
     std::vector<sycl::event> done;
     size_t off = 0;
     for (const auto &[dev, n] : pieces) {
-      done.push_back(save ? k::copy_by_kernel(q, stage + off, dev, n) : k::copy_by_kernel(q, dev, stage + off, n, deps));
+      done.push_back(save ? k::copy_by_kernel(q, stage + off, dev, n, deps) : k::copy_by_kernel(q, dev, stage + off, n, deps));
       off += n;
     }
-    if (save) q.memcpy(r.host[c], stage, total, done);
+    if (save) {
+      sycl::event out = q.memcpy(r.host[c], stage, total, done);
+      r.ev[c] = out;
+      r.ev_valid[c] = true;
+      snap_stage_ev_[c] = out;  // the stage's last reader
+    } else {
+      snap_stage_ev_[c] = q.ext_oneapi_submit_barrier(done);  // the pieces were all read from the stage
+    }
   }
 }
 
@@ -87,8 +126,16 @@ int Model::snap_save(int slot) {
     id = static_cast<int>(snaps_.size()) - 1;
   }
   SnapRec &r = snaps_[static_cast<size_t>(id)];
+  snap_wait(r);  // a copy still queued on this id's host buffers finishes before they are reused
+  bool need_alloc = false;
   for (int c = 0; c < nc_; ++c)
-    if (!r.host[c]) r.host[c] = fab_.alloc_host(std::max<size_t>(snap_bytes(c), 4096));
+    if (!r.host[c]) need_alloc = true;
+  if (need_alloc) {
+    // pinning host memory while a compute queue still has DMA in flight can race it (snap_prepin normally pins ahead)
+    for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();
+    for (int c = 0; c < nc_; ++c)
+      if (!r.host[c]) r.host[c] = fab_.alloc_host(std::max<size_t>(snap_bytes(c), 4096));
+  }
   r.pos = sq.pos;
   r.rope_delta = sq.rope_delta;
   r.gdn_par = sq.gdn_par;
@@ -101,6 +148,8 @@ int Model::snap_save(int slot) {
 
 int Model::snap_prepin(int n) {
   int done = 0;
+  if (n > 0 && static_cast<int>(snaps_.size()) < snap_cap_)
+    for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();  // no-op at start-up; keeps a later call from pinning mid-DMA
   while (done < n && static_cast<int>(snaps_.size()) < snap_cap_) {
     snaps_.emplace_back();  // unused: snap_save picks it before growing the store
     for (int c = 0; c < nc_; ++c) snaps_.back().host[c] = fab_.alloc_host(std::max<size_t>(snap_bytes(c), 4096));
@@ -113,11 +162,18 @@ int Model::snap_prepin(int n) {
 
 void Model::snap_sync() {
   for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();
+  for (auto &r : snaps_)
+    for (int c = 0; c < nc_; ++c) {
+      r.ev[c] = sycl::event{};
+      r.ev_valid[c] = false;
+    }
 }
 
 void Model::snap_free(int id) {
   if (id < 0 || id >= static_cast<int>(snaps_.size()) || !snaps_[static_cast<size_t>(id)].used) throw std::invalid_argument("qwen38 model: no such snapshot");
-  snaps_[static_cast<size_t>(id)].used = false;  // the host buffers stay; a later copy queues behind the last (in order)
+  SnapRec &r = snaps_[static_cast<size_t>(id)];
+  r.used = false;
+  snap_wait(r);  // an eviction never leaves a queued copy touching r.host[c]
 }
 
 void Model::snap_restore(int slot, int id) {
