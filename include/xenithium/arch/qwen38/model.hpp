@@ -766,7 +766,8 @@ class Model {
   // The GDN trunk's GPTQ calibration inputs. While set, every EAGER decode step (set_graphs(false) first: replayed
   // graphs never call it) calls fn after each linear-attention layer with that layer's input rows x bf16 [rows][hidden]
   // (card 0's copy; the cards agree) and out_proj's input core bf16 [rows][value width] (both cards' halves joined,
-  // card 0 first); fn returns false to stop. It waits on both cards per layer: calibration only.
+  // card 0 first); fn returns false to stop. The rows are copied into pinned host memory by the step's own queues and fn
+  // runs after the step ends: calibration only.
   using GdnCapture = std::function<bool(int layer, int rows, const uint16_t *x, const uint16_t *core)>;
   void set_gdn_capture(GdnCapture fn) { gdn_cap_ = std::move(fn); }
   // ModelOptions::gdn_scan from the next prefill call on (a probe switch for gates that cut prompts
@@ -1088,6 +1089,14 @@ class Model {
   std::unique_ptr<ExpertStore> experts_;
   std::unique_ptr<Head> head_;
   GdnCapture gdn_cap_;  // (set_gdn_capture)
+  // The capture's pinned staging, per layer [x rows][card 0's core rows][card 1's]..., kGdnCapRowsMax rows each: a
+  // wait inside the submission would hold the cards at the step's PLE wait, which the host releases only after it.
+  static constexpr int kGdnCapRowsMax = kernels::kStepRows64;
+  uint16_t *gdn_cap_host_ = nullptr;
+  int gdn_cap_rows_ = 0;  // the rows of the step whose copies are pending (0: none)
+  size_t gdn_cap_layer_elems() const;
+  void gdn_cap_stage(int layer, int rows);  // queues layer's copies (the step's submission)
+  void gdn_cap_deliver();                   // after the step: fn per linear layer, in order
   std::unique_ptr<HeadCands> cands_;  // the sampling candidates (logits_cands)
   std::unique_ptr<PleTable> ple_tab_;
   HcSet hs_;

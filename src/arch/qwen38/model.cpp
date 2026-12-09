@@ -1701,6 +1701,7 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
     if (__atomic_load_n(&ple_words_[32 + 16 * c], __ATOMIC_ACQUIRE) != 0u)
       throw std::runtime_error("qwen38 model: card " + std::to_string(c) + " timed out waiting for the step's PLE rows");
   dec_finish();  // XEN_DEC_PROFILE: the replayed step's stamps
+  if (gdn_cap_rows_ > 0) gdn_cap_deliver();
   t_.submit = std::chrono::duration<double, std::milli>(t2 - t1).count();
   t_.wait = since_ms(t2);
   if (rec_ && rec_->due()) save_ranking();  // once a period, the step done (a ~0.1 MB copy + the file)
@@ -1919,6 +1920,36 @@ void Model::dec_final_mix(int rows) {
   }
 }
 
+size_t Model::gdn_cap_layer_elems() const {
+  return static_cast<size_t>(kGdnCapRowsMax) * (static_cast<size_t>(cfg_.hidden) + static_cast<size_t>(nc_) * static_cast<size_t>(gs_.shape_of(0).val_w()));
+}
+
+void Model::gdn_cap_stage(int layer, int rows) {
+  if (rows > kGdnCapRowsMax) throw std::invalid_argument("qwen38 model: the GDN capture takes steps of up to " + std::to_string(kGdnCapRowsMax) + " rows, not " + std::to_string(rows));
+  if (!gdn_cap_host_) gdn_cap_host_ = static_cast<uint16_t *>(fab_.alloc_host(static_cast<size_t>(cfg_.layers) * gdn_cap_layer_elems() * 2));
+  const size_t H = static_cast<size_t>(cfg_.hidden), VWc = static_cast<size_t>(gs_.shape_of(0).val_w()), R = static_cast<size_t>(rows);
+  uint16_t *dst = gdn_cap_host_ + static_cast<size_t>(layer) * gdn_cap_layer_elems();
+  fab_.compute(0).memcpy(dst, cards_[0]->xa, R * H * 2);
+  for (int c = 0; c < nc_; ++c)
+    fab_.compute(c).memcpy(dst + kGdnCapRowsMax * H + static_cast<size_t>(c) * kGdnCapRowsMax * VWc, cards_[static_cast<size_t>(c)]->gsc.core, R * VWc * 2);
+  gdn_cap_rows_ = rows;
+}
+
+void Model::gdn_cap_deliver() {
+  for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();
+  const size_t H = static_cast<size_t>(cfg_.hidden), VWc = static_cast<size_t>(gs_.shape_of(0).val_w()), R = static_cast<size_t>(gdn_cap_rows_);
+  gdn_cap_rows_ = 0;
+  std::vector<uint16_t> core(R * static_cast<size_t>(nc_) * VWc);  // [row][card][value width]
+  for (int l = 0; l < cfg_.layers && gdn_cap_; ++l) {
+    if (cfg_.full_attention[l]) continue;
+    const uint16_t *src = gdn_cap_host_ + static_cast<size_t>(l) * gdn_cap_layer_elems();
+    for (int c = 0; c < nc_; ++c)
+      for (size_t r = 0; r < R; ++r)
+        std::memcpy(&core[(r * static_cast<size_t>(nc_) + static_cast<size_t>(c)) * VWc], src + kGdnCapRowsMax * H + (static_cast<size_t>(c) * kGdnCapRowsMax + r) * VWc, VWc * 2);
+    if (!gdn_cap_(l, static_cast<int>(R), src, core.data())) gdn_cap_ = nullptr;
+  }
+}
+
 void Model::submit_step(int rows, int seg_key, int bound) {
   const int L = cfg_.layers, per = ms_.shape.per_card();
   const int seg_rows = seg_key_code(seg_key);  // the key's rows per segment (or seg_het)
@@ -1998,16 +2029,7 @@ void Model::submit_step(int rows, int seg_key, int bound) {
         dec_stamp(c, StepProfile::gdn);
       }
     }
-    if (gdn_cap_ && !cfg_.full_attention[l]) {  // calibration inputs (both cards submitted: safe to wait)
-      const size_t H = static_cast<size_t>(cfg_.hidden), VWc = static_cast<size_t>(gs_.shape_of(0).val_w()), R = static_cast<size_t>(rows);
-      std::vector<uint16_t> x(R * H), core(R * static_cast<size_t>(nc_) * VWc), part(R * VWc);
-      fab_.compute(0).memcpy(x.data(), cards_[0]->xa, x.size() * 2).wait();
-      for (int c = 0; c < nc_; ++c) {
-        fab_.compute(c).memcpy(part.data(), cards_[static_cast<size_t>(c)]->gsc.core, part.size() * 2).wait();
-        for (size_t r = 0; r < R; ++r) std::memcpy(&core[r * static_cast<size_t>(nc_) * VWc + static_cast<size_t>(c) * VWc], &part[r * VWc], VWc * 2);
-      }
-      if (!gdn_cap_(l, rows, x.data(), core.data())) gdn_cap_ = nullptr;
-    }
+    if (gdn_cap_ && !cfg_.full_attention[l]) gdn_cap_stage(l, rows);  // calibration inputs (delivered after the step)
     pair_parity_ ^= 1;
     for (int c = 0; c < nc_; ++c) {
       auto &q = fab_.compute(c);
