@@ -570,9 +570,10 @@ class Model {
   size_t snap_bytes(int c) const;  // one snapshot on card c
   int snap_capacity() const { return snap_cap_; }
   int snap_save(int slot);         // an id, -1 = every snapshot in use
-  // Pins the host buffers of up to n more snapshot ids ahead of their first use; the engine's idle work calls it after
-  // the load. Returns the ids pinned (0: all are).
+  // Pins the host buffers of up to n more snapshot ids ahead of their first use (the engine finishes this at startup
+  // before signalling ready / admitting requests). Returns the ids pinned (0: all are).
   int snap_prepin(int n);
+  bool snap_prepin_done() const { return static_cast<int>(snaps_.size()) >= snap_cap_; }
   void snap_restore(int slot, int id);
   void snap_fork(int dst, int src, int id);
   void snap_free(int id);

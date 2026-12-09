@@ -387,7 +387,7 @@ Xenithium serves as an immediate drop-in replacement for OpenAI API clients.
 | `/v1/completions` | `POST` | Raw text completions |
 | `/v1/responses` | `POST` | Stateless structured responses, instructions, and function execution |
 | `/v1/models` | `GET` | List currently loaded active model |
-| `/health`, `/version`, `/metrics` | `GET` | Health status probe, the version (`v0.2.0` for a release, `v0.2.0-5-gabc1234` five commits past it), real-time Level Zero metrics |
+| `/health`, `/version`, `/metrics` | `GET` | Health status probe (`503` with `Retry-After: 1` until the prefix-cache host buffers are pinned, then `200`), the version (`v0.2.0` for a release, `v0.2.0-5-gabc1234` five commits past it), real-time Level Zero metrics |
 
 ### Example: Tool Calling & Reasoning
 
