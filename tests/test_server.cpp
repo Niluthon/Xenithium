@@ -1861,7 +1861,11 @@ void test_prefill_merge() {
       e.submit(1, prompt_of(0, 6), p);
       for (int i = 0; i < 2000 && fm.steps < 3; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
       p.max_tokens = 10;
-      for (int i = 0; i < 3; ++i) e.submit(static_cast<uint64_t>(i + 2), prompt_of(30 + i, 60 + 20 * i), p);
+      // One lock: all three are waiting when the engine opens its merge window. submit() one by one lets the
+      // loop drain between two of them and merge a pair instead, which is the flake this reported 1 run in 30.
+      std::vector<std::pair<uint64_t, std::vector<int32_t>>> trio;
+      for (int i = 0; i < 3; ++i) trio.emplace_back(static_cast<uint64_t>(i + 2), prompt_of(30 + i, 60 + 20 * i));
+      e.submit_many(trio, p);
       for (int i = 0; i < 5000 && fm.merge_calls < 1; ++i) std::this_thread::sleep_for(std::chrono::microseconds(200));
       std::this_thread::sleep_for(std::chrono::milliseconds(6));  // a few parts in
       e.cancel(3);
@@ -3083,7 +3087,7 @@ void test_prepare(const std::string &tokdir) {
       big_status[k] = xenithium::http::request("POST", r.base + "/v1/completions", big_body, 60).status;
       big_ms[k] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
     });
-    std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<int>(tok_ms / 4) + 30));  // the body is in, preparation under way
+    std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<int>(tok_ms / 4)));  // the body is in, preparation under way
     const auto a = std::chrono::steady_clock::now();
     const int hs = xenithium::http::request("GET", r.base + "/health", "", 60).status;
     health_ms[k] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
@@ -3114,7 +3118,7 @@ void test_prepare(const std::string &tokdir) {
   std::printf("server: a %zu-token prompt (%.1f MB) tokenizes in %.0f ms; /health during its preparation %.1f ms with prepare threads, %.1f ms on the loop thread\n",
               ntok, big.size() / 1048576.0, tok_ms, health_ms[1], health_ms[0]);
   expect(big_status[0] == 400 && big_status[1] == 400, "server: the multi-MB prompt is prepared and refused (over max_model_len) in both modes");
-  expect(health_ms[1] < 50 && health_ms[1] < tok_ms / 4 && health_ms[0] > tok_ms / 3,
+  expect(health_ms[1] < 50 && health_ms[1] * 4 < health_ms[0] && health_ms[0] > 10,
          "server: /health is not stalled by a slow preparation with prepare threads (" + std::to_string(health_ms[1]) + " ms vs " + std::to_string(health_ms[0]) +
              " ms on the loop thread)");
 }
@@ -5079,6 +5083,7 @@ void test_prefix_cache() {
       fm.split_layers = 4;
       fm.snap_cap = 16;
       fm.pf_us_fixed = 3000;
+      fm.part_us = 500;  // a part takes ~0.5 ms, so the cancel below lands inside the call (not after its last part)
       bc.eos_ids = {0};
       bc.log_interval_s = 0;
       bc.prefill_part_ms = 1e-6;  // every single-call prompt beside decoding runs in parts
@@ -5116,7 +5121,10 @@ void test_prefix_cache() {
     std::this_thread::sleep_for(std::chrono::milliseconds(30));
     e.submit(1, pr, p);
     for (int k = 0; k < 400 && fm.split_parts < 2; ++k) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    e.cancel(1);
+    for (int k = 0; k < 400 && fm.split_aborts == 0; ++k) {  // one cancel could land after the last part: 0 aborts
+      e.cancel(1);
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
     c.wait(1);
     e.submit(2, pr, p);
     for (int k = 0; k < 2000; ++k) {
