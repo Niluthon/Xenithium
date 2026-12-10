@@ -111,10 +111,6 @@ size_t gdn_tree_S_elems(const GdnShape &s, int rows = kMaxRows);  // GdnState:tr
 size_t gdn_win_elems(const GdnShape &s);
 // Zero S and both windows (a fresh sequence; set *accept = 0 for its first step).
 sycl::event gdn_state_reset(sycl::queue &q, const GdnShape &s, const GdnState &st);
-// Tests and benches: the core for 9-16-row segments / replays past 8 rows in this process. 0 = by the environment
-// (XEN_GDN_HYB16, else the 16-row tree core), 1 = the 16-row tree core, 3 = HYB16 (one sequence's 9-16 rows after at most
-// 8 accepted rows as two calls of the 8-row tree core, else the 16-row tree core).
-void gdn_diag_core16(int mode);
 
 struct GdnScratch {
   gdn_bf16 *core = nullptr;  // [8][val_w] (the row shape's rows)

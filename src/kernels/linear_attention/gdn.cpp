@@ -3,39 +3,34 @@
 #include "linear_attention/gdn_core.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <stdexcept>
 
 #include <sycl/ext/intel/esimd.hpp>
 
+#include "xenithium/kernels/linear_attention/gdn_core16_form.hpp"
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/kernels/rows.hpp"
-
-#include <cstdlib>
+#include "xenithium/rt/card.hpp"
 
 namespace xenithium::kernels {
 namespace {
 
 using namespace gdn_detail;
 
-std::atomic<int> g_core16{0};  // gdn_diag_core16
-
 // The core for this call: 4-row segments here, 8-row segments or an 8-row log in gdn_core8.cpp (both 128 GRF), past 8
-// rows the 16-row tree core (the 256-GRF library).
+// rows the 16-row tree core (the 256-GRF library), or one sequence's 9-16 rows as two calls of the 8-row tree core where
+// the card's launch rule picks them (gdn_core16_form.hpp).
 template <bool SWISH>
 sycl::event core_launch(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, const GdnWeights &w, const GdnState &st, int parity, const float *ystep,
                         bf16 *core_out) {
   const int sr = st.seg ? seg_size(rows, st.seg_rows) : rows;
-  // XEN_GDN_HYB16=1: one sequence's 9-16-row segment whose replay is at most 8 rows runs as two calls of the 8-row tree core
-  // (gdn_core.hpp CHUNK) instead of the 16-row core: that core's 114 KB of SLM leave one work-group per Xe core, a card's value
-  // heads run in two waves, and the 8-row core's work-groups fit twice per Xe core. The same bits. Other 9-16-row steps
-  // (replays past 8 rows, several sequences) stay on the 16-row core: there the calls are not faster.
-  static const bool hyb16_env = [] { const char *e = std::getenv("XEN_GDN_HYB16"); return e && e[0] == '1'; }();
-  const int m16 = g_core16.load(std::memory_order_relaxed);  // tests and benches: 1 the 16-row core, 3 HYB16
-  const bool hyb16 = m16 ? m16 == 3 : hyb16_env;
-  if (hyb16 && st.seg && sr > kGdnMaxRows && st.accept_max <= kGdnMaxRows && seg_count(rows, st.seg_rows) == 1)
-    return core_launch_chunk16<SWISH>(q, s, rows, x, w, st, parity, ystep, core_out);
+  if (st.seg) {
+    const GdnCore16Call call{.v_heads = s.vh(), .segments = seg_count(rows, st.seg_rows), .seg_rows = sr, .replay_max = st.accept_max};
+    // the profile only for a call the two-call form can take: every other step keeps its host path
+    if (gdn_core16_chunkable(call) && gdn_core16_form(rt::launch_profile(q.get_device()), call) == GdnCore16Form::rows8x2)
+      return core_launch_chunk16<SWISH>(q, s, rows, x, w, st, parity, ystep, core_out);
+  }
   // segments or replays past 8 rows (a 16-row tree, the step after one)
   if (sr > kGdnMaxRows || st.accept_max > kGdnMaxRows) return core_launch16_tree<SWISH>(q, s, rows, x, w, st, parity, ystep, core_out);
   if (st.tree) return core_launch8_tree<SWISH>(q, s, rows, x, w, st, parity, ystep, core_out);
@@ -44,8 +39,6 @@ sycl::event core_launch(sycl::queue &q, const GdnShape &s, int rows, const bf16 
 }
 
 }  // namespace
-
-void gdn_diag_core16(int mode) { g_core16.store(mode, std::memory_order_relaxed); }
 
 size_t gdn_S_elems(const GdnShape &s) { return static_cast<size_t>(s.vh()) * s.v_dim * s.k_dim; }
 size_t gdn_win_elems(const GdnShape &s) { return 3ull * s.conv_ch(); }

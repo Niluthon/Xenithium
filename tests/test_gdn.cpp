@@ -22,12 +22,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <random>
 #include <string>
 #include <vector>
 
 #include "xenithium/kernels/linear_attention/gdn.hpp"
 #include "xenithium/kernels/gemm/pf_dense.hpp"
+#include "xenithium/kernels/linear_attention/gdn_core16_form.hpp"
 #include "xenithium/kernels/linear_attention/gdn_rows.hpp"
 #include "xenithium/kernels/linear_attention/gdn_scan_stage.hpp"
 #include "xenithium/kernels/pack.hpp"
@@ -1451,19 +1453,37 @@ void test_tree8(xenithium::Fabric &f, const Model &m, const char *tag, bool flag
   free_card(f, d);
 }
 
-// XEN_GDN_HYB16: the 9-16-row paths against each other, bit for bit, on the same steps: the 16-row tree core (the default,
-// XL library) and HYB16 (one sequence's 9-16 rows after at most 8 accepted rows as two calls of the 8-row tree core, the
-// rest on the 16-row core). One sequence: chains and trees of 9-16 rows after replays of 0-16 rows, partial accepts and a
-// rollback to the root, 1-row commits after replays past 8 rows and after 9; then two sequences of 16 rows (records on
-// slots 0 / 1) and their 1-row commits. Per step: out and y of every row, then S of both slots, both windows and the
-// step's logs (rows < R).
+// The card's launch profile with the 9-16-row core form forced (gdn_core16_form.hpp) while in scope, the engine's own
+// after; no form = the rule decides.
+class ForcedCore16 {
+ public:
+  ForcedCore16(xenithium::Fabric &f, std::optional<k::GdnCore16Form> form) : dev_(f.device(0)), engine_(rt::launch_profile(dev_)) {
+    rt::LaunchProfile p = engine_;
+    if (form) p.forced.by_rule[static_cast<size_t>(rt::LaunchRule::gdn_core16)] = static_cast<uint8_t>(*form);
+    rt::install_launch_profile(dev_, p);
+  }
+  ~ForcedCore16() { rt::install_launch_profile(dev_, engine_); }
+  ForcedCore16(const ForcedCore16 &) = delete;
+  ForcedCore16 &operator=(const ForcedCore16 &) = delete;
+
+ private:
+  sycl::device dev_;
+  rt::LaunchProfile engine_;
+};
+
+// The 9-16-row core's two forms (gdn_core16_form.hpp) against each other, bit for bit, on the same steps: wide (the
+// 16-row tree core) and rows8x2 (one sequence's 9-16 rows after at most 8 accepted rows as two calls of the 8-row tree
+// core; any other step stays wide). One sequence: chains and trees of 9-16 rows after replays of 0-16 rows, partial
+// accepts and a rollback to the root, 1-row commits after replays past 8 rows and after 9; then two sequences of 16 rows
+// (records on slots 0 / 1) and their 1-row commits. Per step: out and y of every row, then S of both slots, both windows
+// and the step's logs (rows < R).
 void test_core16_paths(xenithium::Fabric &f, const Model &m, const char *tag) {
   Card d = make_card(f, 0, m, 1);
   const auto &s = d.s;
   const int H = s.hidden, VW = s.val_w(), LR = k::kGdnWideRows;
   constexpr int kSlots = 2, kModes = 2;
-  const int mode_id[kModes] = {1, 3};
-  const char *mode_name[kModes] = {"16-row tree core", "HYB16"};
+  constexpr k::GdnCore16Form mode_form[kModes] = {k::GdnCore16Form::wide, k::GdnCore16Form::rows8x2};
+  const char *mode_name[kModes] = {"wide (the 16-row tree core)", "rows8x2"};
   std::vector<void *> mem;
   auto dev = [&](size_t bytes) {
     void *p = f.alloc(0, std::max<size_t>(bytes, 64));
@@ -1532,7 +1552,7 @@ void test_core16_paths(xenithium::Fabric &f, const Model &m, const char *tag) {
       {ch(16, 5), ch(16, 15)},
       {tr(t_side, 15), ch(16, 15)},
       // one sequence again (slot 0), after replays of 8 (a tree path, parents past row 7), 6, 7, 2, 4, 8 (tree path), 3, 8 (a chain: the
-      // 8-row boundary) and 4 rows: the replays HYB16 takes, all of 0-8 with the ones above
+      // 8-row boundary) and 4 rows: the replays rows8x2 takes, all of 0-8 with the ones above
       {ch(16, 5)},
       {ch(16, 6)},
       {ch(16, 1)},
@@ -1582,10 +1602,11 @@ void test_core16_paths(xenithium::Fabric &f, const Model &m, const char *tag) {
       g.seg_rows = R;
       g.accept_max = amax;
       g.commit = R == 1;
-      k::gdn_diag_core16(mode_id[mi]);
-      k::gdn_decode(*d.q, s, n * R, d.x, d.w, g, 0, sc, nullptr, 0, d.out);
-      d.q->wait_and_throw();
-      k::gdn_diag_core16(0);
+      {
+        const ForcedCore16 forced(f, mode_form[mi]);
+        k::gdn_decode(*d.q, s, n * R, d.x, d.w, g, 0, sc, nullptr, 0, d.out);
+        d.q->wait_and_throw();
+      }
       got_o[mi] = rd16(*d.q, d.out, static_cast<size_t>(n) * R * H);
       got_y[mi] = rd16(*d.q, d.sc.core, static_cast<size_t>(n) * R * VW);
       got_S[mi] = rd(*d.q, g.S, g.slot_S * kSlots);
@@ -1673,11 +1694,12 @@ int main() {
       // 16-row trees and 16-row replays (the 16-row tree core)
       test_tree8(f, card, "27B card dims, swish gate, 16-row trees", false, true);
       test_tree8(f, card, "27B card dims, swish gate, 16-row trees, every step's tree words", true, true);
-      // XEN_GDN_HYB16: the 16-row trees again on HYB16, then the 9-16-row paths against each other
-      k::gdn_diag_core16(3);
-      test_tree8(f, card, "27B card dims, swish gate, 16-row trees on HYB16", false, true);
-      test_tree8(f, card, "27B card dims, swish gate, 16-row trees on HYB16, every step's tree words", true, true);
-      k::gdn_diag_core16(0);
+      // the 16-row trees again with the 9-16-row steps forced onto two 8-row calls, then the two forms against each other
+      {
+        const ForcedCore16 forced(f, k::GdnCore16Form::rows8x2);
+        test_tree8(f, card, "27B card dims, swish gate, 16-row trees, rows8x2 forced", false, true);
+        test_tree8(f, card, "27B card dims, swish gate, 16-row trees, rows8x2 forced, every step's tree words", true, true);
+      }
       test_core16_paths(f, card, "27B card dims (h 5120, 8 key / 24 value heads), swish gate");
     }
     test_core16_paths(f, small, "small (h 512, 2 key / 8 value heads)");

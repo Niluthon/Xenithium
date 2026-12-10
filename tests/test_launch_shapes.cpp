@@ -6,7 +6,7 @@
 // threads at the auto split) and the int4 draft-vocabulary head at two cards (3,076), nothing else; a new model or
 // split that crosses 2,048 threads on a B70 fails here until it is measured and added. Then the 20 / 16-core packing of
 // the 27B's and Flash-Next's launches (the shapes the packed forms were measured on), the 9-16-row H16 / C16 rule, the
-// HC up-mix's body and the GDN a | b block thresholds.
+// HC up-mix's body, the GDN a | b block thresholds and the form of one sequence's 9-16-row GDN core step.
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -14,6 +14,7 @@
 #include "xenithium/kernels/attention/qsa_score_form.hpp"
 #include "xenithium/kernels/gemm/w4_decode_body.hpp"
 #include "xenithium/kernels/linear_attention/gdn_ab_block.hpp"
+#include "xenithium/kernels/linear_attention/gdn_core16_form.hpp"
 #include "xenithium/kernels/linear_attention/gdn_scan_stage.hpp"
 #include "xenithium/kernels/residual/hc_up_mix_body.hpp"
 #include "xenithium/rt/launch_profile.hpp"
@@ -250,6 +251,35 @@ void check_qsa_score_form() {
         "XEN_LAUNCH_FORMS forces per group and, in the same text, the 80 KB staging");
 }
 
+void check_gdn_core16_form() {
+  using F = k::GdnCore16Form;
+  const rt::LaunchProfile b70 = profile("b70"), b65 = profile("b65"), b60 = profile("b60"), b50 = profile("b50");
+  // One sequence's 16-row tree after an 8-row replay: the 27B at two cards (24 value heads), at one card (48), Flash-Next
+  // at four (12).
+  constexpr auto one = [](int v_heads, int seg_rows = 16, int replay = 8, int segments = 1) {
+    return k::GdnCore16Call{.v_heads = v_heads, .segments = segments, .seg_rows = seg_rows, .replay_max = replay};
+  };
+  CHECK(k::gdn_core16_form(b70, one(24)) == F::wide && k::gdn_core16_form(b70, one(48)) == F::wide && k::gdn_core16_form(b70, one(12)) == F::wide,
+        "B70: the 16-row core at every head count (the two calls measured slower or mixed there)");
+  CHECK(k::gdn_core16_form(b65, one(24)) == F::rows8x2 && k::gdn_core16_form(b60, one(24)) == F::rows8x2 && k::gdn_core16_form(b65, one(21)) == F::rows8x2 &&
+            k::gdn_core16_form(b65, one(40)) == F::rows8x2,
+        "20 cores: two 8-row calls at 21-40 heads (the 16-row core in two waves, a call in one)");
+  CHECK(k::gdn_core16_form(b65, one(20)) == F::wide && k::gdn_core16_form(b65, one(41)) == F::wide && k::gdn_core16_form(b65, one(48)) == F::wide,
+        "20 cores: wide at 20 heads (one wave either way) and from 41 (a call takes two waves)");
+  CHECK(k::gdn_core16_form(b50, one(24)) == F::rows8x2 && k::gdn_core16_form(b50, one(16)) == F::wide && k::gdn_core16_form(b50, one(12)) == F::wide,
+        "16 cores: two calls at 17-32 heads");
+  CHECK(k::gdn_core16_form(b65, one(24, 8)) == F::wide && k::gdn_core16_form(b65, one(24, 16, 9)) == F::wide &&
+            k::gdn_core16_form(b65, one(24, 16, 8, 2)) == F::wide && k::gdn_core16_form(b65, one(24, 9, 0)) == F::rows8x2,
+        "only one sequence's 9-16 rows after at most 8 replayed rows: 8-row steps, 9-row replays and two sequences stay wide");
+  rt::LaunchProfile forced = b70;
+  forced.forced = rt::parse_launch_forms("gdn-core16=rows8x2");
+  CHECK(k::gdn_core16_form(forced, one(24)) == F::rows8x2 && k::gdn_core16_form(forced, one(24, 16, 8, 2)) == F::wide,
+        "XEN_LAUNCH_FORMS forces the two calls on a B70, on calls they can take only");
+  forced = b65;
+  forced.forced = rt::parse_launch_forms("gdn-core16=wide");
+  CHECK(k::gdn_core16_form(forced, one(24)) == F::wide, "and the 16-row core where the rule takes the calls");
+}
+
 }  // namespace
 
 int main() {
@@ -260,6 +290,7 @@ int main() {
   check_occupancy();
   check_gdn_scan_stage();
   check_qsa_score_form();
+  check_gdn_core16_form();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

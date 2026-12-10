@@ -20,6 +20,7 @@ namespace xenithium::rt {
 enum class LaunchRule : uint8_t {
   gdn_scan_stage,  // kernels::GdnScanStage
   qsa_score,  // kernels::QsaScoreForm
+  gdn_core16,  // kernels::GdnCore16Form
 };
 
 struct LaunchRuleInfo {
@@ -30,10 +31,12 @@ struct LaunchRuleInfo {
 
 inline constexpr std::string_view kGdnScanStageFormNames[] = {"slm80", "slm64"};
 inline constexpr std::string_view kQsaScoreFormNames[] = {"group", "quad"};
+inline constexpr std::string_view kGdnCore16FormNames[] = {"wide", "rows8x2"};
 
 inline constexpr std::array kLaunchRules = {
     LaunchRuleInfo{.rule = LaunchRule::gdn_scan_stage, .name = "gdn-scan-stage", .forms = kGdnScanStageFormNames},
     LaunchRuleInfo{.rule = LaunchRule::qsa_score, .name = "qsa-score", .forms = kQsaScoreFormNames},
+    LaunchRuleInfo{.rule = LaunchRule::gdn_core16, .name = "gdn-core16", .forms = kGdnCore16FormNames},
 };
 
 // kLaunchRules is indexed by the enum: row i is rule i.

@@ -7,6 +7,7 @@
 #include <sycl/ext/intel/esimd.hpp>
 
 #include "xenithium/kernels/linear_attention/gdn.hpp"
+#include "xenithium/kernels/linear_attention/gdn_core16_form.hpp"
 #include "xenithium/kernels/rows.hpp"
 
 namespace xenithium::kernels::gdn_detail {
@@ -125,6 +126,7 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
   constexpr bool kSaveSlm = TREE && KM <= 8 && !CHUNK;
   constexpr int kSaveF = kSaveSlm ? kD * kD : 0;
   constexpr int kSlm = (kStageF + kConvF + kOF + kAbF + kSaveF) * static_cast<int>(sizeof(float));
+  static_assert(VR != kVR || kSlm == gdn_core_slm_bytes(KM) + kSaveF * static_cast<int>(sizeof(float)), "gdn_core16_form.hpp prices this core's SLM");
   constexpr int kConvBase = kStageF, kOBase = kStageF + kConvF, kAbBase = kStageF + kConvF + kOF, kSaveBase = kAbBase + kAbF;  // floats
   const int vh = s.vh(), rep = s.rep(), KW = s.key_w(), VW = s.val_w(), CC = s.conv_ch(), H = s.hidden, ldy = w.qkvz.n, ldab = s.ab_n();
   const float scale = 1.f / std::sqrt(static_cast<float>(s.k_dim)), eps = s.eps;
