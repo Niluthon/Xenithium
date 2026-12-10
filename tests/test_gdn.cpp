@@ -576,6 +576,7 @@ RowsRun run_path(xenithium::Fabric &f, Card *d, int C, int M, bool slices, k::Gd
       k::PairSplitSend snd{side ? side[c] : nullptr, sp ? &sp[c] : nullptr, seq};
       if (sp && side && seq % 2 == 1) w.send = &snd;  // the out projection sends the peer's rows first
       k::gdn_rows(f.compute(c), d[c].s, M, xd[c], d[c].w, st, rs[c], C > 1 ? &w : nullptr, 0, out[c]);
+      if (rs[c].out_later) k::gdn_rows_out(f.compute(c), d[c].s, M, d[c].w, rs[c], C > 1 ? &w : nullptr, 0, out[c]);
     }
     if (sp) {  // finish the two-card sum split over the cards
       sycl::queue *qs[2] = {&f.compute(0), &f.compute(1)};
@@ -763,6 +764,14 @@ void test_rows(xenithium::Fabric &f, const Model &m, const char *tag, int M) {
     // bit-identical. pos 3: row 0 (3 replayed rows) at position 0, chunks from row 0; pos 40: row 0 at
     // position 37, 27 rows on the row core before the first boundary.
     if (M + 3 >= k::kGdnChunk) {
+      // W8A8 per row (the int8 out GEMM's own scratch, row mode) for the one-launch norm + quantiser check below
+      const int W8 = std::max(H, VW);
+      auto dev8 = [&](size_t bytes) {
+        void *p = f.alloc(0, std::max<size_t>(bytes, 64));
+        mem[0].push_back(p);
+        return p;
+      };
+      const k::PfA8 a8row{.q = static_cast<int8_t *>(dev8(size_t(M) * W8)), .s = static_cast<float *>(dev8(k::pf_a8_scales(M, W8) * 4)), .row = true};
       auto rel = [](const std::vector<float> &x, const std::vector<float> &r) {
         double num = 0, den = 0;
         for (size_t j = 0; j < r.size(); ++j) num += (double(x[j]) - r[j]) * (double(x[j]) - r[j]), den += double(r[j]) * r[j];
@@ -797,6 +806,20 @@ void test_rows(xenithium::Fabric &f, const Model &m, const char *tag, int M) {
         expect(ry <= 1e-2 && ro <= 1e-2 && rya <= 1e-2 && rs_ <= 1e-2 && worst_ok, what);
         std::snprintf(what, sizeof what, "%s gdn_rows %d rows, chunked scan from position %d: run-to-run bit-identical (out, next step, S)", tag, M, pos - 3);
         expect(c2.out == c.out && c2.out_after == c.out_after && c2.S == c.S, what);
+        {  // W8A8 per row on one card: the gated norm and the out GEMM's quantiser in one launch (norm_quant_rows, the
+           // scan storing o) == the scan's folded norm, then pf_dense quantising y itself (out_later + gdn_rows_out)
+          k::GdnRowsScratch fused = rs[0];
+          fused.a8 = a8row;
+          k::GdnRowsScratch apart = fused;
+          apart.out_later = true;
+          const RowsRun rf = run_path(f, d, 1, M, false, &fused, rw, xd, xap, xnp, nullptr, 0, nullptr, pos);
+          const RowsRun ra = run_path(f, d, 1, M, false, &apart, rw, xd, xap, xnp, nullptr, 0, nullptr, pos);
+          std::snprintf(what, sizeof what,
+                        "%s gdn_rows %d rows, chunked scan from position %d, W8A8 per row: the norm and the out quantiser in one launch == the folded "
+                        "norm, then the GEMM's quantiser, bit for bit (out, next step, S)",
+                        tag, M, pos - 3);
+          expect(!rf.out.empty() && rf.out == ra.out && rf.out_after == ra.out_after && rf.S == ra.S, what);
+        }
         // a snapshot inside the call (the scan in two parts around it) changes none of the
         // call's bits, and holds what a call ending there leaves (S, window)
         const int base = pos - 3;
