@@ -731,8 +731,14 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, cons
       ev.down = down8(q, s, max_segs, ws, sc);
     }
   } else if (s.fp8()) {
-    ev.gate_up = moe_rows_fp8_gate_up(q, s, max_segs, x, ws, sc);
-    ev.down = moe_rows_fp8_down(q, s, max_segs, ws, sc);
+    if (sc.blk && sc.blk_n && moe_rows_fp8_blk_shape(s)) {  // a work-group per block of the list (moe_rows_fp8_blk.cpp)
+      const int max_blks = moe_rows_max_blks(s, m);
+      ev.gate_up = moe_rows_fp8_gate_up_blk(q, s, max_blks, x, ws, sc);
+      ev.down = moe_rows_fp8_down_blk(q, s, max_blks, ws, sc);
+    } else {
+      ev.gate_up = moe_rows_fp8_gate_up(q, s, max_segs, x, ws, sc);
+      ev.down = moe_rows_fp8_down(q, s, max_segs, ws, sc);
+    }
   } else {
     const bf16 *xe = x;
     if (s.rot && m > 0) {

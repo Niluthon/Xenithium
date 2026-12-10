@@ -282,7 +282,7 @@ PrefillBytes prefill_bytes(const Config &cfg, const ModelOptions &opt, const Mod
     z.moe_row = m.row * 4;
     z.moe_seg = m.seg * 4;
     z.moe_seg_n = sizeof(int32_t);
-    z.moe_blk = m.blk * 4;  // the W4A16 routed experts by 32-row block (moe_rows_gu.cpp)
+    z.moe_blk = m.blk * 4;  // the W4A16 and FP8 routed experts by 32-row block (moe_rows_gu.cpp, moe_rows_fp8_blk.cpp)
     z.moe_blk_n = sizeof(int32_t);
     z.moe_h = m.h * 2;
     z.moe_y = m.y * 2;
