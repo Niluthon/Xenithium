@@ -12,7 +12,6 @@
 #include "xenithium/kernels/tile/w4_tile.hpp"
 #include "xenithium/kernels/tile/w4a8_tile.hpp"
 #include "xenithium/kernels/comm/wire.hpp"
-#include "xenithium/util/env.hpp"
 #include "comm/mailbox_esimd.hpp"
 
 namespace xenithium::kernels {
@@ -31,6 +30,21 @@ constexpr int kHalf = 64, kHalfBytes = kW4BlockBytes / 2;
 constexpr int kLanes = 16;  // top-k sub-group
 constexpr int kGroupItems = 1024;
 constexpr int kCombineCols = 64;
+// The combine's work-group: 8 items where a row's chunk count is a multiple of 8, else 1-item groups.
+constexpr int kCombineGroupItems = 8;
+// The most 64-column chunks one combine item takes on the one-card path.
+constexpr int kCombineMaxChunksPerItem = 4;
+
+// 64-column chunks per one-card combine item for `hidden` columns: the most of 4, 2, 1 that keeps a row's item count a
+// multiple of kCombineGroupItems (a count that is not runs 1-item work-groups). Measured on a B70 (Qwen4-35B-A3B on one
+// card, hidden 2,048, a 32K prompt, the combine kernels summed over its chunks): 4 chunks 128.8 ms, 2 129.7, 8 (1-item
+// groups) 131.1, 1 143.8. Flash-Next's hidden 2,560 keeps 1 (40 items a row; 4 chunks would leave 10).
+constexpr int combine_chunks_per_item(int hidden) {
+  for (int ci = kCombineMaxChunksPerItem; ci > 1; ci /= 2)
+    if (hidden % (kCombineCols * ci) == 0 && (hidden / (kCombineCols * ci)) % kCombineGroupItems == 0) return ci;
+  return 1;
+}
+static_assert(combine_chunks_per_item(2048) == 4 && combine_chunks_per_item(2560) == 1, "Qwen4-35B-A3B and Flash-Next hidden sizes");
 
 class MrTopk;
 class MrTopkSwiglu;
@@ -540,7 +554,7 @@ sycl::event combine(sycl::queue &q, const MoeShape &s, int base, int rows, int r
   const size_t hop_words = 2ull * wire.rows_max * static_cast<size_t>(H);  // (quad) hop 2's slot region after hop 1's
   const uint32_t opaque0 = static_cast<uint32_t>(wire.rows_max < 0);  // (quad) 0, a kernel argument (mail:opaque)
   return q.parallel_for<MrCombine<WIRE, PART, QUAD, CI>>(
-      sycl::nd_range<1>(static_cast<size_t>(rows) * chunks, chunks % 8 == 0 ? 8 : 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+      sycl::nd_range<1>(static_cast<size_t>(rows) * chunks, chunks % kCombineGroupItems == 0 ? kCombineGroupItems : 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
         const int id = static_cast<int>(it.get_global_id(0)), r = base + id / chunks, cb0 = (id % chunks) * kCombineCols * CI;
         // The row's experts in ascending id (decode's slot order), insertion sort of <= 16.
         int ei[kMoeMaxTopk], pi[kMoeMaxTopk];
@@ -813,12 +827,11 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, cons
     ev.combine = combine<false, true>(q, s, 0, m, r0, r1, sc, MoeRowsWire{}, 0, out);
   } else {
     if (!wire) {
-      // XEN_MOE_COMBINE_CI: 64-column chunks per combine item (default 4)
-      static const int ci = util::env_int_or("XEN_MOE_COMBINE_CI", 4);
-      ev.combine = (ci == 8 && s.hidden % 512 == 0) ? combine<false, false, false, 8>(q, s, 0, m, r0, r1, sc, MoeRowsWire{}, 0, out)
-                   : (ci == 4 && s.hidden % 256 == 0) ? combine<false, false, false, 4>(q, s, 0, m, r0, r1, sc, MoeRowsWire{}, 0, out)
-                   : (ci == 2 && s.hidden % 128 == 0) ? combine<false, false, false, 2>(q, s, 0, m, r0, r1, sc, MoeRowsWire{}, 0, out)
-                                                      : combine<false>(q, s, 0, m, r0, r1, sc, MoeRowsWire{}, 0, out);
+      switch (combine_chunks_per_item(s.hidden)) {
+        case 4: ev.combine = combine<false, false, false, 4>(q, s, 0, m, r0, r1, sc, MoeRowsWire{}, 0, out); break;
+        case 2: ev.combine = combine<false, false, false, 2>(q, s, 0, m, r0, r1, sc, MoeRowsWire{}, 0, out); break;
+        default: ev.combine = combine<false>(q, s, 0, m, r0, r1, sc, MoeRowsWire{}, 0, out); break;
+      }
     }
     else if (wire->quad.on()) ev.combine = combine<true, false, true>(q, s, 0, m, r0, r1, sc, *wire, parity & 1, out);
     else ev.combine = combine<true>(q, s, 0, m, r0, r1, sc, *wire, parity & 1, out);

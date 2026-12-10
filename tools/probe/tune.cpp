@@ -9,14 +9,15 @@
 // rounds) or DIFFERS by x %. Bit-neutral fields must give the first candidate's output bit for bit (a mismatch is a
 // failure: exit 1); bit-changing fields are reported as a gain only, with their largest difference. A candidate is
 // selected without a rebuild: through the launch profile installed on the device (the W4 decode body, the HC up-mix
-// body) or the kernel's explicit choice parameter (pf_dense_tiles' tiles, gdn_rows_ab's block, the W4 k split).
+// body, the GDN scan staging as a forced launch form) or the kernel's explicit choice parameter (pf_dense_tiles'
+// tiles, gdn_rows_ab's block, the W4 k split).
 //
-// usage: xenithium-probe tune [--device N] [--budget-s S] [--rounds R] [--shapes 27b,flash-next] [--fields LIST]
+// usage: xenithium-probe tune [--device N] [--budget-s S] [--rounds R] [--shapes 27b,flash-next,qwen4] [--fields LIST]
 //   --budget-s  wall-time budget of the whole sweep, seconds (default 600); every shape gets an equal share
 //   --rounds    interleaved rounds per shape (default 5): a candidate's range over them is the noise
 //   --shapes    the models whose shapes are swept: 27b (the dense 27B at one and two cards), flash-next (Flash-Next at
-//               one, two and four cards)
-//   --fields    w4-body, hc-up-mix, gdn-ab, pf-tiles (bit-neutral), w4-ksplit (bit-changing); default all
+//               one, two and four cards), qwen4 (Qwen4-35B-A3B's GDN at one and two cards); default 27b,flash-next
+//   --fields    w4-body, hc-up-mix, gdn-ab, gdn-scan-stage, pf-tiles (bit-neutral), w4-ksplit (bit-changing); default all
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/sycl.hpp>
 
@@ -45,6 +46,8 @@
 #include "xenithium/kernels/gemm/w4_decode_body.hpp"
 #include "xenithium/kernels/gemm/w4a16_gemm.hpp"
 #include "xenithium/kernels/linear_attention/gdn_rows.hpp"
+#include "xenithium/kernels/linear_attention/gdn_scan.hpp"
+#include "xenithium/kernels/linear_attention/gdn_scan_stage.hpp"
 #include "xenithium/kernels/residual/hc.hpp"
 #include "xenithium/kernels/residual/hc_up_mix_body.hpp"
 #include "xenithium/rt/card.hpp"
@@ -427,6 +430,16 @@ ShapeSet flash_next(int t) {
   return s;
 }
 
+// Qwen4-35B-A3B (config.json: hidden 2,048, 32 v / 16 k linear heads): the GDN launches at one and two cards.
+constexpr int kQwen4Hidden = 2048, kQwen4VHeads = 32;
+
+ShapeSet qwen4(int t) {
+  ShapeSet s;
+  s.name = "qwen4-tp" + std::to_string(t);
+  s.gdn = GdnDims{.hidden = kQwen4Hidden, .v_heads = kQwen4VHeads, .cards = t};
+  return s;
+}
+
 std::vector<ShapeSet> shape_sets(const std::vector<std::string> &names) {
   std::vector<ShapeSet> out;
   for (const std::string &n : names) {
@@ -434,7 +447,9 @@ std::vector<ShapeSet> shape_sets(const std::vector<std::string> &names) {
       for (int t : {1, 2}) out.push_back(dense27b(t));
     else if (n == "flash-next")
       for (int t : {1, 2, 4}) out.push_back(flash_next(t));
-    else throw std::invalid_argument("tune: --shapes " + n + ": 27b or flash-next");
+    else if (n == "qwen4")
+      for (int t : {1, 2}) out.push_back(qwen4(t));
+    else throw std::invalid_argument("tune: --shapes " + n + ": 27b, flash-next or qwen4");
   }
   return out;
 }
@@ -717,6 +732,99 @@ int gdn_ab_shapes(const GdnDims &dims) {
   return vh % k::kGdnAbHeads ? 0 : static_cast<int>(std::size(kGdnAbRows));
 }
 
+// ---- field: the GDN prompt scan's SLM staging (gdn_scan_stage: 64 KB where it saves a wave) -------------------------
+
+// Prompt calls of a 1,024- and a 4,096-row chunk (the shipped prefill chunks): 16 and 64 chunks of 64 rows.
+constexpr int kGdnScanRows[] = {1024, 4096};
+// Synthetic gates in the served range: decay in [e^-0.1, 1), beta in (0, 1); q / k rows at about unit norm.
+constexpr float kGdnScanMaxNegLogDecay = 0.1f, kGdnScanUnitScale = 0.09f;
+
+const char *scan_stage_name(k::GdnScanStage stage) { return rt::kGdnScanStageFormNames[static_cast<size_t>(stage)].data(); }
+
+// One gdn_scan call's buffers: inputs from the stream, the state and output the call writes, the scratch.
+struct GdnScanData {
+  DeviceBuffer qn, kn, cv, gate, lgate, accept, S, o, wk, qg, kt, kt_lo, mt, uv, gc;
+  k::GdnScanScratch scratch() const {
+    return {.wk = wk.as<bf16>(), .qg = qg.as<bf16>(), .kt = kt.as<bf16>(), .mt = mt.as<bf16>(), .kt_lo = kt_lo.as<bf16>(), .uv = uv.as<float>(),
+            .gc = gc.as<float>()};
+  }
+};
+
+std::vector<float> scaled_activations(Entropy &e, size_t count, float scale) {
+  std::vector<float> v(count);
+  for (float &x : v) x = static_cast<float>(e.activation()) * scale;
+  return v;
+}
+
+GdnScanData make_gdn_scan(sycl::queue &q, Entropy &e, const k::GdnShape &sh, int rows) {
+  const size_t T = static_cast<size_t>(rows), vh = static_cast<size_t>(sh.vh());
+  std::vector<float> gate(T * 2 * vh), lgate(T * vh);
+  for (size_t t = 0; t < T; ++t)
+    for (size_t h = 0; h < vh; ++h) {
+      const float u0 = static_cast<float>(e.next() & 0xFFFF) / 65536.f, u1 = static_cast<float>(e.next() & 0xFFFF) / 65536.f;
+      lgate[t * vh + h] = -kGdnScanMaxNegLogDecay * u0;
+      gate[t * 2 * vh + h] = std::exp(lgate[t * vh + h]);
+      gate[t * 2 * vh + vh + h] = 0.05f + 0.9f * u1;
+    }
+  const k::GdnScanSizes z = k::gdn_scan_sizes(sh, rows);
+  const size_t state = vh * static_cast<size_t>(sh.v_dim) * sh.k_dim;
+  return {.qn = upload(q, scaled_activations(e, T * sh.key_w(), kGdnScanUnitScale)),
+          .kn = upload(q, scaled_activations(e, T * sh.key_w(), kGdnScanUnitScale)),
+          .cv = upload(q, scaled_activations(e, T * sh.conv_ch(), 1.f)),
+          .gate = upload(q, gate),
+          .lgate = upload(q, lgate),
+          .accept = upload(q, std::vector<int32_t>{0}),
+          .S = DeviceBuffer(q, state * sizeof(float)),
+          .o = DeviceBuffer(q, T * sh.val_w() * sizeof(bf16)),
+          .wk = DeviceBuffer(q, z.wk * sizeof(bf16)),
+          .qg = DeviceBuffer(q, z.wk * sizeof(bf16)),
+          .kt = DeviceBuffer(q, z.wk * sizeof(bf16)),
+          .kt_lo = DeviceBuffer(q, z.wk * sizeof(bf16)),
+          .mt = DeviceBuffer(q, z.mt * sizeof(bf16)),
+          .uv = DeviceBuffer(q, z.uv * sizeof(float)),
+          .gc = DeviceBuffer(q, z.gc * sizeof(float))};
+}
+
+std::vector<ShapeResult> sweep_gdn_scan(const Sweep &s, Entropy &e, const ShapeSet &set, const GdnDims &dims, double budget_us) {
+  std::vector<ShapeResult> out;
+  k::GdnShape sh;
+  sh.hidden = dims.hidden;
+  sh.k_heads = kGdnKHeads;
+  sh.v_heads = dims.v_heads;
+  sh.k_dim = kGdnHeadDim;
+  sh.v_dim = kGdnHeadDim;
+  sh.cards = dims.cards;
+  sh.card = 0;
+  const int vh = sh.vh();
+  for (int rows : kGdnScanRows) {
+    const GdnScanData d = make_gdn_scan(s.q, e, sh, rows);
+    auto call = [&s, &sh, &d, rows](int) {
+      return k::gdn_scan(s.q, sh, rows, 0, d.accept.as<int32_t>(), d.qn.as<float>(), d.kn.as<float>(), d.cv.as<float>(), d.gate.as<float>(),
+                         d.lgate.as<float>(), d.S.as<float>(), d.o.as<bf16>(), d.scratch());
+    };
+    std::vector<Candidate> cands;
+    for (k::GdnScanStage stage : k::kGdnScanStages) {
+      rt::LaunchProfile p = s.engine;
+      p.forced = rt::parse_launch_forms(std::string("gdn-scan-stage=") + scan_stage_name(stage));
+      cands.push_back({.name = scan_stage_name(stage), .call = call, .profile = p});
+    }
+    const size_t engine = static_cast<size_t>(k::gdn_scan_stage(s.engine, vh));
+    char label[160];
+    std::snprintf(label, sizeof label, "%s GDN scan v_heads=%d rows=%d", set.name.c_str(), vh, rows);
+    out.push_back(run_shape(s, "gdn-scan-stage", label, FieldKind::bit_neutral, cands, engine, 1, budget_us, [&](const Candidate &c) {
+      const ProfileScope scope(s, c.profile);
+      s.q.memset(d.S.as<void>(), 0, d.S.bytes()).wait();  // every candidate from the same empty state
+      s.q.memset(d.o.as<void>(), 0xFF, d.o.bytes()).wait();
+      c.call(0).wait();
+      std::vector<uint8_t> bytes = download(s.q, d.o, d.o.bytes());
+      const std::vector<uint8_t> state = download(s.q, d.S, d.S.bytes());
+      bytes.insert(bytes.end(), state.begin(), state.end());
+      return bytes;
+    }));
+  }
+  return out;
+}
+
 // ---- field: the prompt-call dense GEMM's tiles per work-group (kPfMinWgs, kPfDirectItems) ----------------------------
 
 constexpr int kPfRows[] = {1, 8, 16, 32, 64, 128, 256};
@@ -847,6 +955,8 @@ std::vector<Job> plan_jobs(const TuneOptions &o, const Sweep &s, Entropy &e, con
       jobs.push_back({"hc-up-mix", static_cast<int>(std::size(kHcRows)), [&s, &e, &set](double us) { return sweep_hc(s, e, set, *set.hc, us); }});
     if (wanted(o, "gdn-ab") && set.gdn)
       jobs.push_back({"gdn-ab", gdn_ab_shapes(*set.gdn), [&s, &e, &set](double us) { return sweep_gdn_ab(s, e, set, *set.gdn, us); }});
+    if (wanted(o, "gdn-scan-stage") && set.gdn)
+      jobs.push_back({"gdn-scan-stage", static_cast<int>(std::size(kGdnScanRows)), [&s, &e, &set](double us) { return sweep_gdn_scan(s, e, set, *set.gdn, us); }});
     if (wanted(o, "pf-tiles"))
       for (const PfMatrix &m : set.pf)
         jobs.push_back({"pf-tiles", static_cast<int>(std::size(kPfRows)), [&s, &e, &set, &m](double us) { return sweep_pf(s, e, set, m, us); }});
@@ -863,6 +973,8 @@ const char *field_title(std::string_view f) {
   if (f == "w4-body") return "the W4 decode GEMM's body per row shape: one tile a thread, two (packed), or two 8-row halves (bit-neutral; rule kernels::w4_decode_body)";
   if (f == "hc-up-mix") return "the HC up-mix: one column tile a work-group or two (bit-neutral; rule kernels::hc_up_mix_body)";
   if (f == "gdn-ab") return "the GDN a|b dots' rows x heads per sub-group (bit-neutral; rule kernels::gdn_ab_block: the smallest block that fits one wave of the thread slots)";
+  if (f == "gdn-scan-stage")
+    return "the GDN prompt scan's shared-memory staging, 80 or 64 KB a work-group (bit-neutral; rule kernels::gdn_scan_stage: 64 KB where it saves a wave)";
   if (f == "pf-tiles") return "the prompt-call dense GEMM's body: direct or SLM with 4 / 2 / 1 tiles a work-group (bit-neutral; rule pf_dense: kPfMinWgs, kPfDirectItems)";
   if (f == "w4-ksplit") return "the W4 decode GEMM's auto k split target, 512 / 1,024 / 2,048 items (BIT-CHANGING: a gain only, never applied)";
   return "?";

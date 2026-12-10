@@ -57,7 +57,7 @@
 // per card against the raw-tensor reference
 // rank --model DIR --prompts F.jsonl --out F.xrc [--gen N] [--context N] a hot-expert ranking (XRC1) for a MoE
 // checkpoint (qwen38) from the decode routes of chat prompts (rank.cpp; scripts/make-hot-rank.sh)
-// tune [--device N] [--budget-s S] [--rounds R] [--shapes 27b,flash-next] [--fields w4-body,hc-up-mix,gdn-ab,pf-tiles,w4-ksplit]
+// tune [--device N] [--budget-s S] [--rounds R] [--shapes 27b,flash-next,qwen4] [--fields w4-body,hc-up-mix,gdn-ab,gdn-scan-stage,pf-tiles,w4-ksplit]
 // the launch-shape sweep of one card, no checkpoint (tune.cpp): the card as identified, its read floor and GPU
 // timestamp clock idle / loaded, then per core-count-dependent launch choice and shape every candidate form timed
 // in one interleaved run, the form the engine picks here against the fastest (AGREES / DIFFERS by x %), the

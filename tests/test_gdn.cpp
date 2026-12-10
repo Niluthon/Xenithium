@@ -29,12 +29,15 @@
 #include "xenithium/kernels/linear_attention/gdn.hpp"
 #include "xenithium/kernels/gemm/pf_dense.hpp"
 #include "xenithium/kernels/linear_attention/gdn_rows.hpp"
+#include "xenithium/kernels/linear_attention/gdn_scan_stage.hpp"
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/kernels/rows.hpp"
+#include "xenithium/rt/card.hpp"
 #include "xenithium/rt/fabric.hpp"
 
 namespace {
 namespace k = xenithium::kernels;
+namespace rt = xenithium::rt;
 using bf16 = sycl::ext::oneapi::bfloat16;
 
 int g_failures = 0;
@@ -806,6 +809,21 @@ void test_rows(xenithium::Fabric &f, const Model &m, const char *tag, int M) {
         expect(ry <= 1e-2 && ro <= 1e-2 && rya <= 1e-2 && rs_ <= 1e-2 && worst_ok, what);
         std::snprintf(what, sizeof what, "%s gdn_rows %d rows, chunked scan from position %d: run-to-run bit-identical (out, next step, S)", tag, M, pos - 3);
         expect(c2.out == c.out && c2.out_after == c.out_after && c2.S == c.S, what);
+        {  // each shared-memory staging of the scan (gdn_scan_stage.hpp), forced on the card, == the rule's pick
+          sycl::device &dev0 = f.device(0);
+          const rt::LaunchProfile engine = rt::launch_profile(dev0);
+          for (k::GdnScanStage stage : k::kGdnScanStages) {
+            rt::LaunchProfile forced = engine;
+            forced.forced.by_rule[static_cast<size_t>(rt::LaunchRule::gdn_scan_stage)] = static_cast<uint8_t>(stage);
+            rt::install_launch_profile(dev0, forced);
+            const RowsRun cf = run_path(f, d, 1, M, false, rs, rw, xd, xap, xnp, nullptr, 0, nullptr, pos);
+            rt::install_launch_profile(dev0, engine);
+            std::snprintf(what, sizeof what, "%s gdn_rows %d rows, chunked scan from position %d, %s staging forced == the rule's pick (%s), bit for bit", tag,
+                          M, pos - 3, rt::kGdnScanStageFormNames[static_cast<size_t>(stage)].data(),
+                          rt::kGdnScanStageFormNames[static_cast<size_t>(k::gdn_scan_stage(engine, d[0].s.vh()))].data());
+            expect(cf.out == c.out && cf.out_after == c.out_after && cf.S == c.S, what);
+          }
+        }
         {  // W8A8 per row on one card: the gated norm and the out GEMM's quantiser in one launch (norm_quant_rows, the
            // scan storing o) == the scan's folded norm, then pf_dense quantising y itself (out_later + gdn_rows_out)
           k::GdnRowsScratch fused = rs[0];

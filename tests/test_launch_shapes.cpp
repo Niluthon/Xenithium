@@ -11,10 +11,14 @@
 #include <string>
 #include <vector>
 
+#include "xenithium/kernels/attention/qsa_score_form.hpp"
 #include "xenithium/kernels/gemm/w4_decode_body.hpp"
 #include "xenithium/kernels/linear_attention/gdn_ab_block.hpp"
+#include "xenithium/kernels/linear_attention/gdn_scan_stage.hpp"
 #include "xenithium/kernels/residual/hc_up_mix_body.hpp"
 #include "xenithium/rt/launch_profile.hpp"
+#include "xenithium/rt/launch_rules.hpp"
+#include "xenithium/rt/occupancy.hpp"
 #include "xenithium/util/cards.hpp"
 
 namespace {
@@ -190,6 +194,62 @@ void check_gdn_ab() {
         "a block fits the heads it divides");
 }
 
+void check_occupancy() {
+  const rt::LaunchProfile b70 = profile("b70"), b65 = profile("b65"), b50 = profile("b50");
+  CHECK(b70.slm_bytes_per_core == 128 * 1024 && b65.slm_bytes_per_core == 128 * 1024, "128 KiB of SLM a core on every Xe2 card");
+  CHECK(rt::thread_slots_per_core(b70, rt::Grf::k128) == 64 && rt::thread_slots_per_core(b70, rt::Grf::k256) == 32 &&
+            rt::thread_slots_per_core(b50, rt::Grf::k128) == 64,
+        "64 threads a core at 128 GRF, 32 at 256");
+  const rt::GroupFootprint wide{.threads = 16, .slm_bytes = 80 * 1024, .grf = rt::Grf::k256}, narrow{.threads = 16, .slm_bytes = 64 * 1024, .grf = rt::Grf::k256};
+  CHECK(rt::groups_per_core(b70, wide) == 1 && rt::groups_per_core(b70, narrow) == 2, "80 KB: one group a core (SLM), 64 KB: two (SLM and threads)");
+  CHECK(rt::groups_per_core(b70, {.threads = 1}) == 64 && rt::groups_per_core(b70, {.threads = 64}) == 1 && rt::groups_per_core(b70, {.threads = 65}) == 0 &&
+            rt::groups_per_core(b70, {.threads = 1, .slm_bytes = 129 * 1024}) == 0,
+        "one-thread groups: 64 a core; a group larger than a core fits none");
+  CHECK(rt::waves(b70, {.group = wide, .groups = 32}) == 1 && rt::waves(b70, {.group = wide, .groups = 33}) == 2 &&
+            rt::waves(b65, {.group = wide, .groups = 32}) == 2 && rt::waves(b65, {.group = narrow, .groups = 32}) == 1 &&
+            rt::waves(b70, {.group = {.threads = 65}, .groups = 1}) == rt::kNoWaveFits,
+        "waves: 32 groups of 80 KB in one wave on 32 cores, two on 20; 64 KB groups in one on 20");
+}
+
+void check_gdn_scan_stage() {
+  const rt::LaunchProfile b70 = profile("b70"), b65 = profile("b65"), b50 = profile("b50");
+  using S = k::GdnScanStage;
+  // The models' value heads a card: Qwen4-35B-A3B 32, the dense 27B and Flash-Next 48 (one card), 24 at two cards, 12 at four.
+  CHECK(k::gdn_scan_stage(b70, 32) == S::slm80 && k::gdn_scan_stage(b70, 24) == S::slm80 && k::gdn_scan_stage(b70, 12) == S::slm80,
+        "B70: 32 heads or fewer fit one wave at 80 KB: the form the kernel was tuned with");
+  CHECK(k::gdn_scan_stage(b70, 33) == S::slm64 && k::gdn_scan_stage(b70, 48) == S::slm64 && k::gdn_scan_stage(b70, 64) == S::slm64 &&
+            k::gdn_scan_stage(b70, 65) == S::slm64,
+        "B70: 33-64 heads take one wave at 64 KB instead of two at 80 KB; 65 heads two instead of three");
+  CHECK(k::gdn_scan_stage(b65, 20) == S::slm80 && k::gdn_scan_stage(b65, 21) == S::slm64 && k::gdn_scan_stage(b65, 32) == S::slm64 &&
+            k::gdn_scan_stage(b65, 12) == S::slm80,
+        "20 cores: 64 KB from 21 heads (Qwen4-35B-A3B at one card: one wave instead of two)");
+  CHECK(k::gdn_scan_stage(b50, 16) == S::slm80 && k::gdn_scan_stage(b50, 17) == S::slm64 && k::gdn_scan_stage(b50, 48) == S::slm64,
+        "16 cores: 64 KB from 17 heads");
+  rt::LaunchProfile forced = b70;
+  forced.forced = rt::parse_launch_forms("gdn-scan-stage=slm64");
+  CHECK(k::gdn_scan_stage(forced, 32) == S::slm64, "XEN_LAUNCH_FORMS forces the 64 KB form where the rule keeps 80 KB");
+  forced.forced = rt::parse_launch_forms("gdn-scan-stage=slm80");
+  CHECK(k::gdn_scan_stage(forced, 48) == S::slm80, "and the 80 KB form where the rule takes 64 KB");
+}
+
+void check_qsa_score_form() {
+  using F = k::QsaScoreForm;
+  // One 4,096-row chunk's score launches of Qwen4-35B-A3B at one card (a segment, 4-row groups, work-groups along the
+  // blocks): 256 rows at 4-8K tokens, and 64 rows at 16-20K, where the score buffer of a 32K load holds 64 rows.
+  constexpr k::QsaScoreCall early{.segments = 1, .row_groups = 64, .block_groups = 8}, late{.segments = 1, .row_groups = 16, .block_groups = 5};
+  CHECK(k::qsa_score_form(profile("b70"), early) == F::quad && k::qsa_score_form(profile("b70"), late) == F::per_group,
+        "B70: quads where per group takes 4 waves (512 groups of 16 threads), per group at 80 groups (under one wave)");
+  constexpr k::QsaScoreCall b65_only{.segments = 1, .row_groups = 16, .block_groups = 6};  // 96 groups
+  CHECK(k::qsa_score_form(profile("b65"), b65_only) == F::quad && k::qsa_score_form(profile("b70"), b65_only) == F::per_group,
+        "96 per-group work-groups: two waves on 20 cores (80 a wave) take the quads, one on 32 cores (128) does not");
+  CHECK(k::qsa_score_form(profile("b65"), late) == F::per_group && k::qsa_score_form(profile("b50"), late) == F::quad,
+        "80 per-group work-groups: one wave on 20 cores, two on 16 cores (64 a wave)");
+  rt::LaunchProfile forced = profile("b65");
+  forced.forced = rt::parse_launch_forms("qsa-score=group,gdn-scan-stage=slm80");
+  CHECK(k::qsa_score_form(forced, early) == F::per_group && k::gdn_scan_stage(forced, 32) == k::GdnScanStage::slm80,
+        "XEN_LAUNCH_FORMS forces per group and, in the same text, the 80 KB staging");
+}
+
 }  // namespace
 
 int main() {
@@ -197,6 +257,9 @@ int main() {
   check_27b_at_fewer_cores();
   check_hc_up_mix();
   check_gdn_ab();
+  check_occupancy();
+  check_gdn_scan_stage();
+  check_qsa_score_form();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

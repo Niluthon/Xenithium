@@ -15,10 +15,12 @@
 #include <sycl/ext/intel/math.hpp>
 
 #include "xenithium/kernels/rows.hpp"
+#include "xenithium/kernels/attention/qsa_score_form.hpp"
 #include "xenithium/kernels/attention/vrot.hpp"
 #include "attention/qsa_pf_xmx.hpp"
 #include "attention/topk_wg.hpp"
 #include "comm/mailbox_esimd.hpp"
+#include "xenithium/rt/card.hpp"
 #include "xenithium/util/env.hpp"
 
 namespace xenithium::kernels {
@@ -31,9 +33,11 @@ using bf16 = qsa_bf16;
 constexpr int kD = kQsaDim, kID = kQsaIdxDim, kM = kQsaRows, kT = kQsaTiles, kTile = kQsaTile;
 constexpr int kPartStride = kD + 16;  // o[256] | max, sum (16-float aligned rows)
 constexpr int kSelItems = 1024;       // select work-group
-constexpr int kScoreItems = 16, kScoreBlocks = 64;  // blocks per score work-item (8 DPAS groups of 8)
+constexpr int kScoreItems = kQsaScoreItems, kScoreBlocks = 64;  // blocks per score work-item (8 DPAS groups of 8)
 // Up to 4,096 blocks (16K tokens) an item takes 16 blocks; above it 64.
 constexpr int kScoreBlocksShort = 16, kScoreShortBound = 4096;
+
+constexpr int score_blocks_per_item(int blk_bound) { return blk_bound <= kScoreShortBound ? kScoreBlocksShort : kScoreBlocks; }
 
 inline float bfr(float v) { return static_cast<float>(bf16(v)); }
 
@@ -257,15 +261,23 @@ sycl::event prep(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights &
 // same order on the same key values, so the scores are its bits; the pool's in-step keys are never used for a tree row.
 template <bool TREE>
 class QsaScoreK;
+// The score launch of `rows` rows in layout `sw` over blocks [0, blk_bound): segments, 4-row groups a segment, work-groups
+// along the blocks. Both score forms launch from it, and qsa_score_form picks between them by it.
+QsaScoreCall score_call(int rows, const SegW &sw, int blk_bound) {
+  const int bpi = score_blocks_per_item(blk_bound);
+  return {.segments = seg_count(rows, sw.seg_rows),
+          .row_groups = (seg_size(rows, sw.seg_rows) + kM - 1) / kM,
+          .block_groups = std::max(1, (blk_bound + kScoreItems * bpi - 1) / (kScoreItems * bpi))};
+}
 // [r_lo, r_hi) = the rows whose keys are wanted (the groups of 4 rows outside it return; a group across a bound
 // computes all its rows: the same bits). The default is every row (a prefill batch may have more rows than a decode
 // step).
 template <bool TREE>
 sycl::event score(sycl::queue &q, int rows, const QsaCache &c, const SegW &sw, int blk_bound, const QsaScratch &sc, int stride, int r_lo = 0,
                   int r_hi = std::numeric_limits<int>::max()) {
-  const int bpi = blk_bound <= kScoreShortBound ? kScoreBlocksShort : kScoreBlocks;
-  const int wgs = std::max(1, (blk_bound + kScoreItems * bpi - 1) / (kScoreItems * bpi));
-  const int sr_rows = seg_size(rows, sw.seg_rows), nseg = seg_count(rows, sw.seg_rows), gps = (sr_rows + kM - 1) / kM;
+  const int bpi = score_blocks_per_item(blk_bound);
+  const QsaScoreCall call = score_call(rows, sw, blk_bound);
+  const int wgs = call.block_groups, nseg = call.segments, gps = call.row_groups;
   const bf16 *iq0 = sc.iq, *kc = c.kc, *tkc = c.tkc;
   const int32_t *pages0 = c.pages, *rec = sw.rec;
   const int slot_pages = c.slot_pages, rstride = sw.stride, seg_rows = sw.seg_rows;
@@ -365,16 +377,16 @@ sycl::event score(sycl::queue &q, int rows, const QsaCache &c, const SegW &sw, i
       });
 }
 
-// The prefill's score in quads (XEN_QSA_SCORE_Q, on unless 0; chains only): a work-group takes 4 consecutive 4-row groups
+// The prefill's score in quads (QsaScoreForm::quad, qsa_score_form.hpp; chains only): a work-group takes 4 consecutive 4-row groups
 // of a segment, their packed queries in SLM (16 KB), and each item scores its blocks against all four from one load of
 // the 8 keys: the key reads drop 4x (they were ~1 TB/s from L2 at 57K). Each (group, 8 blocks) runs score's DPAS
 // sequence on the same operands: the same bits.
 class QsaScoreQK;
-constexpr int kScoreQuad = 4;
+constexpr int kScoreQuad = kQsaScoreQuadGroups;
 sycl::event score_quad(sycl::queue &q, int rows, const QsaCache &c, const SegW &sw, int blk_bound, const QsaScratch &sc, int stride) {
-  const int bpi = blk_bound <= kScoreShortBound ? kScoreBlocksShort : kScoreBlocks;
-  const int wgs = std::max(1, (blk_bound + kScoreItems * bpi - 1) / (kScoreItems * bpi));
-  const int sr_rows = seg_size(rows, sw.seg_rows), nseg = seg_count(rows, sw.seg_rows), gps = (sr_rows + kM - 1) / kM;
+  const int bpi = score_blocks_per_item(blk_bound);
+  const QsaScoreCall call = score_call(rows, sw, blk_bound);
+  const int wgs = call.block_groups, nseg = call.segments, gps = call.row_groups;
   const int quads = (gps + kScoreQuad - 1) / kScoreQuad;
   const bf16 *iq0 = sc.iq, *kc = c.kc;
   const int32_t *pages0 = c.pages, *rec = sw.rec;
@@ -383,7 +395,7 @@ sycl::event score_quad(sycl::queue &q, int rows, const QsaCache &c, const SegW &
   return q.parallel_for<QsaScoreQK>(
       sycl::nd_range<3>({static_cast<size_t>(nseg), static_cast<size_t>(quads), static_cast<size_t>(wgs) * kScoreItems}, {1, 1, kScoreItems}),
       [=](sycl::nd_item<3> it) SYCL_ESIMD_KERNEL {
-        esimd::slm_init<kScoreQuad * 1024 * 4>();
+        esimd::slm_init<kQsaScoreQuadSlmBytes>();
         const int sg = static_cast<int>(it.get_group(0)), qi = static_cast<int>(it.get_group(1)), li = static_cast<int>(it.get_local_id(2));
         const int b0 = (static_cast<int>(it.get_group(2)) * kScoreItems + li) * bpi;
         int sg0 = 0, seg_n = 0;
@@ -1688,13 +1700,14 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
   };
   // score + select of rows [b, b + rows) (only when a row of them has more than 512 complete blocks: below that the
   // selection is every block, which attn / merge take directly); returns whether it launched
+  const rt::LaunchProfile &profile = rt::launch_profile(q.get_device());
   auto select_rows = [&](int b, int rows) {
     const SegW pos{words + static_cast<size_t>(b / kM) * word_stride, rec_stride, 0};  // == pos0 + b
     const QsaScratch u = batch_of(b);
     const int blk_bound = static_cast<int>((bound ? *bound : pos0 + b + rows) / kQsaCompress);  // >= the batch's largest nblk
     if (blk_bound <= kQsaTopBlocks) return false;
-    static const bool score_q = util::env_unless_zero("XEN_QSA_SCORE_Q");
-    e.score = traced(QsaStage::score, score_q ? score_quad(q, rows, c, pos, blk_bound, u, stride) : score<false>(q, rows, c, pos, blk_bound, u, stride));
+    const bool quads = qsa_score_form(profile, score_call(rows, pos, blk_bound)) == QsaScoreForm::quad;
+    e.score = traced(QsaStage::score, quads ? score_quad(q, rows, c, pos, blk_bound, u, stride) : score<false>(q, rows, c, pos, blk_bound, u, stride));
     // one select launch at any depth, a work-group per row (an exact top-k: the same bits as qsa_select)
     e.select = traced(QsaStage::select, qsa_select_rows(q, rows, u.score, stride, u.nblk, blk_bound, u));
     e.merge_sel = e.select;
@@ -1721,10 +1734,11 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
   const bool xmx = rs.prefill_attn == QsaPrefillAttn::xmx && tpw != 1;
   // (attention batch: rs.part_rows rows at the 8-tile tiling without the split, the selects of its 64-row batches first)
   const int ba = tpw != 1 && !split && rs.part_rows > kQsaRowsBatch ? rs.part_rows / kQsaRowsBatch * kQsaRowsBatch : kQsaRowsBatch;
-  // score / select rows per launch: as many 64-row batches as the score buffer holds at this call's stride (words per row)
-  static const bool sel_big = util::env_unless_zero("XEN_QSA_SEL_BATCH");
+  // score / select rows per launch: as many 64-row batches as the score buffer holds at this call's stride (words per
+  // row). Measured on a B70 (Qwen4-35B-A3B on one card, a 32K prompt, kernels summed over its chunks): score 91.1 and
+  // select 82.8 ms against 99.8 and 87.1 at one 64-row batch a launch.
   int sel_batch = kQsaRowsBatch;
-  if (sel_big && rs.score_words > 0 && stride > 0) {
+  if (rs.score_words > 0 && stride > 0) {
     const size_t rows_fit = std::min<size_t>(rs.score_words / static_cast<size_t>(stride), static_cast<size_t>(ba));
     sel_batch = static_cast<int>(std::max<size_t>(kQsaRowsBatch, rows_fit / kQsaRowsBatch * kQsaRowsBatch));
   }
