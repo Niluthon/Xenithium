@@ -139,6 +139,8 @@ constexpr Setting kEntries[] = {
          "What auto gives:\n"
          "- qwen35 / llama / flint: all the VRAM left after loading, at most slots x max context\n"
          "- qwen38, every expert in VRAM (TP4): all the VRAM left after loading, at most slots x max context\n"
+         "- qwen38, every expert in VRAM beside min(slots, 4) contexts: the VRAM left after loading and the step graphs' room, at least one "
+         "max context (fewer than min(slots, 4) contexts when that room would not fit beside them)\n"
          "- qwen38, some experts cold (TP1 / TP2): the experts get the VRAM; the pool is min(slots, 4) contexts of at most the trained length, at "
          "least one max context\n"
          "\n"
