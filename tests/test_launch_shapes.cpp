@@ -16,6 +16,7 @@
 #include "xenithium/kernels/linear_attention/gdn_ab_block.hpp"
 #include "xenithium/kernels/linear_attention/gdn_core16_form.hpp"
 #include "xenithium/kernels/linear_attention/gdn_scan_stage.hpp"
+#include "xenithium/kernels/linear_attention/gdn_tree8_save.hpp"
 #include "xenithium/kernels/residual/hc_up_mix_body.hpp"
 #include "xenithium/rt/launch_profile.hpp"
 #include "xenithium/rt/launch_rules.hpp"
@@ -280,6 +281,33 @@ void check_gdn_core16_form() {
   CHECK(k::gdn_core16_form(forced, one(24)) == F::wide, "and the 16-row core where the rule takes the calls");
 }
 
+void check_gdn_tree8_save() {
+  using F = k::GdnTree8Save;
+  const rt::LaunchProfile b70 = profile("b70"), b65 = profile("b65"), b60 = profile("b60"), b50 = profile("b50");
+  // 8-row tree steps: Flash-Next at four cards (12 value heads), the 27B at two (24) and one (48), 1-4 sequences a step.
+  // The shared-memory form holds one work-group a core, tree_S two (32 threads each, 118 / 54 KiB).
+  constexpr auto step = [](int v_heads, int seqs) { return k::GdnTree8Call{.v_heads = v_heads, .segments = seqs}; };
+  CHECK(k::gdn_tree8_save(b70, step(12, 1)) == F::slm && k::gdn_tree8_save(b70, step(12, 2)) == F::slm && k::gdn_tree8_save(b70, step(24, 1)) == F::slm,
+        "B70: shared memory up to 32 work-groups (one wave either way)");
+  CHECK(k::gdn_tree8_save(b70, step(12, 3)) == F::tree_s && k::gdn_tree8_save(b70, step(12, 4)) == F::tree_s &&
+            k::gdn_tree8_save(b70, step(24, 2)) == F::tree_s && k::gdn_tree8_save(b70, step(24, 4)) == F::tree_s &&
+            k::gdn_tree8_save(b70, step(48, 1)) == F::tree_s && k::gdn_tree8_save(b70, step(48, 4)) == F::tree_s,
+        "B70: tree_S from 33 work-groups (the 27B's 24 heads from two sequences, 48 heads always)");
+  CHECK(k::gdn_tree8_save(b65, step(12, 1)) == F::slm && k::gdn_tree8_save(b60, step(12, 1)) == F::slm && k::gdn_tree8_save(b65, step(20, 1)) == F::slm,
+        "20 cores: shared memory up to 20 work-groups");
+  CHECK(k::gdn_tree8_save(b65, step(12, 2)) == F::tree_s && k::gdn_tree8_save(b65, step(24, 1)) == F::tree_s &&
+            k::gdn_tree8_save(b60, step(24, 1)) == F::tree_s && k::gdn_tree8_save(b65, step(48, 4)) == F::tree_s,
+        "20 cores: tree_S from 21 work-groups (the two-card 27B at one sequence too)");
+  CHECK(k::gdn_tree8_save(b50, step(12, 1)) == F::slm && k::gdn_tree8_save(b50, step(16, 1)) == F::slm && k::gdn_tree8_save(b50, step(17, 1)) == F::tree_s &&
+            k::gdn_tree8_save(b50, step(24, 1)) == F::tree_s,
+        "16 cores: tree_S from 17 work-groups");
+  rt::LaunchProfile forced = b70;
+  forced.forced = rt::parse_launch_forms("gdn-tree8-save=tree-s");
+  CHECK(k::gdn_tree8_save(forced, step(24, 1)) == F::tree_s, "XEN_LAUNCH_FORMS forces tree_S where the rule keeps shared memory");
+  forced.forced = rt::parse_launch_forms("gdn-tree8-save=slm");
+  CHECK(k::gdn_tree8_save(forced, step(48, 4)) == F::slm, "and shared memory where the rule takes tree_S");
+}
+
 }  // namespace
 
 int main() {
@@ -291,6 +319,7 @@ int main() {
   check_gdn_scan_stage();
   check_qsa_score_form();
   check_gdn_core16_form();
+  check_gdn_tree8_save();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }
