@@ -9,6 +9,7 @@
 #include <sycl/ext/intel/esimd.hpp>
 
 #include "xenithium/kernels/linear_attention/gdn_core16_form.hpp"
+#include "xenithium/kernels/linear_attention/gdn_tree8_save.hpp"
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/kernels/rows.hpp"
 #include "xenithium/rt/card.hpp"
@@ -33,7 +34,7 @@ sycl::event core_launch(sycl::queue &q, const GdnShape &s, int rows, const bf16 
   }
   // segments or replays past 8 rows (a 16-row tree, the step after one)
   if (sr > kGdnMaxRows || st.accept_max > kGdnMaxRows) return core_launch16_tree<SWISH>(q, s, rows, x, w, st, parity, ystep, core_out);
-  if (st.tree) return core_launch8_tree<SWISH>(q, s, rows, x, w, st, parity, ystep, core_out);
+  if (st.tree) return core_launch8_tree<SWISH>(q, s, rows, x, w, st, parity, ystep, core_out, GdnTree8Save::slm);
   if (sr > kGdnRows || st.accept_max > kGdnRows) return core_launch8<SWISH>(q, s, rows, x, w, st, parity, ystep, core_out);
   return core_launch_km<SWISH, kGdnRows>(q, s, rows, x, w, st, parity, ystep, core_out);
 }
