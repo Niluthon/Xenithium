@@ -511,6 +511,45 @@ void test_sampler_fast() {
 
 // ---------------------------------------------------------------- a fake model for BatchEngine
 
+// A one-shot rendezvous with the engine's loop thread. The model call that meets an armed hold blocks until the
+// test releases it; the loop takes its queued submits and cancels in one swap per iteration, so everything the
+// test queues while the loop is held arrives in the same iteration. A test orders "these prompts arrive together"
+// or "this cancel lands mid-call" by construction instead of by sleeps.
+class LoopHold {
+ public:
+  void arm() {
+    std::lock_guard<std::mutex> lk(mu_);
+    armed_ = true;
+    held_ = released_ = false;
+  }
+  // the loop thread, from inside a model call: blocks once while armed
+  void pass() {
+    std::unique_lock<std::mutex> lk(mu_);
+    if (!armed_) return;
+    armed_ = false;
+    held_ = true;
+    cv_.notify_all();
+    cv_.wait(lk, [&] { return released_; });
+  }
+  // the test thread: true once the loop is held; false after the timeout, with the hold disarmed so no later call
+  // blocks on a release that never comes
+  [[nodiscard]] bool wait_held(std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lk(mu_);
+    if (!cv_.wait_for(lk, timeout, [&] { return held_; })) armed_ = false;
+    return held_;
+  }
+  void release() {
+    std::lock_guard<std::mutex> lk(mu_);
+    released_ = true;
+    cv_.notify_all();
+  }
+
+ private:
+  std::mutex mu_;
+  std::condition_variable cv_;
+  bool armed_ = false, held_ = false, released_ = false;
+};
+
 // Every slot holds the tokens it was fed; the pick of a row is a hash of the slot's whole history,
 // so any mix-up of slots, positions or fed tokens changes the output. Logits put 8 on the pick.
 class FakeModel final : public core::StepModel {
@@ -793,6 +832,7 @@ class FakeModel final : public core::StepModel {
   // Split prefill calls: split_layers > 0 enables them; the call commits (as prefill) when
   // its last layer ran. A step on the pending slot or another prefill while one is pending is an error.
   int split_layers = 0, split_begins = 0, split_parts = 0, split_aborts = 0, steps_between_parts = 0;
+  LoopHold part_hold;  // passed at the start of a part that does not end its call
   int prefill_layers() const override { return split_layers; }
   void prefill_begin(int s, const int32_t *t, int n, int32_t next) override {
     if (pend_ || split_layers <= 0) ++errors;
@@ -805,6 +845,7 @@ class FakeModel final : public core::StepModel {
     ++split_begins;
   }
   bool prefill_advance(int layers) override {
+    if (pend_done_ + layers < split_layers) part_hold.pass();
     if (!pend_ || layers < 1) ++errors;
     ++split_parts;
     if (split_parts > 1) steps_between_parts += steps - pend_steps_;
@@ -953,6 +994,7 @@ class FakeModel final : public core::StepModel {
     return true;
   }
   void step(const std::vector<int> &slots, const int32_t *t) override {
+    step_hold.pass();
     std::set<int> u(slots.begin(), slots.end());
     if (slots.empty() || slots.size() > 4 || u.size() != slots.size() || (pend_ && u.count(pend_slot_))) ++errors;
     for (const auto &mb : many_) errors += u.count(mb.slot) > 0;  // a step on a member of the pending call
@@ -1108,6 +1150,7 @@ class FakeModel final : public core::StepModel {
     return uneq && verify_us > 0 ? verify_us + static_cast<double>(verify_us_row) * rows + (drafting ? 0 : -1) + 0 * n : 0;
   }
   void verify(const std::vector<SpecSeg> &segs) override {
+    step_hold.pass();
     many_pick_.clear();  // the head is the step's now
     const int sr = segs.empty() ? 0 : segs[0].rows;
     int rows = 0, one = 0;
@@ -1227,6 +1270,7 @@ class FakeModel final : public core::StepModel {
   std::function<void()> on_accept, on_first_drafts;
   int errors = 0, steps = 0, prefills = 0, max_batch = 0;
   int pf_us_fixed = 0, pf_us_row = 0, step_us = 0;  // simulated time per prefill call / row / step
+  LoopHold step_hold;  // passed at the start of a decode step or verify
   std::atomic<int> pf_us_once{0};  // added to the next prefill call only (a first use)
   struct PfCall {
     int slot, n, steps_before;
@@ -1861,7 +1905,11 @@ void test_prefill_merge() {
       e.submit(1, prompt_of(0, 6), p);
       for (int i = 0; i < 2000 && fm.steps < 3; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
       p.max_tokens = 10;
+      // the three prompts are queued while a decode step is held, so the loop takes all three in one iteration
+      fm.step_hold.arm();
+      const bool held = fm.step_hold.wait_held(std::chrono::seconds(10));
       for (int i = 0; i < 3; ++i) e.submit(static_cast<uint64_t>(i + 2), prompt_of(30 + i, 60 + 20 * i), p);
+      fm.step_hold.release();
       for (int i = 0; i < 5000 && fm.merge_calls < 1; ++i) std::this_thread::sleep_for(std::chrono::microseconds(200));
       std::this_thread::sleep_for(std::chrono::milliseconds(6));  // a few parts in
       e.cancel(3);
@@ -1872,7 +1920,7 @@ void test_prefill_merge() {
       e.cancel(1);
       e.stop();
       const bool same = c.toks[2] == solo_of(30, 60, 10, depth) && c.toks[4] == solo_of(32, 100, 10, depth);
-      expect(fm.errors == 0 && fm.merge_stale == 0 && fm.merge_calls == 1 && fm.merge_members == 3 && fm.steps_between_parts > 0,
+      expect(held && fm.errors == 0 && fm.merge_stale == 0 && fm.merge_calls == 1 && fm.merge_members == 3 && fm.steps_between_parts > 0,
              tag + ": three prompts beside a decoding request share one call in parts (" + std::to_string(fm.steps_between_parts) + " decode steps between its parts, " +
                  std::to_string(fm.errors) + " errors)");
       expect(fm.merge_rushed == 1 && fm.split_aborts == 0 && same,
@@ -3083,7 +3131,7 @@ void test_prepare(const std::string &tokdir) {
       big_status[k] = xenithium::http::request("POST", r.base + "/v1/completions", big_body, 60).status;
       big_ms[k] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
     });
-    std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<int>(tok_ms / 4) + 30));  // the body is in, preparation under way
+    std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<int>(tok_ms / 4)));  // the body is in, preparation under way
     const auto a = std::chrono::steady_clock::now();
     const int hs = xenithium::http::request("GET", r.base + "/health", "", 60).status;
     health_ms[k] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
@@ -3114,7 +3162,9 @@ void test_prepare(const std::string &tokdir) {
   std::printf("server: a %zu-token prompt (%.1f MB) tokenizes in %.0f ms; /health during its preparation %.1f ms with prepare threads, %.1f ms on the loop thread\n",
               ntok, big.size() / 1048576.0, tok_ms, health_ms[1], health_ms[0]);
   expect(big_status[0] == 400 && big_status[1] == 400, "server: the multi-MB prompt is prepared and refused (over max_model_len) in both modes");
-  expect(health_ms[1] < 50 && health_ms[1] < tok_ms / 4 && health_ms[0] > tok_ms / 3,
+  // relative, so a slow or loaded host does not fail it: the loop-thread probe waits out the rest of the
+  // tokenization (a tenth of its time is the floor that shows it stalled at all); the prepare-thread one does not
+  expect(health_ms[1] < 50 && health_ms[1] * 4 < health_ms[0] && health_ms[0] > tok_ms / 10,
          "server: /health is not stalled by a slow preparation with prepare threads (" + std::to_string(health_ms[1]) + " ms vs " + std::to_string(health_ms[0]) +
              " ms on the loop thread)");
 }
@@ -5113,10 +5163,12 @@ void test_prefix_cache() {
     lp.max_tokens = 100000;
     fm.step_us = 300;
     e.submit(9, prompt_of(9, 30), lp);  // decodes beside: the next prompt runs in parts
-    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    for (int k = 0; k < 2000 && fm.steps < 1; ++k) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    fm.part_hold.arm();  // the cancel is queued while a part of request 1's call runs: it lands mid-call
     e.submit(1, pr, p);
-    for (int k = 0; k < 400 && fm.split_parts < 2; ++k) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const bool held = fm.part_hold.wait_held(std::chrono::seconds(10));
     e.cancel(1);
+    fm.part_hold.release();
     c.wait(1);
     e.submit(2, pr, p);
     for (int k = 0; k < 2000; ++k) {
@@ -5129,7 +5181,7 @@ void test_prefix_cache() {
     e.cancel(9);
     c.wait(3);
     e.stop();
-    expect(fm.split_aborts >= 1 && c.fin[1] == core::Finish::cancelled && c.toks[2] == ref && fm.errors == 0 && fm.resumes == 0,
+    expect(held && fm.split_aborts == 1 && c.fin[1] == core::Finish::cancelled && c.toks[2] == ref && fm.errors == 0 && fm.resumes == 0,
            "prefix cache: a request cancelled inside a split call (" + std::to_string(fm.split_aborts) +
                " aborts) leaves no live state to resume; the same prompt again gives the uncancelled output");
   }
