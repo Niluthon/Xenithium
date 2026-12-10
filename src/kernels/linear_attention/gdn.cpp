@@ -32,12 +32,10 @@ sycl::event core_launch(sycl::queue &q, const GdnShape &s, int rows, const bf16 
   // heads run in two waves, and the 8-row core's work-groups fit twice per Xe core. The same bits. Other 9-16-row steps
   // (replays past 8 rows, several sequences) stay on the 16-row core: there the calls are not faster.
   static const bool hyb16_env = [] { const char *e = std::getenv("XEN_GDN_HYB16"); return e && e[0] == '1'; }();
-  const int m16 = g_core16.load(std::memory_order_relaxed);  // tests and benches: 1 the 16-row core, 2 CHUNK16 (any 9-16-row step), 3 HYB16
-  const bool hyb16 = m16 ? m16 == 3 : hyb16_env, chunk16 = m16 == 2;
-  if (st.seg && sr <= 2 * kGdnMaxRows && st.accept_max <= 2 * kGdnMaxRows && (sr > kGdnMaxRows || st.accept_max > kGdnMaxRows)) {
-    if (chunk16 || (hyb16 && sr > kGdnMaxRows && st.accept_max <= kGdnMaxRows && seg_count(rows, st.seg_rows) == 1))
-      return core_launch_chunk16<SWISH>(q, s, rows, x, w, st, parity, ystep, core_out);
-  }
+  const int m16 = g_core16.load(std::memory_order_relaxed);  // tests and benches: 1 the 16-row core, 3 HYB16
+  const bool hyb16 = m16 ? m16 == 3 : hyb16_env;
+  if (hyb16 && st.seg && sr > kGdnMaxRows && st.accept_max <= kGdnMaxRows && seg_count(rows, st.seg_rows) == 1)
+    return core_launch_chunk16<SWISH>(q, s, rows, x, w, st, parity, ystep, core_out);
   // segments or replays past 8 rows (a 16-row tree, the step after one)
   if (sr > kGdnMaxRows || st.accept_max > kGdnMaxRows) return core_launch16_tree<SWISH>(q, s, rows, x, w, st, parity, ystep, core_out);
   if (st.tree) return core_launch8_tree<SWISH>(q, s, rows, x, w, st, parity, ystep, core_out);

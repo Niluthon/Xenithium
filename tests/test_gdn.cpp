@@ -1452,17 +1452,18 @@ void test_tree8(xenithium::Fabric &f, const Model &m, const char *tag, bool flag
 }
 
 // XEN_GDN_HYB16: the 9-16-row paths against each other, bit for bit, on the same steps: the 16-row tree core (the default,
-// XL library), CHUNK16 (every such step as calls of the 8-row tree core) and HYB16 (CHUNK16 where it is faster). One sequence:
-// chains and trees of 9-16 rows after replays of 0-16 rows (2 and 3 stages), partial accepts and a rollback to the root,
-// 1-row commits after replays past 8 rows and after 9; then two sequences of 16 rows (records on slots 0 / 1) and their
-// 1-row commits. Per step: out and y of every row, then S of both slots, both windows and the step's logs (rows < R).
+// XL library) and HYB16 (one sequence's 9-16 rows after at most 8 accepted rows as two calls of the 8-row tree core, the
+// rest on the 16-row core). One sequence: chains and trees of 9-16 rows after replays of 0-16 rows, partial accepts and a
+// rollback to the root, 1-row commits after replays past 8 rows and after 9; then two sequences of 16 rows (records on
+// slots 0 / 1) and their 1-row commits. Per step: out and y of every row, then S of both slots, both windows and the
+// step's logs (rows < R).
 void test_core16_paths(xenithium::Fabric &f, const Model &m, const char *tag) {
   Card d = make_card(f, 0, m, 1);
   const auto &s = d.s;
   const int H = s.hidden, VW = s.val_w(), LR = k::kGdnWideRows;
-  constexpr int kSlots = 2, kModes = 3;
-  const int mode_id[kModes] = {1, 2, 3};
-  const char *mode_name[kModes] = {"16-row tree core", "CHUNK16", "HYB16"};
+  constexpr int kSlots = 2, kModes = 2;
+  const int mode_id[kModes] = {1, 3};
+  const char *mode_name[kModes] = {"16-row tree core", "HYB16"};
   std::vector<void *> mem;
   auto dev = [&](size_t bytes) {
     void *p = f.alloc(0, std::max<size_t>(bytes, 64));
@@ -1546,7 +1547,7 @@ void test_core16_paths(xenithium::Fabric &f, const Model &m, const char *tag) {
     uint64_t pmask = 0;
   };
   std::vector<std::vector<Seq>> seqs(kModes, std::vector<Seq>(kSlots));
-  int bad_steps[kModes] = {}, first_bad[kModes] = {-1, -1, -1};
+  int bad_steps[kModes] = {}, first_bad[kModes] = {-1, -1};
   char what[512];
   for (size_t i = 0; i < plan.size(); ++i) {
     const auto &segs = plan[i];
@@ -1744,7 +1745,7 @@ void bench_core(xenithium::Fabric &f) {
     }
     std::printf("BENCH tree rows %2d accept %2d users %d: core %7.2f us\n", R, c.P, c.N, tot / iters);
   }
-  // XEN_GDN_HYB16: the 9-16-row paths side by side (gdn_diag_core16: the 16-row tree core = the default, CHUNK16, HYB16); the
+  // XEN_GDN_HYB16: the 9-16-row paths side by side (gdn_diag_core16: the 16-row tree core = the default, HYB16); the
   // 2 x 8 shapes run the 8-row core in every mode (reference)
   {
     struct C16 {
@@ -1763,9 +1764,9 @@ void bench_core(xenithium::Fabric &f) {
                                   {chainv(9), 8, 1, "chain"},   {t1, 8, 1, "tree"},          {t1, 15, 1, "tree"},          {t2, 8, 1, "tree"},
                                   {chainv(1), 16, 1, "commit"}, {chainv(16), 15, 2, "chain"}, {t1, 8, 2, "tree"},           {chainv(8), 7, 2, "chain"},
                                   {t8, 7, 2, "tree"}};
-    const int modes[3] = {1, 2, 3};
-    const char *mname[3] = {"core16", "chunk16", "hyb16"};
-    for (int mi = 0; mi < 3; ++mi) {
+    const int modes[2] = {1, 3};
+    const char *mname[2] = {"core16", "hyb16"};
+    for (int mi = 0; mi < 2; ++mi) {
       for (const C16 &c : c16) {
         const int R = static_cast<int>(c.par.size());
         const bool tree = std::string(c.what) == "tree";
