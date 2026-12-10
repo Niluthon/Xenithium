@@ -1886,14 +1886,9 @@ void Model::dec_owner_init() {
 
 k::HcEvents Model::dec_mixer(int c, int rows, const DecMixer &m) {
   auto &q = fab_.compute(c);
-  // XEN_HC_DEC_KS="down,up": the decode mixers' k splits (0 = the kernels' defaults; a tuning switch, the same bits per split)
-  static const std::pair<int, int> hc_ks = [] {
-    std::pair<int, int> v{0, 0};
-    if (const auto e = util::env_text("XEN_HC_DEC_KS"); e && !e->empty()) std::sscanf(std::string(*e).c_str(), "%d,%d", &v.first, &v.second);
-    return v;
-  }();
   if (!dec_by_owner(rows))
-    return k::hc_mixer(q, hs_.shape, rows, head_->state(c), m.block, *m.weights, head_->scratch(c), m.out, k::HcPath::three, hc_ks.first, hc_ks.second);
+    return k::hc_mixer(q, hs_.shape, rows, head_->state(c), m.block, *m.weights, head_->scratch(c), m.out, k::HcPath::three, opt_.hc_dec_down_ksplit,
+                       opt_.hc_dec_up_ksplit);
   k::HcEvents e = k::hc_mixer_at(q, hs_.shape, k::owner_rows(c, rows), head_->state(c), m.block, *m.weights, head_->scratch(c), m.out);
   // the copy path's buffers: every card's xa, or every card's xm
   const bool xa = m.out == cards_[static_cast<size_t>(c)]->xa;
@@ -2055,13 +2050,8 @@ void Model::submit_step(int rows, int seg_key, int bound) {
         g.accept_max = accept_max;
         g.commit = gdn_commit;
         g.tree = gdn_tree, g.tree_S = K.tree_S;
-        // XEN_GDN_DEC_KS="qkvz,out": the decode projections' k splits (0 = the kernels' auto; a tuning switch)
-        static const std::pair<int, int> gks = [] {
-          std::pair<int, int> v{0, 0};
-          if (const auto e = util::env_text("XEN_GDN_DEC_KS"); e && !e->empty()) std::sscanf(std::string(*e).c_str(), "%d,%d", &v.first, &v.second);
-          return v;
-        }();
-        const auto e = k::gdn_decode(q, gs_.shape_of(c), rows, K.xa, gs_.w[c][l], g, step_parity_, K.gsc, pair_wire, pair_parity_, K.ya, gks.first, gks.second);
+        const auto e = k::gdn_decode(q, gs_.shape_of(c), rows, K.xa, gs_.w[c][l], g, step_parity_, K.gsc, pair_wire, pair_parity_, K.ya,
+                                     opt_.gdn_dec_qkvz_ksplit, opt_.gdn_dec_out_ksplit);
         mark(c, StepProfile::gdn, e.qkvz, e.reduce);
         dec_stamp(c, StepProfile::gdn);
       }

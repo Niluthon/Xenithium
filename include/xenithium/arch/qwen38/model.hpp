@@ -222,6 +222,10 @@ struct ModelOptions {
   int moe_gu_ksplit = 0;                // MoE gate_up k split (0 = the kernel default 8; probe --moe-gu-ks)
   int moe_dn_ksplit = 0;                // MoE down k split (0 = the kernel default 2); 1 = a null variant:
                                           // same precision, another fp32 summation order
+  // The decode HC mixers' and GDN projections' k splits (XEN_HC_DEC_KS / XEN_GDN_DEC_KS, parsed in serve.cpp's
+  // model_options by parse_decode_ksplits); 0 = the kernels' own. HC splits keep the bits; GDN splits move the fp32 order.
+  int hc_dec_down_ksplit = 0, hc_dec_up_ksplit = 0;
+  int gdn_dec_qkvz_ksplit = 0, gdn_dec_out_ksplit = 0;
   // Card balance of the MoE: expert TP, each card 1/2 of every routed expert (a load-time
   // layout: per-card half blobs; the default). false = EP2, each card owns half the
   // experts (needed for moe_down_bf16).
