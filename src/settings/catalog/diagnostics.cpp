@@ -216,6 +216,8 @@ constexpr Setting kEntries[] = {
          "`gdn-scan-stage=slm64`  64 KB, two work-groups an Xe core\n"
          "`qsa-score=group`  qwen38's prompt QSA score: a work-group per 4-row group\n"
          "`qsa-score=quad`  a work-group per four 4-row groups from one load of each key block\n"
+         "`gdn-core16=wide`  one sequence's 9-16-row verify step on the 16-row GDN core, one work-group an Xe core\n"
+         "`gdn-core16=rows8x2`  the same step as two calls of the 8-row GDN core, two work-groups an Xe core\n"
          "\n"
          "Output: identical (every form gives the same bits)."},
 };
