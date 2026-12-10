@@ -27,15 +27,6 @@ template <bool SWISH>
 sycl::event core_launch(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, const GdnWeights &w, const GdnState &st, int parity, const float *ystep,
                         bf16 *core_out) {
   const int sr = st.seg ? seg_size(rows, st.seg_rows) : rows;
-  // the 8-row cores from the 128-GRF library (gdn_core_v2.cpp): two work-groups per Xe core, so a card's value
-  // heads run in one wave; same code and bits as the 256-GRF instances. XEN_GDN_CORE128=0: the 256-GRF ones. The
-  // 16-row core stays in the XL library: it spills at 128 GRF and its 114 KB of SLM fit one work-group per Xe core anyway
-  // (preloading its a / b x rows 4 at a time removes the spill: still 107 -> 166 µs).
-  static const bool c128 = [] { const char *e = std::getenv("XEN_GDN_CORE128"); return !(e && e[0] == '0'); }();
-  if (c128 && sr <= kGdnMaxRows && st.accept_max <= kGdnMaxRows) {
-    if (st.tree) return core_launch8_tree_v2<SWISH>(q, s, rows, x, w, st, parity, ystep, core_out);
-    if (sr > kGdnRows || st.accept_max > kGdnRows) return core_launch8_v2<SWISH>(q, s, rows, x, w, st, parity, ystep, core_out);
-  }
   // XEN_GDN_HYB16=1: one sequence's 9-16-row segment whose replay is at most 8 rows runs as two calls of the 8-row tree core
   // (gdn_core.hpp CHUNK) instead of the 16-row core: that core's 114 KB of SLM leave one work-group per Xe core, a card's value
   // heads run in two waves, and the 8-row core's work-groups fit twice per Xe core. The same bits. Other 9-16-row steps
