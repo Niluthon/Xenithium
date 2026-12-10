@@ -1241,7 +1241,7 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
     bool run_tree = false;  // The shape's segments are trees (shape_tree)
     int tree_par[xenithium::kernels::kStepRows32] = {-1};
     for (int r = 1; r < xenithium::kernels::kStepRows32; ++r) tree_par[r] = r <= 6 ? (r % 2 ? r - 1 : r - 2) : r - 1;
-    long sparse_steps = 0, all_steps = 0;  // verify steps on the trained sparse walk (route check)
+    q35::Model::QsaStepRoute route{};  // the timed steps' segments by trained-QSA route, per shape
     auto run = [&](int S, int R, std::vector<double> *wall, std::vector<double> *sub, int count) {
       std::vector<int32_t> tk(static_cast<size_t>(S * R));
       std::vector<q35::Model::SeqRows> segs;
@@ -1251,8 +1251,10 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
         for (int j = 0; j < S; ++j) segs[static_cast<size_t>(j)].tokens = tk.data() + j * R;
         const auto ts = std::chrono::steady_clock::now();
         m.verify_batch(segs);
-        sparse_steps += m.step_trained_sparse() ? 1 : 0, all_steps += 1;
-        if (wall) wall->push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts).count());
+        if (wall) {
+          wall->push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts).count());
+          route += m.qsa_step_route();
+        }
         if (sub) sub->push_back(m.submit_ms());
         m.accept_batch(std::vector<int>(static_cast<size_t>(S), 1));
       }
@@ -1265,7 +1267,7 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
         m.use_slot(0);
       }
       std::vector<std::vector<double>> wall(cases.size()), sub(cases.size());
-      sparse_steps = all_steps = 0;
+      route = {};
       const int64_t p_start = m.position(0);
       for (int rep = 0; rep < std::max(1, step_reps); ++rep)
         for (size_t ci = 0; ci < cases.size(); ++ci) {
@@ -1276,9 +1278,12 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
       m.set_step_options(base_step);
       std::printf("step A/B %dx%d%s (%d rows) near position %lld, %d rounds x %d steps:\n", S, R, run_tree ? "t" : "", S * R, static_cast<long long>(m.position(0)),
                   std::max(1, step_reps), N);
-      if (m.trained_qsa())
-        std::printf("  trained-QSA route: %ld of %ld steps sparse%s\n", sparse_steps, all_steps,
-                    sparse_steps < all_steps && at > q35::Model::trained_qsa_short() ? " (WARNING: dense steps past the short threshold)" : "");
+      if (m.trained_qsa()) {
+        // untracked = dense only because the slot's index was never started: the probe, not the route serving takes
+        const char *note = route.untracked > 0 ? " (WARNING: untracked segments time the dense fallback, not the served route)" : "";
+        std::printf("  trained-QSA route of the timed segments: %d sparse, %d dense by the route's rules, %d untracked%s\n", route.sparse,
+                    route.dense, route.untracked, note);
+      }
       std::printf("  | case | wall ms per step | submit ms |\n  | --- | --- | --- |\n");
       for (size_t ci = 0; ci < cases.size(); ++ci) std::printf("  | %s | %.3f | %.3f |\n", cases[ci].name.c_str(), median(wall[ci]), median(sub[ci]));
       for (int card = 0; card < C; ++card) {
