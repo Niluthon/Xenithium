@@ -46,6 +46,7 @@
 #include <future>
 #include <thread>
 #include <sstream>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -99,6 +100,15 @@ double median(std::vector<double> v) {
   if (v.empty()) return 0;
   std::sort(v.begin(), v.end());
   return v[v.size() / 2];
+}
+// A fresh served prompt on `slot`: reset, then the trained-QSA selector index starts at token 0 (Model::note_prompt,
+// as the batch engine does for a new request), then the prefill. Without note_prompt a trained bank never covers the
+// slot, and every verify step past kTrainedQsaShort takes the dense fallback instead of the route serving takes.
+void start_prompt(q35::Model &m, int slot, std::span<const int32_t> prompt) {
+  m.use_slot(slot);
+  m.reset();
+  m.note_prompt(slot, static_cast<int64_t>(prompt.size()), 0);
+  m.prefill(prompt.data(), static_cast<int>(prompt.size()));
 }
 // Combining marks (\p{M}) in UTF-8 text, the main blocks: U+0300-036F, 0483-0489, 0591-05BD, 0610-061A, 064B-065F,
 // 0900-0903.. (Indic: 0900-0DFF counted whole), 1AB0-1AFF, 1DC0-1DFF, 20D0-20FF, FE20-FE2F. A rough count is enough:
@@ -843,9 +853,7 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
     while (static_cast<int64_t>(fill.size()) < at) fill.insert(fill.end(), corpus.begin(), corpus.end());
     fill.resize(static_cast<size_t>(at));
     const q35::ModelOptions keep = m.options();
-    m.use_slot(0);
-    m.reset();
-    m.prefill(fill.data(), static_cast<int>(fill.size()));
+    start_prompt(m, 0, fill);
     size_t cur = 0;
     std::vector<int32_t> tk;
     auto next_tokens = [&](int R) {
@@ -1224,15 +1232,7 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
     while (static_cast<int64_t>(fill.size()) < at) fill.insert(fill.end(), corpus.begin(), corpus.end());
     fill.resize(static_cast<size_t>(at));
     const auto tf = std::chrono::steady_clock::now();
-    // A fresh served prompt: the trained-QSA index starts at token 0 (Model::note_prompt, as the batch engine does), so
-    // past kTrainedQsaShort the steps take the trained sparse walk that serving takes, not the dense fallback.
-    auto fill_slot = [&](int sl) {
-      m.use_slot(sl);
-      m.reset();
-      m.note_prompt(sl, static_cast<int64_t>(fill.size()), 0);
-      m.prefill(fill.data(), static_cast<int>(fill.size()));
-    };
-    for (int sl = 0; sl < m.slots(); ++sl) fill_slot(sl);
+    for (int sl = 0; sl < m.slots(); ++sl) start_prompt(m, sl, fill);
     m.use_slot(0);
     std::printf("\nstep A/B: %d slot(s) prefilled to position %lld in %.1f s (native xenithium, %s)\n", m.slots(), static_cast<long long>(at),
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - tf).count(), m.cards() == 1 ? "one B70" : "two B70s");
@@ -1261,7 +1261,7 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
       const auto [S, R] = shapes[si];
       run_tree = shape_tree[si] != 0;
       if (g_step_reset && si > 0) {  // every shape from --at: a shape's walls do not carry the positions of the shapes before it
-        for (int sl = 0; sl < S; ++sl) fill_slot(sl);
+        for (int sl = 0; sl < S; ++sl) start_prompt(m, sl, fill);
         m.use_slot(0);
       }
       std::vector<std::vector<double>> wall(cases.size()), sub(cases.size());
@@ -1560,10 +1560,8 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
     double alone_ms = 0;
     int64_t alone_steps = 0;
     for (int i = 0; i < N; ++i) {
-      m.use_slot(0);
-      m.reset();
       const auto &p = pr[static_cast<size_t>(i)];
-      m.prefill(p.data(), static_cast<int>(p.size()));
+      start_prompt(m, 0, p);
       const int lr = static_cast<int>((p.size() - 1) % 4);
       ref[i].push_back(m.picks(0, lr + 1)[static_cast<size_t>(lr)]);
       const auto t0 = std::chrono::steady_clock::now();
@@ -1580,10 +1578,8 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
     std::printf("\nseqs: %d sequences x %d tokens; alone: %.2f ms per 1-row step (%.1f tok/s)\n", N, T, alone_ms / alone_steps, 1e3 * alone_steps / alone_ms);
     auto prefill_all = [&](int depth, std::vector<std::vector<int32_t>> &out, std::vector<std::vector<int32_t>> *drafts) {
       for (int i = 0; i < N; ++i) {
-        m.use_slot(i);
-        m.reset();
         const auto &p = pr[static_cast<size_t>(i)];
-        m.prefill(p.data(), static_cast<int>(p.size()));
+        start_prompt(m, i, p);
         const int lr = static_cast<int>((p.size() - 1) % 4);
         out[i] = {m.picks(0, lr + 1)[static_cast<size_t>(lr)]};
         if (m.has_drafter()) {  // the prompt's last drafter row (its KV) even when nothing drafts
