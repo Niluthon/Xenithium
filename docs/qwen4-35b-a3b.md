@@ -139,6 +139,44 @@ The n-gram table is read in place, 16 random rows per token. On a drive that is 
 the safetensors files that hold it (`model-00001` .. `model-00011-of-00033` in the FP8 checkpoint, 21 GB) on an SSD
 and pass that folder as `--ple-dir`.
 
+### One card (Arc Pro B65, 32 GB)
+
+All 10,240 experts fit on one 32 GB card next to an int8-v4 KV pool. This launch is what the numbers below were
+measured with. It uses `--ple-ram` (needs the PR that adds it) and `--lm-head int4-rescore` (qwen38 support needs
+the decode PR). The decode k splits are tuning switches from the environment.
+
+```sh
+XEN_PF_ONEDNN=2048 XEN_PF_ONEDNN_SLOTS=160 \
+XEN_MOE_DEC_KS=8,1 XEN_HC_DEC_KS=0,1 XEN_GDN_DEC_KS=8,0 \
+./build/xenithium-server --model ~/models/qwen4-35b-a3b-w4a16 --tp 1 --card 0 --slots 4 \
+  --context 524288 --kv int8-v4 --kv-pool-tokens 786432 --prefill-chunk 8192 \
+  --prefill-moe w4a8 --qsa-prefill xmx --qsa-prefill-rows 4096 \
+  --ple-ram 1 --lm-head int4-rescore \
+  --drafter 1 --drafter-model ~/models/Qwen4-35B-A3B-Dflash2 --drafter-feature attention-input
+```
+
+| Setting | Why |
+|---|---|
+| `--kv-pool-tokens 786432` | With 8K prompt chunks a 1M pool pushes ~1,300 experts to host RAM; at 786K every expert stays on the card. |
+| `--prefill-chunk 8192` | +2 % prefill over 4096 at 32K and 64K. 16384 spills experts and is 3 % slower at 64K. |
+| `XEN_PF_ONEDNN=2048 XEN_PF_ONEDNN_SLOTS=160` | Prompt GEMMs 2,048+ columns wide on oneDNN. Keep at least 160 repack slots: 64 thrash and halve 2K prefill. |
+| `--ple-ram 1` | The int8 n-gram table (~20 GiB) in host RAM: no drive reads while serving. |
+| `--lm-head int4-rescore` | An int4 copy ranks the vocabulary and the top 16 tiles are rescored in int8: the int8 head's picks, LM head 0.81 -> 0.51 ms a step. |
+| `XEN_*_DEC_KS` | Decode k splits for one card: step time -2 to -7 %. |
+| `--gdn-w4 int4` | Only with GDN int4 GPTQ tensors (`xenithium-bake gdn4-calib`); `--prefill-w4 a8` (the default) then runs their prompt reads on W4A8. |
+
+xenithium-bench `run --suite quick` (method v1), Wrapzii's Qwen4-35B-A3B-Abliterated-W4A16-AutoRound (int8 GDN), one
+B65, DFlash 2 drafter. The same launch on upstream dev/rc `2b82972` without `--ple-ram`, `--lm-head` and the
+`XEN_*_DEC_KS` switches, then with
+everything:
+
+| | Decode, benchmark mix | Agentic mix | 4 streams total | Prefill 2K | 8K | 32K |
+|---|---|---|---|---|---|---|
+| dev/rc | 253 | 248 | 409 | 4,510 | 5,326 | 4,755 |
+| + the one-card PRs | 277 | 256 | 446 | 4,686 | 5,642 | 5,546 |
+
+The prompt path's held-out perplexity is the same in both (2.7977).
+
 ## Gates
 
 | gate | what it checks |
