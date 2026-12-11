@@ -28,6 +28,15 @@
 
 namespace xenithium::arch::qwen38 {
 
+// Host wall time since t0: the load's and the step boundaries' tallies.
+inline double since_s(std::chrono::steady_clock::time_point t0) { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); }
+inline double since_ms(std::chrono::steady_clock::time_point t0) { return since_s(t0) * 1e3; }
+
+inline constexpr double kGiB = 1073741824.0;
+
+// Free VRAM per card (sysman, bytes); empty when any card does not report it.
+[[nodiscard]] std::vector<double> vram_free_per_card(const l0::Loader &loader, const Fabric &fab, int cards);
+
 // A graph's finalize failed (device memory); the host state is the recording's start again.
 struct GraphRecordError : std::runtime_error {
   using std::runtime_error::runtime_error;

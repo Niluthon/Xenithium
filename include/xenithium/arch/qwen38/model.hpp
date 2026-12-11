@@ -1234,6 +1234,10 @@ class Model {
   void exchange_setup(const ModelOptions &opt, const std::vector<double> *rank);
   void exchange_tick();
   void exchange_apply(int c, const XUpd *u, int n);  // the entries (and cold flags) on card c's compute queue
+  // Shared by the exchange, the cache and the read counters:
+  [[nodiscard]] bool copy_queues_idle();  // every card's copy queue done (the exchange and the cache take turns on it)
+  [[nodiscard]] std::vector<uint8_t> lent_mask() const;  // [layer][blob]: lent now; empty while nothing is
+  void mirror_entry(int c, size_t e, const uint8_t *at, uint8_t cold);  // blob e's entry in card c's host mirrors
   std::unique_ptr<model::Placement> xpl_;
   std::vector<XSwap> xr_;
   int xr_stage_ = 0;
@@ -1244,12 +1248,18 @@ class Model {
   std::vector<uint32_t> x_seen_;
   std::vector<int> lend_pos_;
   ExchangeStats x_st_;
-  // The decode expert cache (model.cpp cache_*). A round goes through two step boundaries: 1 the leaving experts'
+  // The decode expert cache (expert_cache.cpp). A round goes through two step boundaries: 1 the leaving experts'
   // entries back to their host copies (an update launch on the compute queue, before the next step) and the entering
   // blobs host -> their slots on the copy queue (no step reads those slots now: the steps before are done, the next
   // ones read the host copies); 2 once the copies are done, the entering experts' entries to their slots.
   void cache_tick();
-  void cache_eligible(std::vector<uint8_t> &elig) const;  // [layer][blob]: may enter (cold, nowhere else in VRAM)
+  void cache_round_begin();   // stage 1 (a round every expert_cache_period steps)
+  void cache_round_finish();  // stage 2
+  [[nodiscard]] std::optional<std::string> cache_refusal() const;  // why the cache cannot run on this load
+  [[nodiscard]] int64_t cache_room_blobs(double free_bytes) const;  // blobs the free VRAM holds beyond the keep
+  void cache_alloc(int slots);                                      // the slots' buffers and pinned entries
+  size_t cache_first_fill(const std::vector<uint8_t> &elig);        // fills every slot at once; the blobs filled
+  [[nodiscard]] std::vector<uint8_t> cache_eligible() const;        // [layer][blob]: may enter (cold, nowhere else in VRAM)
   void cache_release(size_t e);  // lending took blob e: the cache lets go of its copy (one VRAM place per expert)
   std::unique_ptr<model::ExpertCache> xc_;
   std::vector<uint8_t *> xc_slot_[kMaxCards];  // [slot] each card's blob in the cache's buffers
@@ -1261,7 +1271,7 @@ class Model {
   int xc_stage_ = 0;
   int64_t xc_step_ = 0;
   CacheStats xc_st_;
-  // XEN_EXPERT_STATS (model.cpp xstats_*): the reads histogram's deltas classed by where each blob is when read.
+  // XEN_EXPERT_STATS (expert_stats.cpp): the reads histogram's deltas classed by where each blob is when read.
   void xstats_setup(const ModelOptions &opt);  // on with opt.expert_stats and the histogram; measures xs_link_gbps_
   void xstats_take();  // at a step boundary: card 0's histogram since the last take, classed now
   static constexpr uint64_t kXsTakeSteps = 4;  // decode steps between takes (the exchange and the cache move blobs between)
@@ -1271,7 +1281,6 @@ class Model {
   enum class ExpertPlace { hot, lent, cached, host };  // where a blob is read from
   ExpertPlace xs_where(int layer, int i, const std::vector<uint8_t> &lent) const;  // blob (layer, i) now
   int64_t xs_host_blobs() const;  // blobs read from host memory now (every layer)
-  void xs_lent_map(std::vector<uint8_t> &lent) const;  // [layer][blob]: lent now
   bool xs_on_ = false;
   std::vector<uint32_t> xs_seen_;
   struct XStatsAcc {
@@ -1279,6 +1288,8 @@ class Model {
     uint64_t pf_calls = 0, pf_rows = 0, pf_cold = 0, pf_fetched = 0;
     double t0 = 0;  // steady clock seconds at the last note
   } xs_;
+  [[nodiscard]] std::string xs_decode_note(const XStatsAcc &a, double step_ms, uint64_t tokens, double dt_s) const;  // the reads by place
+  [[nodiscard]] std::string xs_prompt_note(const XStatsAcc &a) const;  // the prompt calls' fetched and host blobs
   uint64_t xs_pending_steps_ = 0, xs_pending_rows_ = 0;  // steps since the last take (counted at the take)
   double xs_link_gbps_ = 0;  // a kernel's reads of pinned host memory, measured at load (0: not measured)
   int pf_bufs_ = kPfFetchBufs;
