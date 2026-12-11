@@ -218,6 +218,8 @@ constexpr Setting kEntries[] = {
          "`qsa-score=quad`  a work-group per four 4-row groups from one load of each key block\n"
          "`gdn-core16=wide`  one sequence's 9-16-row verify step on the 16-row GDN core, one work-group an Xe core\n"
          "`gdn-core16=rows8x2`  the same step as two calls of the 8-row GDN core, two work-groups an Xe core\n"
+         "`gdn-tree8-save=slm`  an 8-row draft tree's only saved GDN state in shared memory, one work-group an Xe core\n"
+         "`gdn-tree8-save=tree-s`  that state in device memory like the others, two work-groups an Xe core\n"
          "\n"
          "Output: identical (every form gives the same bits)."},
 };
