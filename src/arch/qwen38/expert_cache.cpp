@@ -117,10 +117,10 @@ std::string Model::expert_cache_start() {
   const double free_b = *std::min_element(vf.begin(), vf.end());
   const std::vector<uint8_t> elig = cache_eligible();
   const auto can = static_cast<int64_t>(std::ranges::count(elig, uint8_t{1}));
-  const int64_t n = std::min(cache_room_blobs(free_b), can);
+  const int64_t room = cache_room_blobs(free_b), n = std::min(room, can);
   if (n < kCacheMinSlots)
     return std::format("off ({:.2f} GiB free on the tighter card, {:.2f} GiB kept: room for {} blobs, {} eligible)", free_b / kGiB, opt_.expert_cache_keep_gib,
-                       n, can);
+                       std::max<int64_t>(room, 0), can);
   const int slots = static_cast<int>(n);
   cache_alloc(slots);
   const size_t filled = cache_first_fill(elig);
