@@ -1897,7 +1897,7 @@ int main(int argc, char **argv) {
     else if (a == "--gdn-cap-every") g_gdn_cap_every = v;
     else if (a == "--gdn-scan") g_gdn_scan = v != 0;
     else if (a == "--pf-cold-stage") g_pf_cold_stage = static_cast<int>(v);
-    else if (a == "--pf-fetch") g_pf_fetch = static_cast<int>(v);
+    else if (a == "--pf-fetch") g_pf_fetch = std::string_view(val) == "auto" ? kPfFetchAuto : static_cast<int>(v);
     else if (a == "--pf-graphs") g_pf_graphs = v != 0;
     else if (a == "--pf-graph-gate") g_pf_graph_gate = static_cast<int>(v);
     else if (a == "--pf-graph-sizes") g_pf_graph_sizes = val;

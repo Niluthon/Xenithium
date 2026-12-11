@@ -112,7 +112,8 @@ extern int g_gdn_cap_rows, g_gdn_cap_every;  // model --w4 PAT.., int8 plan matr
 extern bool g_gdn_scan;
 // --pf-cold-stage N: ModelOptions:prefill_cold_stage for every model command.
 extern int g_pf_cold_stage;
-// --pf-fetch N: ModelOptions:prefill_fetch for every model command.
+// --pf-fetch N|auto: ModelOptions:prefill_fetch for every model command (default auto, the server's default).
+inline constexpr int kPfFetchAuto = -1;  // ModelOptions::prefill_fetch's auto
 extern int g_pf_fetch;
 // --pf-graphs 0|1: ModelOptions:prefill_graphs for probe model and probe seqs (the other commands refuse it: they
 // launch every prompt call). --pf-graph-gate N: probe model runs

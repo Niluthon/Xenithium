@@ -108,8 +108,8 @@ int g_gdn_cap_rows = 4096, g_gdn_cap_every = 4;  // model --w4 PAT.., int8 plan 
 bool g_gdn_scan = true;
 // --pf-cold-stage N: ModelOptions:prefill_cold_stage for every model command (default: the engine's, 128).
 int g_pf_cold_stage = 128;
-// --pf-fetch N: ModelOptions:prefill_fetch for every model command.
-int g_pf_fetch = 0;
+// --pf-fetch N|auto: ModelOptions:prefill_fetch for every model command.
+int g_pf_fetch = kPfFetchAuto;
 // --pf-graphs 0|1, --pf-graph-gate N, --pf-graph-sizes N,N (probe.hpp)
 bool g_pf_graphs = false;
 int g_pf_graph_gate = 0;
