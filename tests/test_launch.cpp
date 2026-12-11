@@ -952,6 +952,16 @@ void test_serving_command() {
   expect(!serving_command({"./build/xenithium-server", "--settings", "", "--plan", "idle"}), "servers: --plan idle too");
 }
 
+// A child gets the environment it is given over the parent's (built before fork, so the parent's threads cannot hold
+// a lock the child would wait on); the parent's own environment is left as it was.
+void test_child_environment() {
+  setenv("XEN_CHILD_PROBE", "parent", 1);
+  const RunResult r = run_capture({"sh", "-c", "printf '%s|%s' \"$XEN_CHILD_PROBE\" \"$XEN_CHILD_OTHER\""}, {{"XEN_CHILD_PROBE", "child"}, {"XEN_CHILD_OTHER", "x"}}, {}, 5000);
+  expect(r.out == "child|x" && std::string(std::getenv("XEN_CHILD_PROBE")) == "parent" && !std::getenv("XEN_CHILD_OTHER"),
+         "child: given variables win over the parent's, and the parent keeps its own (" + r.out + ")");
+  unsetenv("XEN_CHILD_PROBE");
+}
+
 void test_app(const std::string &root) {
   const char *tmp = std::getenv("TMPDIR");
   std::string tmpl = std::string(tmp && *tmp ? tmp : "/tmp") + "/xen-launch-XXXXXX";
@@ -1808,6 +1818,7 @@ int main() {
   test_text();
   test_exit_reason();
   test_serving_command();
+  test_child_environment();
   test_cards_summary();
   test_app(root);
   test_experts(root);
