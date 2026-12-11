@@ -17,6 +17,7 @@
 #include <tuple>
 
 #include "xenithium/util/env.hpp"
+#include "xenithium/kernels/comm/read_rate.hpp"
 #include "xenithium/kernels/comm/wire.hpp"
 #include "xenithium/kernels/residual/hc.hpp"
 #include "xenithium/kernels/head/logprob.hpp"
@@ -3157,8 +3158,8 @@ void Model::xstats_setup(const ModelOptions &opt) {
   xs_seen_.assign(static_cast<size_t>(L) * per, 0u);
   fab_.compute(0).memcpy(xs_seen_.data(), hits_, xs_seen_.size() * 4).wait();
   xs_.t0 = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
-  // The host-read rate a kernel sees: one work-group sweep over the largest cold region of card 0 (pinned host memory
-  // read in place over PCIe, as the decode MoE reads a cold blob), the best of three after a first touch.
+  // The host-read rate a kernel sees: a sweep over the largest cold region of card 0 (pinned host memory read in place
+  // over PCIe, as the decode MoE reads a cold blob).
   size_t bytes = 0;
   const uint8_t *src = nullptr;
   for (int l = 0; l < L; ++l) {
@@ -3166,29 +3167,12 @@ void Model::xstats_setup(const ModelOptions &opt) {
     const uint8_t *p = experts_->cold_region(0, l, &b);
     if (p && b > bytes) bytes = b, src = p;
   }
-  bytes = std::min(bytes, kXsProbeBytes) / 64 * 64;
-  if (!src || bytes < (16u << 20)) return;
-  auto &q = fab_.compute(0);
-  auto *sink = static_cast<uint32_t *>(fab_.alloc(0, 4096));
-  const size_t n = bytes / 16, items = size_t{1} << 18;
-  const auto *v = reinterpret_cast<const sycl::uint4 *>(src);
-  double best = 0;
-  for (int it = 0; it < 4; ++it) {
-    const auto t0 = std::chrono::steady_clock::now();
-    q.parallel_for(sycl::nd_range<1>(items, 256), [=](sycl::nd_item<1> x) {
-       uint32_t acc = 0;
-       for (size_t i = x.get_global_id(0); i < n; i += items) {
-         const sycl::uint4 w = v[i];
-         acc ^= w.x() ^ w.y() ^ w.z() ^ w.w();
-       }
-       if (acc == 0x9E3779B9u) sink[0] = acc;  // (keeps the reads)
-     }).wait();
-    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    if (it > 0 && s > 0) best = std::max(best, static_cast<double>(bytes) / s / 1e9);
-  }
+  bytes = std::min(bytes, kXsProbeBytes) / k::kReadRateWordBytes * k::kReadRateWordBytes;
+  if (!src || bytes < k::kReadRateMinBytes) return;
+  auto *sink = static_cast<uint32_t *>(fab_.alloc(0, sizeof(uint32_t)));
+  xs_link_gbps_ = k::read_rate_gbps(fab_.compute(0), src, bytes, sink);
   fab_.release(sink);
-  xs_link_gbps_ = best;
-  std::fprintf(stderr, "qwen38: expert stats on: a kernel reads pinned host memory at %.1f GB/s (%.0f MiB of cold blobs, card 0)\n", best,
+  std::fprintf(stderr, "qwen38: expert stats on: a kernel reads pinned host memory at %.1f GB/s (%.0f MiB of cold blobs, card 0)\n", xs_link_gbps_,
                static_cast<double>(bytes) / 1048576.0);
 }
 
