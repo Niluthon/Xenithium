@@ -40,7 +40,8 @@ class ExpertCache {
   // The slot of index k (-1: not cached) and the index a slot holds (-1: empty).
   int slot_of(int k) const { return slot_of_[static_cast<size_t>(k)]; }
   int resident(int slot) const { return held_[static_cast<size_t>(slot)]; }
-  // Empties a slot (the caller could not keep the expert there); its index is no longer cached.
+  // Empties a slot (the caller could not keep the expert there, or another VRAM place took it); its index is no longer
+  // cached.
   void drop(int slot);
 
   int slots() const { return static_cast<int>(held_.size()); }

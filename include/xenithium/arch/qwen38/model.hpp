@@ -621,6 +621,7 @@ class Model {
     bool on = false;
     int slots = 0, used = 0;
     int64_t rounds = 0, moves = 0, deferred = 0;
+    int64_t released = 0;  // copies the cache let go of because lending took their expert (cache_release)
     double host_ms = 0;
   };
   CacheStats cache_stats() const;
@@ -1248,6 +1249,7 @@ class Model {
   // ones read the host copies); 2 once the copies are done, the entering experts' entries to their slots.
   void cache_tick();
   void cache_eligible(std::vector<uint8_t> &elig) const;  // [layer][blob]: may enter (cold, nowhere else in VRAM)
+  void cache_release(size_t e);  // lending took blob e: the cache lets go of its copy (one VRAM place per expert)
   std::unique_ptr<model::ExpertCache> xc_;
   std::vector<uint8_t *> xc_slot_[kMaxCards];  // [slot] each card's blob in the cache's buffers
   std::vector<void *> xc_mem_[kMaxCards];     // the buffers (released at exit)

@@ -1047,9 +1047,9 @@ Model::~Model() {
   }
   if (xc_) {
     for (int c = 0; c < nc_; ++c) fab_.copy(static_cast<size_t>(c)).wait();
-    std::fprintf(stderr, "qwen38: expert cache: %d of %d slots held, %lld experts moved in %lld rounds (%lld put off), %.1f ms of host time\n", xc_->used(),
-                 xc_->slots(), static_cast<long long>(xc_st_.moves), static_cast<long long>(xc_st_.rounds), static_cast<long long>(xc_st_.deferred),
-                 xc_st_.host_ms);
+    std::fprintf(stderr, "qwen38: expert cache: %d of %d slots held, %lld experts moved in %lld rounds (%lld put off), %lld let go to lending, %.1f ms of host time\n",
+                 xc_->used(), xc_->slots(), static_cast<long long>(xc_st_.moves), static_cast<long long>(xc_st_.rounds), static_cast<long long>(xc_st_.deferred),
+                 static_cast<long long>(xc_st_.released), xc_st_.host_ms);
   }
   for (int c = 0; c < kMaxCards; ++c) {
     for (void *p : x_spare_mem_[c]) fab_.release(p);
@@ -1308,6 +1308,7 @@ void Model::lend_copy(int from, int to) {
       tab_host_[c][e] = dst;
       if (!cold_host_[c].empty()) cold_host_[c][e] = 0;
     }
+    cache_release(e);
   }
   lend_st_.filled += static_cast<uint64_t>(std::max(0, to - from));
 }
@@ -2963,11 +2964,24 @@ void Model::cache_eligible(std::vector<uint8_t> &elig) const {
       experts_->blob(l, i, &hot, 0);
       elig[static_cast<size_t>(l) * per + i] = hot ? 0 : 1;
     }
-  // a lent expert is in VRAM already; a cold expert the exchange is bringing in leaves host memory. (An expert lent
-  // after it entered keeps both copies until one side lets it go: every pointer either side writes holds its blob.)
+  // a lent expert is in VRAM already; a cold expert the exchange is bringing in leaves host memory. (Lending takes an
+  // expert out of the cache when it lends it: cache_release.)
   for (int k = 0; k < lend_n_ && k < static_cast<int>(lend_cand_.size()); ++k)
     elig[static_cast<size_t>(lend_cand_[static_cast<size_t>(k)].first) * per + lend_cand_[static_cast<size_t>(k)].second] = 0;
   for (const XSwap &x : xr_) elig[static_cast<size_t>(x.layer) * per + x.cold] = 0;
+}
+
+// An expert holds one VRAM place at a time. Lending points blob e's entry at a lent slot, so the cache forgets its copy:
+// the slot refills at a later round, and when lending gives e back (lend_raise) its entry goes to its placement, where
+// the cache may take it in again. A copy of e still on its way in is forgotten too, so stage 2 writes no entry for it.
+void Model::cache_release(size_t e) {
+  if (!xc_) return;
+  const int k = static_cast<int>(e), s = xc_->slot_of(k);
+  if (s < 0) return;
+  xc_->drop(s);
+  xc_in_[e] = 0;
+  std::erase_if(xc_pend_, [k](const model::ExpertCache::Move &m) { return m.in == k; });
+  ++xc_st_.released;
 }
 
 std::string Model::expert_cache_start() {
@@ -3081,24 +3095,19 @@ void Model::cache_tick() {
     cache_eligible(elig);
     auto mv = xc_->round(elig);
     if (!mv.empty()) {
-      // stage 1: the leaving experts' entries back to their host copies (before the next step), the entering blobs to
-      // their slots on the copy queue (the slots' old entries are gone from every later step; no earlier one runs)
+      // stage 1: the leaving experts' entries back to their host copies (before the next step; a cached expert is never
+      // lent, cache_release), the entering blobs to their slots on the copy queue (the slots' old entries are gone from
+      // every later step; no earlier one runs)
       for (int c = 0; c < nc_; ++c) {
         XUpd *u = xc_upd_[c];
         int m = 0;
         std::vector<l0::Queue::CopyOp> ops;
         for (const auto &v : mv) {
-          if (v.out >= 0) {  // back to its host copy, or to the lent slot it got meanwhile
-            const int k = lend_pos_.empty() ? -1 : lend_pos_[static_cast<size_t>(v.out)];
-            const bool lent = k >= 0 && k < lend_n_;
+          if (v.out >= 0) {
             const uint8_t *at = experts_->where(v.out / per, v.out % per, c);
-            if (lent) {
-              const auto &sl = lend_.slots()[static_cast<size_t>(k)];
-              at = lend_buf_[c][static_cast<size_t>(sl.buf)] + sl.off;
-            }
-            u[m++] = {at, static_cast<uint32_t>(v.out), lent ? 0u : 1u};
+            u[m++] = {at, static_cast<uint32_t>(v.out), 1u};
             if (!tab_host_[c].empty()) tab_host_[c][static_cast<size_t>(v.out)] = at;
-            if (!cold_host_[c].empty()) cold_host_[c][static_cast<size_t>(v.out)] = lent ? 0 : 1;
+            if (!cold_host_[c].empty()) cold_host_[c][static_cast<size_t>(v.out)] = 1;
           }
           ops.push_back({xc_slot_[c][static_cast<size_t>(v.slot)], experts_->where(v.in / per, v.in % per, c), S});
         }
@@ -3274,7 +3283,8 @@ std::string Model::expert_stats_note(double step_ms, uint64_t tokens) {
     out += b;
   }
   if (xc_) {
-    std::snprintf(b, sizeof b, "; cache %d / %d, %lld moved", xc_->used(), xc_->slots(), static_cast<long long>(xc_st_.moves));
+    std::snprintf(b, sizeof b, "; cache %d / %d, %lld moved, %lld let go to lending", xc_->used(), xc_->slots(), static_cast<long long>(xc_st_.moves),
+                  static_cast<long long>(xc_st_.released));
     out += b;
   }
   if (xpl_) {
