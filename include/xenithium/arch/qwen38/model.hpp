@@ -1303,6 +1303,10 @@ class Model {
   uint64_t xs_pending_steps_ = 0, xs_pending_rows_ = 0;  // steps since the last take (counted at the take)
   double xs_link_gbps_ = 0;  // a kernel's reads of pinned host memory, measured at load (0: not measured)
   int pf_bufs_ = kPfFetchBufs;
+  // One card: per fetch buffer, the barrier after the last MoE that read it (pf_fetch_some's first copy into the buffer
+  // waits for it). Kept across prompt calls, so a call's first copies follow the previous call's last reads even when
+  // that call ended without a host wait (an exception, an abort between parts).
+  sycl::event pf_freed_[kMaxCards][kPfFetchBufs];
   // The snapshot store (host buffers allocated on first use and kept), a device staging buffer per card, the fork's
   // page pairs per card.
   struct SnapRec {

@@ -264,7 +264,6 @@ struct Model::PfRun {
   size_t fq_j[kMaxCards] = {};
   sycl::event fq_ev[kMaxCards];
   sycl::event fetched[kMaxCards][kPfFetchBufs];
-  sycl::event freed[kMaxCards][kPfFetchBufs];  // one card: the last MoE that read each buffer (pf_fetch_some)
   // Model::pf_layers_owner: the call's rows by owner, in lanes. Empty: every card holds every row.
   struct Lane {
     int r0 = 0, m = 0;         // the call's rows [r0, r0 + m)

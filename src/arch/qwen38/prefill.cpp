@@ -986,8 +986,8 @@ size_t Model::pf_fetch_gap(int l, int gap) const {
 // engine, and a send queued behind a fetch waits for it, so each gap gets as many bytes as it hides (`bytes` per card).
 // Layer x's copies go to buffer x % pf_bufs_, whose last reader (layer x - 3's MoE) the queue's earlier copies
 // already follow on two and four cards (the sums' sends behind it); one card sends nothing, so the layer's first copy
-// waits for that MoE's event (PfRun::freed: layer x - 2's with two buffers). The layers through `must` are queued whole
-// (their MoE is next), none past `last`.
+// waits for that MoE's event (Model::pf_freed_: layer x - 2's with two buffers, the previous call's for a call's first
+// layers). The layers through `must` are queued whole (their MoE is next), none past `last`.
 void Model::pf_fetch_some(size_t bytes, int must, int last) {
   PfRun &R = *pf_run_;
   const int per = ms_.shape.per_card();
@@ -1003,7 +1003,7 @@ void Model::pf_fetch_some(size_t bytes, int must, int last) {
       if (j == 0) {  // the layer's tables (no barrier on the side queue: behind one the compute queue stalls, 2.4x)
         const size_t e0 = static_cast<size_t>(l) * per;
         if (nc_ == 1)  // the buffer's last reader first (an event dependency, not a barrier)
-          q.memcpy(K.pf.ftab[b], K.pf.htab + e0, static_cast<size_t>(per) * sizeof(const uint8_t *), R.freed[c][b]);
+          q.memcpy(K.pf.ftab[b], K.pf.htab + e0, static_cast<size_t>(per) * sizeof(const uint8_t *), pf_freed_[c][b]);
         else
           q.memcpy(K.pf.ftab[b], K.pf.htab + e0, static_cast<size_t>(per) * sizeof(const uint8_t *));
         R.fq_ev[c] = q.memcpy(K.pf.fflag[b], K.pf.hflag + e0, static_cast<size_t>(per));
@@ -1180,7 +1180,7 @@ void Model::pf_layers(int count) {
           mw.send = &send[c];
         }
         const auto me = k::moe_rows(fab_.compute(c), ms_.shape_of(c), m, K.pf.xm, w, K.pf.moe, wire_of(mw), pf_moe_parity_, K.pf.ym, opt_.prefill_moe_a8);
-        if (R.fetch && nc_ == 1) R.freed[c][l % pf_bufs_] = fab_.compute(c).ext_oneapi_submit_barrier();  // the buffer's reads end here
+        if (R.fetch && nc_ == 1) pf_freed_[c][l % pf_bufs_] = fab_.compute(c).ext_oneapi_submit_barrier();  // the buffer's reads end here
         if (prof || pf_dprof()) (c == 0 ? R.moe_ev : R.moe_ev1).push_back(me);
         sent[c] = me.send;
       }
