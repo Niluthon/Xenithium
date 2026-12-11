@@ -1453,6 +1453,28 @@ class Model {
   std::vector<uint32_t> hits_seen_;
   bool learn_ = true;
   void take_hits(bool keep);
+  // The reads histogram on the host (L x experts counts). Every consumer (the ranking, the exchange, the expert cache,
+  // the read counters) takes it here; inside a step boundary (HitsShare) the first take copies it and the rest reuse
+  // that copy, since no step runs between them. Outside one every take copies anew.
+  [[nodiscard]] const std::vector<uint32_t> &hits_now();
+  // the reads per (layer, expert) since `seen` (uint32 wrap-safe), `seen` moved up to now
+  [[nodiscard]] std::vector<double> hits_since(std::vector<uint32_t> &seen);
+  std::vector<uint32_t> hits_now_;
+  bool hits_shared_ = false, hits_now_fresh_ = false;
+  // A step boundary's scope for hits_now (verify_batch's ticks).
+  class HitsShare {
+   public:
+    explicit HitsShare(Model &m) : m_(m) {
+      m_.hits_shared_ = true;
+      m_.hits_now_fresh_ = false;
+    }
+    ~HitsShare() { m_.hits_shared_ = false; }
+    HitsShare(const HitsShare &) = delete;
+    HitsShare &operator=(const HitsShare &) = delete;
+
+   private:
+    Model &m_;
+  };
   int graphs_n_ = 0;
   double graphs_ms_ = 0;
   int32_t seg_words_[kernels::kMaxSegs * kernels::kSegRec] = {};  // this step's segment records (host build)

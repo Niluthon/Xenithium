@@ -80,8 +80,7 @@ void Model::cache_alloc(int slots) {
 size_t Model::cache_first_fill(const std::vector<uint8_t> &elig) {
   const int per = experts_->per_card();
   const size_t S = experts_->stride(), n = static_cast<size_t>(cfg_.layers) * per;
-  xc_seen_.assign(n, 0u);
-  fab_.compute(0).memcpy(xc_seen_.data(), hits_, xc_seen_.size() * 4).wait();
+  xc_seen_ = hits_now();
   xc_->set_scores(std::vector<double>(xc_seen_.begin(), xc_seen_.end()));
   xc_in_.assign(n, 0);
   const auto mv = xc_->round(elig, xc_->slots());
@@ -157,12 +156,7 @@ void Model::cache_round_begin() {
     ++xc_st_.deferred;
     return;
   }
-  std::vector<uint32_t> now(xc_seen_.size());
-  fab_.compute(0).memcpy(now.data(), hits_, now.size() * 4).wait();
-  std::vector<double> delta(now.size());
-  for (size_t i = 0; i < now.size(); ++i) delta[i] = static_cast<double>(now[i] - xc_seen_[i]);  // uint32 wrap-safe
-  xc_seen_ = std::move(now);
-  xc_->add_counts(delta);
+  xc_->add_counts(hits_since(xc_seen_));
   auto mv = xc_->round(cache_eligible());
   ++xc_st_.rounds;
   if (mv.empty()) return;

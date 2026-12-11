@@ -25,9 +25,8 @@ double steady_now_s() { return std::chrono::duration<double>(std::chrono::steady
 void Model::xstats_setup(const ModelOptions &opt) {
   xs_on_ = opt.expert_stats && hits_ && experts_ && opt.moe_tp;
   if (!xs_on_) return;
-  const int L = cfg_.layers, per = experts_->per_card();
-  xs_seen_.assign(static_cast<size_t>(L) * per, 0u);
-  fab_.compute(0).memcpy(xs_seen_.data(), hits_, xs_seen_.size() * 4).wait();
+  const int L = cfg_.layers;
+  xs_seen_ = hits_now();
   xs_.t0 = steady_now_s();
   // The host-read rate a kernel sees: a sweep over the largest cold region of card 0 (pinned host memory read in place
   // over PCIe, as the decode MoE reads a cold blob).
@@ -67,8 +66,7 @@ int64_t Model::xs_host_blobs() const {
 
 void Model::xstats_take() {
   if (!xs_on_) return;
-  std::vector<uint32_t> now(xs_seen_.size());
-  fab_.compute(0).memcpy(now.data(), hits_, now.size() * 4).wait();
+  const std::vector<uint32_t> &now = hits_now();
   const std::vector<uint8_t> lent = lent_mask();
   const int L = cfg_.layers, per = experts_->per_card();
   for (int l = 0; l < L; ++l)
@@ -83,7 +81,7 @@ void Model::xstats_take() {
         case ExpertPlace::host: xs_.host += d; break;
       }
     }
-  xs_seen_ = std::move(now);
+  xs_seen_ = now;
   xs_.steps += xs_pending_steps_;
   xs_.rows += xs_pending_rows_;
   xs_pending_steps_ = xs_pending_rows_ = 0;

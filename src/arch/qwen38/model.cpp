@@ -1754,6 +1754,7 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
   if (gdn_cap_rows_ > 0) gdn_cap_deliver();
   t_.submit = std::chrono::duration<double, std::milli>(t2 - t1).count();
   t_.wait = since_ms(t2);
+  const HitsShare share(*this);  // one copy of the reads histogram for every tick below
   if (rec_ && rec_->due()) save_ranking();  // once a period, the step done (a ~0.1 MB copy + the file)
   exchange_tick();  // the live expert exchange's next stage (between steps: nothing reads a blob now)
   cache_tick();     // the decode expert cache's next stage (the same boundary)
@@ -2798,8 +2799,7 @@ void Model::exchange_setup(const ModelOptions &opt, const std::vector<double> *r
   lend_pos_.assign(static_cast<size_t>(L) * per, -1);
   for (size_t k = 0; k < lend_cand_.size(); ++k)
     lend_pos_[static_cast<size_t>(lend_cand_[k].first) * per + lend_cand_[k].second] = static_cast<int>(k);
-  x_seen_.assign(static_cast<size_t>(L) * E, 0u);
-  fab_.compute(0).memcpy(x_seen_.data(), hits_, x_seen_.size() * 4).wait();
+  x_seen_ = hits_now();
   for (int c = 0; c < nc_; ++c) x_upd_[c] = static_cast<XUpd *>(fab_.alloc_host(2 * x_spare_[c].size() * sizeof(XUpd)));
   x_st_.on = true;
   char b[200];
@@ -2837,14 +2837,8 @@ void Model::exchange_tick() {
       return;
     }
     // the reads since the last round (card 0's counters; the steps before are done)
-    std::vector<uint32_t> now(x_seen_.size());
-    fab_.compute(0).memcpy(now.data(), hits_, now.size() * 4).wait();
-    if (learn_) {
-      std::vector<double> delta(now.size());
-      for (size_t i = 0; i < now.size(); ++i) delta[i] = static_cast<double>(now[i] - x_seen_[i]);  // uint32 wrap-safe
-      xpl_->add_counts(delta);
-    }
-    x_seen_ = std::move(now);
+    const std::vector<double> delta = hits_since(x_seen_);
+    if (learn_) xpl_->add_counts(delta);
     // a lent expert is in VRAM already: it does not enter
     std::vector<uint8_t> lent = lent_mask();
     if (xc_) {  // a cached expert (or one on its way in) is in VRAM already too
@@ -2960,17 +2954,27 @@ void Model::mirror_entry(int c, size_t e, const uint8_t *at, uint8_t cold) {
 }
 
 // ---- the hot-expert ranking recorded while serving ---------------------------------------------------------------
+const std::vector<uint32_t> &Model::hits_now() {
+  if (!hits_shared_ || !hits_now_fresh_) {
+    hits_now_.resize(static_cast<size_t>(cfg_.layers) * cfg_.experts);
+    fab_.compute(0).memcpy(hits_now_.data(), hits_, hits_now_.size() * 4).wait();  // in order behind the steps submitted
+    hits_now_fresh_ = hits_shared_;
+  }
+  return hits_now_;
+}
+
 void Model::take_hits(bool keep) {
   if (!hits_) return;
-  const size_t n = hits_seen_.size();
-  std::vector<uint32_t> now(n);
-  fab_.compute(0).memcpy(now.data(), hits_, n * 4).wait();  // in order behind the steps already submitted
-  if (keep && learn_) {
-    std::vector<double> delta(n);
-    for (size_t i = 0; i < n; ++i) delta[i] = static_cast<double>(now[i] - hits_seen_[i]);  // uint32 wrap-safe
-    rec_->add_counts(delta);
-  }
-  hits_seen_ = std::move(now);
+  const std::vector<double> delta = hits_since(hits_seen_);
+  if (keep && learn_) rec_->add_counts(delta);
+}
+
+std::vector<double> Model::hits_since(std::vector<uint32_t> &seen) {
+  const std::vector<uint32_t> &now = hits_now();
+  std::vector<double> delta(now.size());
+  for (size_t i = 0; i < now.size(); ++i) delta[i] = static_cast<double>(now[i] - seen[i]);  // uint32 wrap-safe
+  seen = now;
+  return delta;
 }
 
 void Model::set_learning(bool on) {
