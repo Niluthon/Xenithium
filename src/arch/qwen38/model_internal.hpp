@@ -89,7 +89,7 @@ struct Model::Card {
     uint32_t *flag_lines[1 + kPfGraphsMax] = {};
     std::optional<sycl::queue> side;     // the split's copies, beside the compute queue
     // The layer-ahead fetch (ModelOptions::prefill_fetch): the side queue copies a layer's cold experts into a VRAM
-    // buffer (layer l: buffer l % kPfFetchBufs) while the layers before it compute; the MoE reads ftab (its blob table:
+    // buffer (layer l: buffer l % Model::pf_bufs_) while the layers before it compute; the MoE reads ftab (its blob table:
     // the buffer's slot or the expert's own blob) and fflag (the cold flags of what was not fetched, for the staging).
     uint8_t *fbuf[kPfFetchBufs] = {};
     const uint8_t **ftab[kPfFetchBufs] = {};  // [per_card]
@@ -255,6 +255,7 @@ struct Model::PfRun {
   size_t fq_j[kMaxCards] = {};
   sycl::event fq_ev[kMaxCards];
   sycl::event fetched[kMaxCards][kPfFetchBufs];
+  sycl::event freed[kMaxCards][kPfFetchBufs];  // one card: the last MoE that read each buffer (pf_fetch_some)
   // Model::pf_layers_owner: the call's rows by owner, in lanes. Empty: every card holds every row.
   struct Lane {
     int r0 = 0, m = 0;         // the call's rows [r0, r0 + m)

@@ -94,6 +94,14 @@ constexpr Setting kEntries[] = {
          "`8,0`  one Arc Pro B65 with Qwen4-35B-A3B, int4 GDN: GDN 1.894 -> 1.786 ms per 9-row verify step\n"
          "\n"
          "Output: another fp32 summation order per split."},
+    {.key = "XEN_EXPERT_STATS", .label = "Expert read counters", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::expert_tiering}, .hidden = true,
+     .brief = "qwen38 diagnostic: counts where the decode steps read each routed expert from (hot, lent or cached in VRAM, or host memory over "
+         "PCIe) and what the prompt calls fetch. The log gets one `engine: experts:` line with every periodic `engine:` line: blob reads per step "
+         "and per token by place, the MB read from host memory per step, and the share of the median step those reads take at the host-read "
+         "rate measured at load. `XEN_DEC_PROFILE` turns it on too.\n"
+         "\n"
+         "Takes: - a little decode speed (a 40 KB copy every four steps)."},
     {.key = "XEN_DRAFT_GRAPHS", .label = "Drafter pass graphs kept", .group = Group::diagnostics, .kind = Kind::integer,
      .bounds = {.lo = 4, .empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
      .brief = "Block drafter (DFlash 2 / DSpine): the most recorded drafter-pass graphs kept on the cards (a number, at least 4; default `96`, `72` "

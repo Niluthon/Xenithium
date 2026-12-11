@@ -1,6 +1,7 @@
 #include "xenithium/arch/qwen38/runtime_vram.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <string>
 
 #include "xenithium/arch/common/dflash.hpp"
@@ -167,7 +168,7 @@ DecodeBytes decode_bytes(const Config &cfg, const ModelOptions &opt, const Model
     z.moe_hq = k::moe_h_elems(msh);
     z.moe_hs = k::moe_hs_elems(msh) * 4;
   }
-  if (card == 0 && (!opt.rank_file.empty() || opt.exchange)) z.hits = L * static_cast<size_t>(cfg.experts) * 4;
+  if (card == 0 && (!opt.rank_file.empty() || opt.exchange || opt.expert_cache != 0 || opt.expert_stats)) z.hits = L * static_cast<size_t>(cfg.experts) * 4;
   // GDN: per linear layer, one copy per slot (state, both windows, both pending logs)
   z.gdn_core = R8 * static_cast<size_t>(gsh.val_w()) * 2;
   z.gdn_partial = R8 * H * 4;
@@ -446,6 +447,7 @@ ColdBytes cold_bytes(const Config &cfg, const ModelOptions &opt, int cards) {
   if (opt.moe_tp && cpu_off && opt.exchange) z.spare_blobs = std::max(0, opt.exchange_spares);
   if (opt.moe_tp && cpu_off && opt.prefill_fetch > 0) {
     z.fetch_blobs = opt.prefill_fetch;
+    z.fetch_bufs = pf_fetch_bufs_of(cards);
     z.fetch_table = experts * sizeof(const uint8_t *);
     z.fetch_flags = experts;
   }
@@ -454,7 +456,16 @@ ColdBytes cold_bytes(const Config &cfg, const ModelOptions &opt, int cards) {
   return z;
 }
 
-int64_t ColdBytes::blobs() const { return int64_t{stage_blobs} + spare_blobs + int64_t{kPfFetchBufs} * fetch_blobs; }
+int64_t ColdBytes::blobs() const { return int64_t{stage_blobs} + spare_blobs + int64_t{fetch_bufs} * fetch_blobs; }
+
+int prefill_fetch_blobs(const Config &cfg, const ModelOptions &opt, int cards, int64_t cold_total) {
+  if (opt.prefill_fetch >= 0) return opt.prefill_fetch;
+  if (cards != 1 || !opt.moe_tp || opt.moe_cpu.mode != "off" || cold_total <= 0) return 0;
+  const double per_layer = static_cast<double>(cold_total) / std::max(1, cfg.layers);
+  int n = static_cast<int>(std::ceil(per_layer * kPfFetchAutoMargin)) - std::max(0, opt.prefill_cold_stage);
+  n = (n + 7) / 8 * 8;
+  return n < kPfFetchAutoMin ? 0 : std::min(n, kPfFetchAutoMax);
+}
 
 // ---- the MTP layer's draft head ----------------------------------------------------------------------------------
 
@@ -483,11 +494,14 @@ ModelVram model_vram(const Config &cfg, const ModelOptions &opt, int cards) {
 }
 
 ColdVram cold_vram(const Config &cfg, const ModelOptions &opt, int cards) {
-  const ColdBytes z = cold_bytes(cfg, opt, cards);
+  // --prefill-fetch auto: the load sizes it by the experts left cold, unknown here; planned at its most (every expert cold)
+  ModelOptions o = opt;
+  o.prefill_fetch = prefill_fetch_blobs(cfg, opt, cards, static_cast<int64_t>(cfg.layers) * cfg.experts);
+  const ColdBytes z = cold_bytes(cfg, o, cards);
   const bool staged = z.stage_blobs > 0, fetched = z.fetch_blobs > 0;
   size_t tables = z.cpu_state;
   if (staged) tables += buf(z.stage_table) + buf(z.stage_list);
-  if (fetched) tables += kPfFetchBufs * (page(z.fetch_table) + page(z.fetch_flags));
+  if (fetched) tables += static_cast<size_t>(z.fetch_bufs) * (page(z.fetch_table) + page(z.fetch_flags));
   // the cold flags come with the cold experts unless the CPU path brings them anyway (model_vram counts them then)
   if (cold_flags_on(opt, staged, fetched) && !cold_flags_on(opt, false, false)) tables += page(z.cold_flags);
   return ColdVram{.blob_bytes = z.blob, .blobs = z.blobs(), .table_bytes = tables};

@@ -145,6 +145,9 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   std::tie(mo.gdn_dec_qkvz_ksplit, mo.gdn_dec_out_ksplit) = parse_decode_ksplits("XEN_GDN_DEC_KS", util::env_text("XEN_GDN_DEC_KS"), "qkvz,out");
   mo.kv_lend = o.kv_lend == "on", mo.kv_lend_keep = o.kv_lend_keep;
   mo.exchange = o.expert_exchange == "on";
+  mo.expert_cache = o.expert_cache;  // -1 auto: Model::expert_cache_start after the warm-up
+  mo.expert_cache_keep_gib = o.expert_cache_keep_gib;
+  mo.expert_stats = util::env_flag("XEN_EXPERT_STATS") || util::env_flag("XEN_DEC_PROFILE");  // diagnostics (environment)
   mo.gdn_w4 = o.gdn_w4 == "int4" ? 3 : o.gdn_w4 == "int4-qkvz" ? 1 : 0;
   mo.gdn_pf_a8 = o.prefill_w4 == "a8";  // the int4 GDN's prompt reads (--prefill-w4 exact / dequant: W4A16)
   mo.threads = o.threads;
@@ -370,7 +373,8 @@ class Backend final : public serve::Backend {
     std::fprintf(stderr, "server: prompt reads run the experts %.*s (--prefill-moe %s)\n", static_cast<int>(pf_moe.size()), pf_moe.data(),
                  o_.prefill_moe.c_str());
     if (ls.prefill_fetch > 0)  // --prefill-fetch
-      std::fprintf(stderr, "server: prompt reads fetch each layer's cold experts ahead: %d blobs x %d per card\n", ls.prefill_fetch, kPfFetchBufs);
+      std::fprintf(stderr, "server: prompt reads fetch each layer's cold experts ahead: %d blobs x %d per card (--prefill-fetch %s)\n", ls.prefill_fetch,
+                   ls.prefill_fetch_bufs, o_.prefill_fetch < 0 ? "auto" : std::to_string(o_.prefill_fetch).c_str());
     else
       std::fprintf(stderr, "server: prompt reads fetch no cold experts ahead\n");
     if (o_.prefill_graphs)  // --prefill-graphs
@@ -425,6 +429,8 @@ class Backend final : public serve::Backend {
     record_buckets_ahead({buckets.begin(), split});
     if (conf_layouts) record_conf_layouts();
     record_buckets_ahead({split, buckets.end()});
+    // the VRAM still free now holds copies of cold experts (--expert-cache), down to --expert-cache-keep
+    std::fprintf(stderr, "server: expert cache %s\n", m.expert_cache_start().c_str());
   }
 
  private:
