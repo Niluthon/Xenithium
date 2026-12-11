@@ -508,16 +508,17 @@ struct ModelVram {
 };
 [[nodiscard]] ModelVram model_vram(const Config &cfg, const ModelOptions &opt, int cards);
 
-// What a load with these options sets aside per card out of the hot experts' VRAM once some experts stay cold
-// (runtime_vram.hpp ColdBytes): `blobs` expert blobs of blob_bytes each (the prompt reads' cold-expert stage, the live
-// exchange's spares, the layer-ahead fetch's buffers) and table_bytes of their tables, the cold flags (when only the
-// cold experts bring them: model_vram counts them with the MoE CPU path) and the CPU path's state.
+// What a load with these options sets aside per card out of the hot experts' VRAM when cold_total experts stay cold
+// before the set-aside (runtime_vram.hpp ColdBytes): `blobs` expert blobs of blob_bytes each (the prompt reads'
+// cold-expert stage, the live exchange's spares, the layer-ahead fetch's buffers: an auto fetch sizes itself from
+// cold_total, prefill_fetch_blobs) and table_bytes of their tables, the cold flags (when only the cold experts bring
+// them: model_vram counts them with the MoE CPU path) and the CPU path's state.
 struct ColdVram {
   size_t blob_bytes{};
   int64_t blobs{};
   size_t table_bytes{};
 };
-[[nodiscard]] ColdVram cold_vram(const Config &cfg, const ModelOptions &opt, int cards);
+[[nodiscard]] ColdVram cold_vram(const Config &cfg, const ModelOptions &opt, int cards, int64_t cold_total);
 
 struct ModelDims;
 struct MtpPassBytes;

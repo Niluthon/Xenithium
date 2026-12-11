@@ -493,10 +493,10 @@ ModelVram model_vram(const Config &cfg, const ModelOptions &opt, int cards) {
   return most;
 }
 
-ColdVram cold_vram(const Config &cfg, const ModelOptions &opt, int cards) {
-  // --prefill-fetch auto: the load sizes it by the experts left cold, unknown here; planned at its most (every expert cold)
+ColdVram cold_vram(const Config &cfg, const ModelOptions &opt, int cards, int64_t cold_total) {
+  // --prefill-fetch auto: sized by the experts left cold before the set-aside, as the load sizes it
   ModelOptions o = opt;
-  o.prefill_fetch = prefill_fetch_blobs(cfg, opt, cards, static_cast<int64_t>(cfg.layers) * cfg.experts);
+  o.prefill_fetch = prefill_fetch_blobs(cfg, opt, cards, cold_total);
   const ColdBytes z = cold_bytes(cfg, o, cards);
   const bool staged = z.stage_blobs > 0, fetched = z.fetch_blobs > 0;
   size_t tables = z.cpu_state;

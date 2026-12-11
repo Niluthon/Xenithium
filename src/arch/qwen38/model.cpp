@@ -895,12 +895,13 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     // Some experts stay cold: the prefill's cold-expert stage, the live exchange's spare blobs and the prefill's
     // layer-ahead fetch buffers, out of the hot experts (allocated now, so the count below sees them). The exchange and
     // the fetch run only without the MoE CPU path.
-    if ((opt.hot >= 0 ? std::min(opt.hot, fit) : fit) < per_total && opt.moe_tp) {
+    const int64_t hot_before = opt.hot >= 0 ? std::min(opt.hot, fit) : fit;
+    if (hot_before < per_total && opt.moe_tp) {
       const int per = cfg_.experts;
       // --prefill-fetch auto: sized by the experts left cold before the set-aside (one card; prefill_fetch_blobs)
       ModelOptions fo = opt;
-      fo.prefill_fetch = prefill_fetch_blobs(cfg_, opt, nc_, per_total - (opt.hot >= 0 ? std::min(opt.hot, fit) : fit));
-      const ColdBytes cz = cold_bytes(cfg_, fo, nc_);  // the cold experts' set-aside (cold_vram counts the same)
+      fo.prefill_fetch = prefill_fetch_blobs(cfg_, opt, nc_, per_total - hot_before);
+      const ColdBytes cz = cold_bytes(cfg_, fo, nc_);  // the cold experts' set-aside (cold_vram counts the same from the plan's cold count)
       for (int c = 0; c < nc_; ++c) {
         Card &K = *cards_[static_cast<size_t>(c)];
         if (cz.stage_blobs > 0) pf_stage_alloc(c, cz);

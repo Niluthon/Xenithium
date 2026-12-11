@@ -199,10 +199,10 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   return mo;
 }
 
-// The expert blobs a load sets aside out of the hot experts' VRAM once some experts stay cold (cold_vram: the sizes the
-// load allocates), with their tables counted as whole blobs of the expert stride.
-int64_t cold_set_aside_blobs(const Config &c, const ModelOptions &mo, int cards, size_t stride) {
-  const ColdVram cv = cold_vram(c, mo, cards);
+// The expert blobs a load sets aside out of the hot experts' VRAM when `cold` experts stay cold before the set-aside
+// (cold_vram: the sizes the load allocates), with their tables counted as whole blobs of the expert stride.
+int64_t cold_set_aside_blobs(const Config &c, const ModelOptions &mo, int cards, size_t stride, int64_t cold) {
+  const ColdVram cv = cold_vram(c, mo, cards, cold);
   return cv.blobs + static_cast<int64_t>((cv.table_bytes + stride - 1) / stride);
 }
 
@@ -310,7 +310,7 @@ memory::Demand demand(const serve::Options &o, const model::ModelConfig &cfg, st
                                           .card_bytes_each = static_cast<double>(stride),
                                           .host_bytes_each = static_cast<double>(stride) * cards,
                                           .pinned_hot = mo.hot >= 0 ? std::optional<int64_t>(mo.hot) : std::nullopt,
-                                          .cold_set_aside = cold_set_aside_blobs(c, mo, cards, stride),
+                                          .cold_set_aside = [c, mo, cards, stride](int64_t cold) { return cold_set_aside_blobs(c, mo, cards, stride, cold); },
                                           .keep_gib = Model::drafter_warm_up_gib(mo)},
           .host = {.embed_gib = static_cast<double>(c.vocab) * c.hidden * 2 / G,
                    .prefix_gib = mo.snap_gib,
