@@ -398,6 +398,36 @@ std::string read_text_file(const fs::path &p) {
   return {std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
 }
 
+// A reverse proxy on this machine relays every client from loopback. A relayed request is not "this machine": it may
+// not set the first sign-in token. While nobody decided about a token it is refused outright (403 naming the fix);
+// a decided console (a token, or sign-in turned off on purpose) takes it like any other.
+void test_access_relayed() {
+  const fs::path dir = scratch_dir("access-relayed");
+  std::string err;
+  const Bind local = *parse_bind("127.0.0.1:8800", err);
+  const Peer here{.address = "127.0.0.1", .loopback = true};
+  const Peer far{.address = "192.0.2.7", .loopback = false};
+  const http::Request direct = request("PUT", "/api/access");
+  const http::Request relayed = request("PUT", "/api/access", {{.name = "x-forwarded-for", .value = "192.0.2.7"}});
+  expect(AccessControl::from_this_machine(direct, here) && !AccessControl::from_this_machine(relayed, here) && !AccessControl::from_this_machine(direct, far),
+         "access relayed: this machine = a loopback peer whose request no proxy relayed");
+
+  ConsoleStore store((dir / "console.json").string());
+  AccessControl undecided(local, {}, store);
+  const std::optional<ApiError> refused = error_of([&] { undecided.check_relayed(request("GET", "/", {{.name = "via", .value = "1.1 nginx"}})); });
+  expect(refused && refused->http_status() == status::kForbidden && refused->code() == "relayed" && std::string(refused->what()).find("XEN_CONSOLE_TOKEN") != std::string::npos,
+         "access relayed: no token decided, a relayed request gets 403 naming XEN_CONSOLE_TOKEN");
+  expect(!error_of([&] { undecided.check_relayed(direct); }), "access relayed: a direct request from this machine passes");
+  std::optional<std::string> cookie;
+  const std::optional<ApiError> first = error_of([&] { (void)undecided.change(jobj({{"auth", jstr("token")}, {"token", jstr("a-long-enough-token-1")}}), relayed, here, cookie); });
+  expect(first && first->http_status() == status::kForbidden && !undecided.token_required(), "access relayed: a relayed request cannot set the first token");
+
+  AccessControl open(local, {.token = std::nullopt, .auth = "off", .hosts = {}}, store);
+  AccessControl with_token(local, {.token = "an-environment-token-42", .auth = std::nullopt, .hosts = {}}, store);
+  expect(!error_of([&] { open.check_relayed(relayed); }) && !error_of([&] { with_token.check_relayed(relayed); }),
+         "access relayed: a console with sign-in decided (off on purpose, or a token) takes relayed requests");
+}
+
 // console.env (--console-env): the sign-in lines are read from the file, a change on the screen goes back into it with
 // every other line kept, and only a value exported in the environment locks the screen.
 void test_access_file() {
@@ -887,6 +917,7 @@ int main(int argc, char **argv) {
 
   test_router();
   test_access();
+  test_access_relayed();
   test_access_file();
   test_shipped_console_env();
   test_assets_and_machine();

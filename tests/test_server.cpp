@@ -5607,8 +5607,10 @@ RawReply raw_call(int port, const std::string &method, const std::string &target
   RawReply r;
   const int fd = raw_connect_to(addr, port);
   if (fd < 0) return r;
-  raw_send(fd, method + " " + target + " HTTP/1.1\r\nHost: x\r\nConnection: close\r\n" + headers + "Content-Length: " + std::to_string(body.size()) +
-                   "\r\n\r\n" + body);
+  // A test that names its own Host sends that one instead of this machine's address.
+  const bool own_host = headers.starts_with("Host:") || headers.find("\r\nHost:") != std::string::npos;
+  raw_send(fd, method + " " + target + " HTTP/1.1\r\n" + (own_host ? "" : "Host: 127.0.0.1\r\n") + "Connection: close\r\n" + headers +
+                   "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body);
   const std::string all = raw_read_all(fd);
   ::close(fd);
   const size_t sep = all.find("\r\n\r\n");
@@ -5673,7 +5675,7 @@ SseRead read_sse(int fd, int ms) {
 
 int open_events(int port, const std::string &query, const std::string &headers = {}, uint32_t addr = INADDR_LOOPBACK) {
   const int fd = raw_connect_to(addr, port);
-  if (fd >= 0) raw_send(fd, "GET /xenithium/v1/events" + query + " HTTP/1.1\r\nHost: x\r\n" + headers + "\r\n");
+  if (fd >= 0) raw_send(fd, "GET /xenithium/v1/events" + query + " HTTP/1.1\r\nHost: 127.0.0.1\r\n" + headers + "\r\n");
   return fd;
 }
 
@@ -5973,6 +5975,49 @@ void test_events_stream(const std::string &tokdir) {
   expect(kept_ticks >= 2, "console: an events stream asked with Connection: close keeps ticking (" + std::to_string(kept_ticks) + " ticks in 0.9 s)");
 }
 
+// Who is an admin on a loopback connection: a program of this machine, not whatever a loopback peer relays. A proxy's
+// forwarding header, a web page's Origin or a Host that is a DNS name takes the loopback right away; the admin token
+// still works; XEN_LOOPBACK_ADMIN=0 leaves the token as the only way.
+void test_loopback_admin(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  const std::string token = "Authorization: Bearer admin-secret\r\n";
+  {
+    core::StubEngine stub(console_stub(tok, 1, 2));  // one engine per server: a stopped server stops its engine
+    Running r;
+    start_server(r, stub, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [](xenithium::server::Config &cfg) { cfg.admin_token = "admin-secret"; });
+    const int port = r.srv->port();
+    const auto log_status = [&](const std::string &headers) { return raw_call(port, "GET", "/xenithium/v1/requests", headers).status; };
+    expect(log_status({}) == 200 && log_status("Host: localhost:8000\r\n") == 200 && log_status("Host: [::1]:8000\r\n") == 200,
+           "loopback admin: a local program by address or localhost is an admin");
+    const RawReply proxied = raw_call(port, "GET", "/xenithium/v1/requests", "X-Forwarded-For: 192.168.0.7\r\n");
+    expect(proxied.status == 401 && proxied.body.find("x-forwarded-for") != std::string::npos,
+           "loopback admin: a request a proxy relayed is not (401 naming the header: " + std::to_string(proxied.status) + ")");
+    expect(log_status("Forwarded: for=192.168.0.7\r\n") == 401 && log_status("Via: 1.1 proxy\r\n") == 401 && log_status("X-Real-IP: 192.168.0.7\r\n") == 401,
+           "loopback admin: Forwarded, Via and X-Real-IP mark a proxy too");
+    const RawReply page = raw_call(port, "POST", "/xenithium/v1/drain", "Origin: https://example.com\r\n", "{}");
+    expect(page.status == 401 && page.body.find("Origin") != std::string::npos, "loopback admin: a web page (Origin) cannot drain (" + std::to_string(page.status) + ")");
+    expect(log_status("Host: rebound.example:8000\r\n") == 401, "loopback admin: a Host that is a DNS name (a rebinding page) is not an admin");
+    expect(log_status("Origin: https://example.com\r\n" + token) == 200 && log_status("X-Forwarded-For: 192.168.0.7\r\n" + token) == 200,
+           "loopback admin: the admin token works through a proxy and from a page");
+  }
+  {
+    core::StubEngine stub(console_stub(tok, 1, 2));
+    Running r;
+    start_server(r, stub, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [](xenithium::server::Config &cfg) {
+      cfg.admin_token = "admin-secret";
+      cfg.loopback_admin = false;
+    });
+    const int port = r.srv->port();
+    const RawReply plain = raw_call(port, "GET", "/xenithium/v1/requests");
+    expect(plain.status == 401 && plain.body.find("XEN_LOOPBACK_ADMIN") != std::string::npos &&
+               raw_call(port, "GET", "/xenithium/v1/requests", token).status == 200 && raw_call(port, "POST", "/xenithium/v1/drain", {}, "{}").status == 401,
+           "loopback admin: off, a local program needs the token too (" + std::to_string(plain.status) + ")");
+  }
+}
+
 // The drain endpoint: 202 with the deadline, new generation requests 503 + Retry-After, the running one finishes, a
 // second call keeps the deadline, the events stream says draining and then idle; bad bodies 400.
 void test_drain(const std::string &tokdir) {
@@ -6189,6 +6234,7 @@ int main() {
   test_requests_log(dir);
   test_events_stream(dir);
   test_drain(dir);
+  test_loopback_admin(dir);
   test_api_keys(dir);
   test_trace(dir);
   test_sse_keepalive(dir);

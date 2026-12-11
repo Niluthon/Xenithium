@@ -183,8 +183,7 @@ struct Reply {
   }
 };
 
-Reply fetch(int port, std::string method, std::string target, std::string body = {}) {
-  std::vector<std::pair<std::string, std::string>> headers;
+Reply fetch(int port, std::string method, std::string target, std::string body = {}, std::vector<std::pair<std::string, std::string>> headers = {}) {
   if (method != "GET") headers.emplace_back("X-Xenithium-Console", "1");
   UpstreamCall call;
   Reply r;
@@ -230,6 +229,12 @@ void test_routes(const fs::path &dir) {
          "routes: the console made its admin token at start (32 random bytes) and uses it");
   expect(json::dump(empty.body).find(made_token.token) == std::string::npos, "routes: the admin token is not in the answer");
   expect(fetch(port, "PUT", "/api/keys/require", R"({"require":true})").error_code() == "no_keys", "routes: requiring keys without one on: 409 no_keys");
+  // A reverse proxy on this machine relays every client from loopback: with no sign-in token decided, the console
+  // refuses what it relays instead of giving it the operator's rights.
+  const Reply relayed = fetch(port, "POST", "/api/keys", R"({"name":"from-proxy"})", {{"X-Forwarded-For", "192.0.2.7"}});
+  const Reply relayed_page = fetch(port, "GET", "/", {}, {{"Via", "1.1 proxy"}});
+  expect(relayed.status == 403 && relayed.error_code() == "relayed" && relayed_page.status == 403 && !key_named(fetch(port, "GET", "/api/keys").body, "from-proxy"),
+         "routes: a relayed request to a console without a sign-in token gets 403 relayed, page and API alike");
 
   const Reply added = fetch(port, "POST", "/api/keys", std::string(R"({"name":" agent-runner ","key":")") + kKeyA + "\"}");
   const json::Value *a = key_named(added.body, "agent-runner");
@@ -278,7 +283,13 @@ void test_routes(const fs::path &dir) {
   expect(fetch(port, "POST", "/api/keys/admin/regenerate", "{}").status == 403 &&
              string_at(*fetch(port, "GET", "/api/keys").body.get_object("admin"), "source") == "environment" && admin_token(c.store) == "Env-Admin-Token-0123456789",
          "routes: XEN_ADMIN_TOKEN in the environment wins and is not regenerated here");
+  expect(!admin_token_refusal(), "routes: a strong XEN_ADMIN_TOKEN starts the console");
+  setenv("XEN_ADMIN_TOKEN", "admin", 1);
+  const std::optional<std::string> weak = admin_token_refusal();
+  expect(weak && weak->find("16") != std::string::npos && weak->find("admin\"") == std::string::npos,
+         "routes: a weak XEN_ADMIN_TOKEN stops the console's start, saying why without the token");
   unsetenv("XEN_ADMIN_TOKEN");
+  expect(!admin_token_refusal(), "routes: none in the environment: the console makes its own");
 
   std::ofstream(keys_path) << "{ not json";
   const Reply broken = fetch(port, "GET", "/api/keys");

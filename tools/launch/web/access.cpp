@@ -16,6 +16,7 @@
 #include "router.hpp"
 #include "secrets.hpp"
 #include "settings.hpp"
+#include "xenithium/server/local_caller.hpp"
 #include "xenithium/settings/env_file.hpp"
 #include "xenithium/util/env.hpp"
 #include "xenithium/util/sha256.hpp"
@@ -24,10 +25,6 @@ namespace xenithium::launch::web {
 
 namespace {
 
-constexpr size_t kMinTokenChars = 16;
-constexpr size_t kMaxTokenChars = 256;
-// Fewer distinct characters than this is a pattern, not a token (the app's own rule: lib/logic/access.ts badToken).
-constexpr size_t kMinDistinctChars = 6;
 constexpr size_t kSaltBytes = 16;
 constexpr size_t kSessionBytes = 32;
 constexpr int kMaxPort = 65535;
@@ -157,15 +154,6 @@ json::Value AccessRecord::to_json() const {
   return jobj({{"auth", jstr_or_null(auth)}, {"salt", jstr(salt)}, {"sha256", jstr(sha256)}, {"changed_at_ms", jint_or_null(changed_at_ms)}});
 }
 
-std::optional<std::string> token_problem(std::string_view token) {
-  if (!token.empty() && (token.front() == ' ' || token.back() == ' ')) return "Remove the spaces at its start or end.";
-  if (token.size() < kMinTokenChars) return "Use at least " + std::to_string(kMinTokenChars) + " characters.";
-  if (token.size() > kMaxTokenChars) return "Use at most " + std::to_string(kMaxTokenChars) + " characters.";
-  if (std::ranges::any_of(token, [](unsigned char c) { return c < 0x21 || c > 0x7e; })) return "Use letters, digits and symbols, without spaces.";
-  if (std::set<char>(token.begin(), token.end()).size() < kMinDistinctChars) return "Use more different characters.";
-  return std::nullopt;
-}
-
 AccessControl::AccessControl(Bind bind, AccessEnvironment env, ConsoleStore &store, std::string console_env)
     : bind_(std::move(bind)),
       env_(std::move(env)),
@@ -255,6 +243,17 @@ void AccessControl::check_host(const http::Request &req) const {
                    "The console does not answer to " + (host ? "\"" + *host + "\"" : std::string("a request without a Host")) +
                        ". Open it by its address, or add the name to XEN_CONSOLE_HOSTS in config/console.env and restart the console.");
 }
+
+void AccessControl::check_relayed(const http::Request &req) const {
+  if (decision().auth) return;  // a token, or sign-in turned off on purpose: the operator decided who gets in
+  if (const http::Header *relayed = server::proxy_header(req))
+    throw ApiError(status::kForbidden, "relayed",
+                   "This console has no sign-in token, and this request came through a proxy (it carries " + relayed->name +
+                       "): everyone the proxy lets in would control the console. Set XEN_CONSOLE_TOKEN in config/console.env (16 to 256 characters) "
+                       "and run scripts/console.sh restart, or set XEN_CONSOLE_AUTH=off there to leave it open on purpose.");
+}
+
+bool AccessControl::from_this_machine(const http::Request &req, const Peer &peer) { return peer.loopback && !server::proxy_header(req); }
 
 void AccessControl::check_write_header(const http::Request &req) const {
   if (req.method == "GET" || req.method == "HEAD") return;
@@ -395,7 +394,7 @@ void AccessControl::write_store_decision(const std::optional<std::string> &token
 json::Value AccessControl::change(const json::Value &body, const http::Request &req, const Peer &peer, std::optional<std::string> &cookie) {
   if (env_.token || env_.auth) throw ApiError(status::kForbidden, "forbidden", string_at(describe(req), "cannot_change_reason").value_or(""));
   // With no token, only this machine may set one: nobody on the network can lock the operator out.
-  if (!token_required() && !peer.loopback)
+  if (!token_required() && !from_this_machine(req, peer))
     throw ApiError(status::kForbidden, "forbidden", "Only this machine can change access while no sign-in token is set. Open the console on the machine itself.");
   const std::optional<std::string> auth = string_at(body, "auth");
   std::optional<std::string> token;

@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <thread>
 
+#include "admin_token.hpp"
 #include "assets.hpp"
 #include "console.hpp"
 #include "http_server.hpp"
@@ -53,7 +54,9 @@ int run_web_console(const WebOptions &o) {
     return 2;
   }
   Console console({.paths = paths_of(o), .bind = *bind, .environment = AccessEnvironment::from_process()});
-  if (const std::optional<std::string> refused = console.access.refusal()) {
+  std::optional<std::string> refused = console.access.refusal();
+  if (!refused) refused = admin_token_refusal();
+  if (refused) {
     std::fprintf(stderr, "xenithium-launch: %s\n", refused->c_str());
     return 2;
   }
