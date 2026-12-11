@@ -842,7 +842,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     if (!rec_->ok()) {
       std::fprintf(stderr, "qwen38: hot-expert ranking %s: %s; not recorded this run\n", opt.rank_file.c_str(), rec_->status().c_str());
       rec_.reset();
-      hits_ = nullptr;  // (stays allocated, never read: the graphs are recorded after this, without it)
+      if (!opt.exchange && opt.expert_cache == 0 && !opt.expert_stats)
+        hits_ = nullptr;  // (stays allocated, never read: the graphs are recorded after this, without it)
     } else if (rec_->loaded() && !so.rank) {
       so.rank = &rec_->scores();
     }
@@ -866,7 +867,10 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     // the fetch run only without the MoE CPU path.
     if ((opt.hot >= 0 ? std::min(opt.hot, fit) : fit) < per_total && opt.moe_tp) {
       const int per = cfg_.experts;
-      const ColdBytes cz = cold_bytes(cfg_, opt, nc_);  // the cold experts' set-aside (cold_vram counts the same)
+      // --prefill-fetch auto: sized by the experts left cold before the set-aside (one card; prefill_fetch_blobs)
+      ModelOptions fo = opt;
+      fo.prefill_fetch = prefill_fetch_blobs(cfg_, opt, nc_, per_total - (opt.hot >= 0 ? std::min(opt.hot, fit) : fit));
+      const ColdBytes cz = cold_bytes(cfg_, fo, nc_);  // the cold experts' set-aside (cold_vram counts the same)
       for (int c = 0; c < nc_; ++c) {
         Card &K = *cards_[static_cast<size_t>(c)];
         if (cz.stage_blobs > 0) pf_stage_alloc(c, cz);
@@ -881,7 +885,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
             K.mem.push_back(p);
             return p;
           };
-          for (int b = 0; b < kPfFetchBufs; ++b) {
+          for (int b = 0; b < cz.fetch_bufs; ++b) {
             K.pf.fbuf[b] = static_cast<uint8_t *>(dev(cz.blob * static_cast<size_t>(cz.fetch_blobs)));
             K.pf.ftab[b] = static_cast<const uint8_t **>(dev(cz.fetch_table));
             K.pf.fflag[b] = static_cast<uint8_t *>(dev(cz.fetch_flags));
@@ -892,7 +896,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
           K.mem.push_back(K.pf.hflag);
           K.pf.hsrc.assign(static_cast<size_t>(L), {});
           pf_fetch_cap_ = cz.fetch_blobs;
+          pf_bufs_ = cz.fetch_bufs;
           ls_.prefill_fetch = pf_fetch_cap_;
+          ls_.prefill_fetch_bufs = pf_bufs_;
           if (c == 0) {  // the fetch order: per layer by ranking (no ranking: by id)
             pf_fetch_order_.resize(static_cast<size_t>(L) * per);
             const bool ranked = so.rank && so.rank->size() == static_cast<size_t>(L) * cfg_.experts;
@@ -987,6 +993,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   setup_moe_cpu(opt);
   lend_setup(opt, so.rank);
   exchange_setup(opt, so.rank);
+  xstats_setup(opt);
   dsprof_ = util::env_flag("XEN_DEC_PROFILE");
   if (dsprof_)
     for (int c = 0; c < nc_; ++c) {
@@ -1008,9 +1015,17 @@ Model::~Model() {
     std::fprintf(stderr, "qwen38: expert exchange: %lld experts moved in %lld rounds (%lld put off), %.1f ms of host time\n",
                  static_cast<long long>(x_st_.swaps), static_cast<long long>(x_st_.rounds), static_cast<long long>(x_st_.deferred), x_st_.host_ms);
   }
+  if (xc_) {
+    for (int c = 0; c < nc_; ++c) fab_.copy(static_cast<size_t>(c)).wait();
+    std::fprintf(stderr, "qwen38: expert cache: %d of %d slots held, %lld experts moved in %lld rounds (%lld put off), %.1f ms of host time\n", xc_->used(),
+                 xc_->slots(), static_cast<long long>(xc_st_.moves), static_cast<long long>(xc_st_.rounds), static_cast<long long>(xc_st_.deferred),
+                 xc_st_.host_ms);
+  }
   for (int c = 0; c < kMaxCards; ++c) {
     for (void *p : x_spare_mem_[c]) fab_.release(p);
     if (x_upd_[c]) fab_.release(x_upd_[c]);
+    for (void *p : xc_mem_[c]) fab_.release(p);
+    if (xc_upd_[c]) fab_.release(xc_upd_[c]);
   }
   if (cpu_on_) {
     const auto st = moe_cpu_stats();
@@ -1705,6 +1720,12 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
   t_.wait = since_ms(t2);
   if (rec_ && rec_->due()) save_ranking();  // once a period, the step done (a ~0.1 MB copy + the file)
   exchange_tick();  // the live expert exchange's next stage (between steps: nothing reads a blob now)
+  cache_tick();     // the decode expert cache's next stage (the same boundary)
+  if (xs_on_) {     // XEN_EXPERT_STATS: the reads histogram classed every few steps
+    ++xs_pending_steps_;
+    xs_pending_rows_ += static_cast<uint64_t>(rows);
+    if (xs_pending_steps_ >= kXsTakeSteps) xstats_take();
+  }
   if (cpu_on_ && !cpu_timeout_seen_)  // a card gave up waiting for the pool (two host words per step)
     for (int c = 0; c < nc_; ++c)
       if (__atomic_load_n(&cpu_link_[c].mail->timeouts, __ATOMIC_RELAXED) != 0u && !cpu_timeout_seen_) {
@@ -2755,7 +2776,7 @@ void Model::exchange_tick() {
   };
   if (xr_stage_ == 0) {
     if (x_step_ % std::max(1, opt_.exchange_period) != 0) return;
-    if (pf_run_slot() >= 0) {
+    if (pf_run_slot() >= 0 || (xc_ && !copies_done())) {  // (the copy queue takes one batch at a time: the cache's may run)
       ++x_st_.deferred;
       return;
     }
@@ -2773,6 +2794,11 @@ void Model::exchange_tick() {
     if (lend_n_ > 0) {
       lent.assign(x_seen_.size(), 0);
       for (int k = 0; k < lend_n_; ++k) lent[static_cast<size_t>(lend_cand_[static_cast<size_t>(k)].first) * per + lend_cand_[static_cast<size_t>(k)].second] = 1;
+    }
+    if (xc_) {  // a cached expert (or one on its way in) is in VRAM already too
+      if (lent.empty()) lent.assign(x_seen_.size(), 0);
+      for (int s = 0; s < xc_->slots(); ++s)
+        if (const int k = xc_->resident(s); k >= 0) lent[static_cast<size_t>(k)] = 1;
     }
     auto sw = xpl_->round(lent.empty() ? nullptr : &lent);
     while (sw.size() > x_spare_[0].size()) xpl_->undo(sw.back()), sw.pop_back();
@@ -2857,6 +2883,340 @@ void Model::exchange_tick() {
     xr_stage_ = 0;
   }
   x_st_.host_ms += since_ms(t0);
+}
+
+// ---- the decode expert cache (ModelOptions::expert_cache) ---------------------------------------------------------
+// Copies of cold experts in the VRAM the warm-up left free. Its stages run at the exchange's step boundaries (the step
+// before is done, none runs) and share its copy queue, one batch at a time.
+
+void Model::cache_eligible(std::vector<uint8_t> &elig) const {
+  const int L = cfg_.layers, per = experts_->per_card();
+  elig.assign(static_cast<size_t>(L) * per, 0);
+  for (int l = 0; l < L; ++l)
+    for (int i = 0; i < per; ++i) {
+      bool hot = false;
+      experts_->blob(l, i, &hot, 0);
+      elig[static_cast<size_t>(l) * per + i] = hot ? 0 : 1;
+    }
+  // a lent expert is in VRAM already; a cold expert the exchange is bringing in leaves host memory. (An expert lent
+  // after it entered keeps both copies until one side lets it go: every pointer either side writes holds its blob.)
+  for (int k = 0; k < lend_n_ && k < static_cast<int>(lend_cand_.size()); ++k)
+    elig[static_cast<size_t>(lend_cand_[static_cast<size_t>(k)].first) * per + lend_cand_[static_cast<size_t>(k)].second] = 0;
+  for (const XSwap &x : xr_) elig[static_cast<size_t>(x.layer) * per + x.cold] = 0;
+}
+
+std::string Model::expert_cache_start() {
+  const int setting = opt_.expert_cache;
+  if (setting == 0) return "off";
+  if (!experts_ || !opt_.moe_tp) return "off (needs the expert TP layout)";
+  if (cpu_on_ || opt_.moe_cpu.mode != "off") return "off (the MoE CPU path is on)";
+  if (ls_.cold[0] == 0) return "off (every expert is in VRAM)";
+  if (!hits_) return "off (no reads histogram)";
+  const int L = cfg_.layers, per = experts_->per_card();
+  if (per != cfg_.experts) return "off (needs every expert on every card)";
+  if (!loader_) return "off (no free-VRAM reading)";
+  const std::vector<double> vf = vram_free_per_card(*loader_, fab_, nc_);
+  if (vf.empty()) return "off (sysman free VRAM unavailable)";
+  const double free_b = *std::min_element(vf.begin(), vf.end());
+  const size_t S = experts_->stride();
+  int64_t n = static_cast<int64_t>((free_b - opt_.expert_cache_keep_gib * kGiB) / static_cast<double>(S));
+  if (setting > 0) n = std::min<int64_t>(n, setting);
+  std::vector<uint8_t> elig;
+  cache_eligible(elig);
+  int64_t can = 0;
+  for (const uint8_t e : elig) can += e;
+  n = std::min(n, can);
+  char b[240];
+  if (n < kCacheMinSlots) {
+    std::snprintf(b, sizeof b, "off (%.2f GiB free on the tighter card, %.2f GiB kept: room for %lld blobs, %lld eligible)", free_b / kGiB,
+                  opt_.expert_cache_keep_gib, static_cast<long long>(n), static_cast<long long>(can));
+    return b;
+  }
+  const int slots = static_cast<int>(n);
+  for (int c = 0; c < nc_; ++c) {  // the slots in buffers of up to kCacheBufBlobs blobs
+    for (int s0 = 0; s0 < slots; s0 += kCacheBufBlobs) {
+      const int m = std::min(kCacheBufBlobs, slots - s0);
+      auto *p = static_cast<uint8_t *>(fab_.alloc(c, static_cast<size_t>(m) * S));
+      xc_mem_[c].push_back(p);
+      for (int j = 0; j < m; ++j) xc_slot_[c].push_back(p + static_cast<size_t>(j) * S);
+    }
+    xc_upd_[c] = static_cast<XUpd *>(fab_.alloc_host(2 * static_cast<size_t>(std::max(1, opt_.expert_cache_budget)) * sizeof(XUpd)));
+  }
+  model::ExpertCacheOptions co;
+  co.budget = std::max(1, opt_.expert_cache_budget);
+  xc_ = std::make_unique<model::ExpertCache>(L, per, slots, co);
+  // the scores: every read so far (the warm-up's too); the first fill takes the best of them
+  xc_seen_.assign(static_cast<size_t>(L) * per, 0u);
+  fab_.compute(0).memcpy(xc_seen_.data(), hits_, xc_seen_.size() * 4).wait();
+  xc_->set_scores(std::vector<double>(xc_seen_.begin(), xc_seen_.end()));
+  xc_in_.assign(static_cast<size_t>(L) * per, 0);
+  const auto mv = xc_->round(elig, slots);
+  // the first fill at once (nothing runs): the blobs, then every card's table and cold flags
+  for (int c = 0; c < nc_; ++c) {
+    std::vector<l0::Queue::CopyOp> ops;
+    for (const auto &v : mv) ops.push_back({xc_slot_[c][static_cast<size_t>(v.slot)], experts_->where(v.in / per, v.in % per, c), S});
+    if (!ops.empty()) fab_.copy(static_cast<size_t>(c)).copy_batch(ops, true);
+    Card &K = *cards_[static_cast<size_t>(c)];
+    std::vector<const uint8_t *> tab(static_cast<size_t>(L) * per);
+    std::vector<uint8_t> cold(K.cold ? tab.size() : 0);
+    auto &q = fab_.compute(static_cast<size_t>(c));
+    q.memcpy(tab.data(), K.tab, tab.size() * sizeof(const uint8_t *)).wait();
+    if (K.cold) q.memcpy(cold.data(), K.cold, cold.size()).wait();
+    for (const auto &v : mv) {
+      const uint8_t *at = xc_slot_[c][static_cast<size_t>(v.slot)];
+      tab[static_cast<size_t>(v.in)] = at;
+      if (K.cold) cold[static_cast<size_t>(v.in)] = 0;
+      if (!tab_host_[c].empty()) tab_host_[c][static_cast<size_t>(v.in)] = at;
+      if (!cold_host_[c].empty()) cold_host_[c][static_cast<size_t>(v.in)] = 0;
+    }
+    q.memcpy(K.tab, tab.data(), tab.size() * sizeof(const uint8_t *));
+    if (K.cold) q.memcpy(K.cold, cold.data(), cold.size());
+    q.wait();
+  }
+  for (const auto &v : mv) xc_in_[static_cast<size_t>(v.in)] = 1;
+  xc_st_.on = true;
+  xc_st_.slots = slots;
+  xc_st_.moves += static_cast<int64_t>(mv.size());
+  std::snprintf(b, sizeof b, "on: %d blobs (%.2f GiB per card, %.2f GiB left free), %zu filled from the reads so far; a round every %d decode steps, up to %d copies",
+                slots, static_cast<double>(slots) * static_cast<double>(S) / kGiB, (free_b - static_cast<double>(slots) * static_cast<double>(S)) / kGiB, mv.size(),
+                std::max(1, opt_.expert_cache_period), co.budget);
+  return b;
+}
+
+Model::CacheStats Model::cache_stats() const {
+  CacheStats s = xc_st_;
+  if (xc_) s.used = xc_->used();
+  return s;
+}
+
+void Model::cache_tick() {
+  if (!xc_) return;
+  const auto t0 = std::chrono::steady_clock::now();
+  ++xc_step_;
+  const int per = experts_->per_card();
+  const size_t S = experts_->stride(), B = static_cast<size_t>(xc_->options().budget);
+  auto copies_done = [&] {
+    for (int c = 0; c < nc_; ++c)
+      if (!fab_.copy(static_cast<size_t>(c)).done()) return false;
+    return true;
+  };
+  if (xc_stage_ == 0) {
+    if (xc_step_ % std::max(1, opt_.expert_cache_period) != 0) return;
+    if (pf_run_slot() >= 0 || !copies_done()) {  // a split prompt call reads the tables; the copy queue is busy
+      ++xc_st_.deferred;
+      return;
+    }
+    std::vector<uint32_t> now(xc_seen_.size());
+    fab_.compute(0).memcpy(now.data(), hits_, now.size() * 4).wait();
+    std::vector<double> delta(now.size());
+    for (size_t i = 0; i < now.size(); ++i) delta[i] = static_cast<double>(now[i] - xc_seen_[i]);  // uint32 wrap-safe
+    xc_seen_ = std::move(now);
+    xc_->add_counts(delta);
+    std::vector<uint8_t> elig;
+    cache_eligible(elig);
+    auto mv = xc_->round(elig);
+    if (!mv.empty()) {
+      // stage 1: the leaving experts' entries back to their host copies (before the next step), the entering blobs to
+      // their slots on the copy queue (the slots' old entries are gone from every later step; no earlier one runs)
+      for (int c = 0; c < nc_; ++c) {
+        XUpd *u = xc_upd_[c];
+        int m = 0;
+        std::vector<l0::Queue::CopyOp> ops;
+        for (const auto &v : mv) {
+          if (v.out >= 0) {  // back to its host copy, or to the lent slot it got meanwhile
+            const int k = lend_pos_.empty() ? -1 : lend_pos_[static_cast<size_t>(v.out)];
+            const bool lent = k >= 0 && k < lend_n_;
+            const uint8_t *at = experts_->where(v.out / per, v.out % per, c);
+            if (lent) {
+              const auto &sl = lend_.slots()[static_cast<size_t>(k)];
+              at = lend_buf_[c][static_cast<size_t>(sl.buf)] + sl.off;
+            }
+            u[m++] = {at, static_cast<uint32_t>(v.out), lent ? 0u : 1u};
+            if (!tab_host_[c].empty()) tab_host_[c][static_cast<size_t>(v.out)] = at;
+            if (!cold_host_[c].empty()) cold_host_[c][static_cast<size_t>(v.out)] = lent ? 0 : 1;
+          }
+          ops.push_back({xc_slot_[c][static_cast<size_t>(v.slot)], experts_->where(v.in / per, v.in % per, c), S});
+        }
+        exchange_apply(c, u, m);
+        fab_.copy(static_cast<size_t>(c)).copy_batch(ops, false);
+      }
+      for (const auto &v : mv)
+        if (v.out >= 0) xc_in_[static_cast<size_t>(v.out)] = 0;
+      xc_pend_ = std::move(mv);
+      xc_stage_ = 1;
+    }
+    ++xc_st_.rounds;
+  } else {
+    if (pf_run_slot() >= 0 || !copies_done()) {
+      ++xc_st_.deferred;
+      return;
+    }
+    // stage 2: the entering experts' entries to their slots
+    for (int c = 0; c < nc_; ++c) {
+      XUpd *u = xc_upd_[c] + B;
+      int m = 0;
+      for (const auto &v : xc_pend_) {
+        const uint8_t *at = xc_slot_[c][static_cast<size_t>(v.slot)];
+        u[m++] = {at, static_cast<uint32_t>(v.in), 0u};
+        if (!tab_host_[c].empty()) tab_host_[c][static_cast<size_t>(v.in)] = at;
+        if (!cold_host_[c].empty()) cold_host_[c][static_cast<size_t>(v.in)] = 0;
+      }
+      exchange_apply(c, u, m);
+    }
+    for (const auto &v : xc_pend_) xc_in_[static_cast<size_t>(v.in)] = 1;
+    xc_st_.moves += static_cast<int64_t>(xc_pend_.size());
+    xc_pend_.clear();
+    xc_stage_ = 0;
+  }
+  xc_st_.host_ms += since_ms(t0);
+}
+
+// ---- XEN_EXPERT_STATS (ModelOptions::expert_stats) -----------------------------------------------------------------
+// Card 0's reads histogram (one count per decode step an expert is read in: route() counts an expert's first row only,
+// as the kernels read its blob once a step for all its rows) classed every kXsTakeSteps steps by where each blob is then.
+
+void Model::xstats_setup(const ModelOptions &opt) {
+  xs_on_ = (opt.expert_stats || util::env_flag("XEN_EXPERT_STATS")) && hits_ && experts_ && opt.moe_tp;
+  if (!xs_on_) return;
+  const int L = cfg_.layers, per = experts_->per_card();
+  xs_seen_.assign(static_cast<size_t>(L) * per, 0u);
+  fab_.compute(0).memcpy(xs_seen_.data(), hits_, xs_seen_.size() * 4).wait();
+  xs_.t0 = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  // The host-read rate a kernel sees: one work-group sweep over the largest cold region of card 0 (pinned host memory
+  // read in place over PCIe, as the decode MoE reads a cold blob), the best of three after a first touch.
+  size_t bytes = 0;
+  const uint8_t *src = nullptr;
+  for (int l = 0; l < L; ++l) {
+    size_t b = 0;
+    const uint8_t *p = experts_->cold_region(0, l, &b);
+    if (p && b > bytes) bytes = b, src = p;
+  }
+  bytes = std::min(bytes, kXsProbeBytes) / 64 * 64;
+  if (!src || bytes < (16u << 20)) return;
+  auto &q = fab_.compute(0);
+  auto *sink = static_cast<uint32_t *>(fab_.alloc(0, 4096));
+  const size_t n = bytes / 16, items = size_t{1} << 18;
+  const auto *v = reinterpret_cast<const sycl::uint4 *>(src);
+  double best = 0;
+  for (int it = 0; it < 4; ++it) {
+    const auto t0 = std::chrono::steady_clock::now();
+    q.parallel_for(sycl::nd_range<1>(items, 256), [=](sycl::nd_item<1> x) {
+       uint32_t acc = 0;
+       for (size_t i = x.get_global_id(0); i < n; i += items) {
+         const sycl::uint4 w = v[i];
+         acc ^= w.x() ^ w.y() ^ w.z() ^ w.w();
+       }
+       if (acc == 0x9E3779B9u) sink[0] = acc;  // (keeps the reads)
+     }).wait();
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (it > 0 && s > 0) best = std::max(best, static_cast<double>(bytes) / s / 1e9);
+  }
+  fab_.release(sink);
+  xs_link_gbps_ = best;
+  std::fprintf(stderr, "qwen38: expert stats on: a kernel reads pinned host memory at %.1f GB/s (%.0f MiB of cold blobs, card 0)\n", best,
+               static_cast<double>(bytes) / 1048576.0);
+}
+
+void Model::xs_lent_map(std::vector<uint8_t> &lent) const {
+  lent.clear();
+  if (lend_n_ <= 0) return;
+  const int per = experts_->per_card();
+  lent.assign(static_cast<size_t>(cfg_.layers) * per, 0);
+  for (int k = 0; k < lend_n_ && k < static_cast<int>(lend_cand_.size()); ++k)
+    lent[static_cast<size_t>(lend_cand_[static_cast<size_t>(k)].first) * per + lend_cand_[static_cast<size_t>(k)].second] = 1;
+}
+
+int Model::xs_where(int layer, int i, const std::vector<uint8_t> &lent) const {
+  bool hot = false;
+  experts_->blob(layer, i, &hot, 0);
+  if (hot) return 0;
+  const size_t k = static_cast<size_t>(layer) * experts_->per_card() + i;
+  if (!lent.empty() && lent[k]) return 1;
+  if (!xc_in_.empty() && xc_in_[k]) return 2;
+  return 3;
+}
+
+int64_t Model::xs_host_blobs() const {
+  std::vector<uint8_t> lent;
+  xs_lent_map(lent);
+  int64_t n = 0;
+  for (int l = 0; l < cfg_.layers; ++l)
+    for (int i = 0; i < experts_->per_card(); ++i) n += xs_where(l, i, lent) == 3 ? 1 : 0;
+  return n;
+}
+
+void Model::xstats_take() {
+  if (!xs_on_) return;
+  std::vector<uint32_t> now(xs_seen_.size());
+  fab_.compute(0).memcpy(now.data(), hits_, now.size() * 4).wait();
+  std::vector<uint8_t> lent;
+  xs_lent_map(lent);
+  const int L = cfg_.layers, per = experts_->per_card();
+  for (int l = 0; l < L; ++l)
+    for (int i = 0; i < per; ++i) {
+      const size_t k = static_cast<size_t>(l) * per + i;
+      const uint64_t d = now[k] - xs_seen_[k];  // uint32 wrap-safe
+      if (!d) continue;
+      switch (xs_where(l, i, lent)) {
+        case 0: xs_.hot += d; break;
+        case 1: xs_.lent += d; break;
+        case 2: xs_.cached += d; break;
+        default: xs_.host += d; break;
+      }
+    }
+  xs_seen_ = std::move(now);
+  xs_.steps += xs_pending_steps_;
+  xs_.rows += xs_pending_rows_;
+  xs_pending_steps_ = xs_pending_rows_ = 0;
+}
+
+std::string Model::expert_stats_note(double step_ms, uint64_t tokens) {
+  if (!xs_on_) return {};
+  xstats_take();
+  const double now_s = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  const double dt = std::max(1e-9, now_s - xs_.t0);
+  const XStatsAcc a = xs_;
+  xs_ = {};
+  xs_.t0 = now_s;
+  if (a.steps == 0 && a.pf_calls == 0) return {};
+  const double S = static_cast<double>(experts_->stride());
+  std::string out = "experts:";
+  char b[400];
+  if (a.steps > 0) {
+    const double reads = static_cast<double>(a.hot + a.lent + a.cached + a.host), st = static_cast<double>(a.steps);
+    auto pct = [&](uint64_t x) { return reads > 0 ? 100.0 * static_cast<double>(x) / reads : 0.0; };
+    const double host_mb = static_cast<double>(a.host) * S / 1e6 / st;  // per step
+    std::snprintf(b, sizeof b, " %llu decode steps (%.2f rows, %.2f tokens each): %.1f blob reads a step (%.1f a token), hot %.1f%%, lent %.1f%%, cached %.1f%%, host %.1f%%; "
+                  "host reads %.1f a step = %.1f MB (%.2f GB/s over %.0f s)",
+                  static_cast<unsigned long long>(a.steps), static_cast<double>(a.rows) / st, tokens ? static_cast<double>(tokens) / st : 0.0, reads / st,
+                  tokens ? reads / static_cast<double>(tokens) : 0.0, pct(a.hot), pct(a.lent), pct(a.cached), pct(a.host), static_cast<double>(a.host) / st, host_mb,
+                  static_cast<double>(a.host) * S / dt / 1e9, dt);
+    out += b;
+    if (xs_link_gbps_ > 0) {
+      const double ms = host_mb / 1e3 / xs_link_gbps_ * 1e3;
+      std::snprintf(b, sizeof b, ", %.2f ms a step at the measured %.1f GB/s", ms, xs_link_gbps_);
+      out += b;
+      if (step_ms > 0) {
+        std::snprintf(b, sizeof b, " (%.0f%% of the %.2f ms median step)", 100.0 * ms / step_ms, step_ms);
+        out += b;
+      }
+    }
+  }
+  if (a.pf_calls > 0) {
+    std::snprintf(b, sizeof b, "%s prompt calls %llu (%llu rows): %llu blobs fetched ahead, %llu left in host memory (%.0f MB if each is read once)", a.steps ? ";" : "",
+                  static_cast<unsigned long long>(a.pf_calls), static_cast<unsigned long long>(a.pf_rows), static_cast<unsigned long long>(a.pf_fetched),
+                  static_cast<unsigned long long>(a.pf_cold), static_cast<double>(a.pf_cold) * S / 1e6);
+    out += b;
+  }
+  if (xc_) {
+    std::snprintf(b, sizeof b, "; cache %d / %d, %lld moved", xc_->used(), xc_->slots(), static_cast<long long>(xc_st_.moves));
+    out += b;
+  }
+  if (xpl_) {
+    std::snprintf(b, sizeof b, "; exchange %lld moved", static_cast<long long>(x_st_.swaps));
+    out += b;
+  }
+  return out;
 }
 
 // ---- the hot-expert ranking recorded while serving ---------------------------------------------------------------

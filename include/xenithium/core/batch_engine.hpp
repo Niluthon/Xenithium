@@ -316,6 +316,13 @@ class StepModel {
   // snap_fork maps dst's pages below the snapshot onto the source's (refcounted) and accepts a dst holding fewer pages
   // than that (BatchConfig::prefix_fork_unshared then reserves the rest after the fork)
   virtual bool kv_fork_shares() const { return false; }
+  // A line for the engine's periodic log (BatchConfig::log_interval_s), printed after it: the model's own counters over
+  // the same interval (qwen38: XEN_EXPERT_STATS). step_ms: the interval's median decode step; tokens: generated in it.
+  // Empty = nothing to print.
+  virtual std::string status_note(double step_ms, uint64_t tokens) {
+    (void)step_ms, (void)tokens;
+    return {};
+  }
 };
 
 struct BatchConfig {
@@ -738,6 +745,7 @@ class BatchEngine final : public Engine {
   clock::time_point pf_loop_t_{};    // XEN_PREFILL_SHARE: when the previous loop decided
   std::vector<double> step_ms_;
   uint64_t log_prefill_tokens_ = 0;
+  uint64_t log_gen_tokens_ = 0;  // generated in the log interval (StepModel::status_note)
   double log_prefill_s_ = 0;
   uint64_t log_prefill_calls_ = 0;
 };

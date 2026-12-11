@@ -69,13 +69,15 @@ struct Options {
   std::string qsa_prefill = "simd";
   int qsa_prefill_rows = 64;
   int prefill_cold_stage = 128;  // qwen38
-  int prefill_fetch = 0;        // qwen38 (two cards)
+  int prefill_fetch = -1;       // qwen38: -1 = auto (one card with cold experts), 0 = off, N blobs per layer
   std::string kv_lend = "on";  // qwen38: the KV pool's free pages hold cold experts (on|off)
   int64_t kv_lend_keep = 32768;  // qwen38: KV tokens kept free below the lent pages
   double kv_lend_park_s = 3600;  // qwen38: a parked prefix above the keep is dropped after this long (0 = never)
   std::string kv_lend_pressure = "kv";  // qwen38: kv | lru | idle (core:BatchConfig:lend_pressure)
   double kv_lend_grace_s = 60;  // qwen38: with idle, parked at least this long
   std::string expert_exchange = "on";  // qwen38: the hot experts follow the decode traffic while serving (on|off)
+  int expert_cache = -1;               // qwen38: the decode expert cache in the VRAM left after the warm-up: -1 auto, 0 off, N blobs
+  double expert_cache_keep_gib = 1.0;  // qwen38: VRAM per card the expert cache leaves free
 
   // ---- weights ----
   std::string lm_head = "auto";  // auto | int8 | int4 | int4-rescore
