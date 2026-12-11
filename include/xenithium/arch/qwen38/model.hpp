@@ -104,9 +104,13 @@ inline constexpr int kPfFetchPer4K = 96;
 // layer l's MoE (its buffer's last reader was layer l - 1's), two layers of compute before its own MoE.
 inline constexpr int kPfFetchBufs = 3;
 // One card: no two-card sums share the copy engine and a layer computes about twice as long as on two, so the fetch
-// starts from kPfFetchMinRowsOne rows, moves every blob its buffers hold whatever the call's rows (prefill_fetch caps
-// it), and two buffers suffice: layer l + 1's copies run behind layer l - 1's MoE, beside all of layer l.
-inline constexpr int kPfFetchMinRowsOne = 1024;
+// moves every blob its buffers hold whatever the call's rows (prefill_fetch caps it), and two buffers suffice: layer
+// l + 1's copies run behind layer l - 1's MoE, beside all of layer l. It starts from kPfFetchMinRowsOne rows. Measured
+// on one B70 limited to a B50's 16 GB (Qwen4-35B-A3B, 152 blobs x 2), first-token time off -> on: 1,087-1,327 rows
+// 0.68-0.73 -> 0.77 s, 1,643 rows 0.776 -> 0.776 s, 1,800 rows 0.79-0.81 -> 0.78 s, 2,325-2,587 rows 0.88-0.94 ->
+// 0.78-0.79 s, 4,754-4,973 rows 1.75-1.80 -> 1.43-1.47 s. (Not measured on a real B50: it computes slower, which may
+// hide more of the copies and move the tie lower.)
+inline constexpr int kPfFetchMinRowsOne = 1792;
 inline constexpr int pf_fetch_bufs_of(int cards) { return cards == 1 ? 2 : kPfFetchBufs; }
 // --prefill-fetch auto (prefill_fetch -1) on one card: the blobs per layer that, with the cold-expert stage, cover a
 // layer's cold experts (their mean x kPfFetchAutoMargin, a multiple of 8), between kPfFetchAutoMin (below: off) and

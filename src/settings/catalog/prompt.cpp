@@ -89,7 +89,7 @@ constexpr Setting kEntries[] = {
      .bounds = {.lo = 0, .hi = 512, .choices = kPrefillFetchChoices, .words = kPrefillFetchWords}, .bind = bind_auto<&serve::Options::prefill_fetch, -1>(),
      .unit = "blobs per layer", .value_hint = "auto|N", .needs = {Capability::expert_tiering}, .moves_memory = true,
      .brief = "qwen38 with experts that do not all fit in VRAM: VRAM for this many experts per layer, in three buffers per card (two on one card). "
-         "While a long prompt is read in one go (4,096 tokens and more on two cards, 1,024 on one), each layer's experts that live in host memory are "
+         "While a long prompt is read in one go (4,096 tokens and more on two cards, 1,792 on one), each layer's experts that live in host memory are "
          "copied to the card in the background while the layers before it compute, so the prompt's experts wait less on PCIe.\n"
          "\n"
          "`auto`  one card: as many as cover a layer's cold experts beside `XEN_PREFILL_COLD_STAGE` (up to 160); two and four cards: off\n"
