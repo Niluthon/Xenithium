@@ -861,10 +861,11 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   if (!opt.rank_file.empty()) {  // the ranking recorded by earlier runs places the hot set
     rec_ = std::make_unique<model::RouteRecord>(L, cfg_.experts, opt.rank_file, opt.rank_every_s);
     if (!rec_->ok()) {
-      std::fprintf(stderr, "qwen38: hot-expert ranking %s: %s; not recorded this run\n", opt.rank_file.c_str(), rec_->status().c_str());
+      const bool steers = reads_steer_serving(opt);
+      std::fprintf(stderr, "qwen38: hot-expert ranking %s: %s; not recorded this run%s\n", opt.rank_file.c_str(), rec_->status().c_str(),
+                   steers ? " (the decode's reads still steer the expert exchange, cache and read counters)" : "");
       rec_.reset();
-      if (!opt.exchange && opt.expert_cache == 0 && !opt.expert_stats)
-        hits_ = nullptr;  // (stays allocated, never read: the graphs are recorded after this, without it)
+      if (!steers) hits_ = nullptr;  // (stays allocated, never read: the graphs are recorded after this, without it)
     } else if (rec_->loaded() && !so.rank) {
       so.rank = &rec_->scores();
     }
@@ -2777,7 +2778,8 @@ void Model::exchange_setup(const ModelOptions &opt, const std::vector<double> *r
   if (!opt.moe_tp || !experts_) return refuse("needs the expert TP layout");
   if (cpu_on_ || opt.moe_cpu.mode != "off") return refuse("the MoE CPU path is on");
   if (ls_.cold[0] == 0) return refuse("every expert is in VRAM");
-  if (!hits_ || x_spare_[0].empty()) return refuse("no spare VRAM blobs");
+  if (!hits_) return refuse("no reads histogram");
+  if (x_spare_[0].empty()) return refuse("no spare VRAM blobs");
   const int L = cfg_.layers, E = cfg_.experts, per = experts_->per_card();
   if (per != E) return refuse("needs every expert on every card");
   std::vector<uint8_t> hot(static_cast<size_t>(L) * E, 0);

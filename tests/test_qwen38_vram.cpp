@@ -3,7 +3,8 @@
 // through; auto is off on two and four cards, with the MoE CPU path, without the expert TP layout and with nothing cold;
 // on one card it covers a layer's mean cold experts x kPfFetchAutoMargin beside the cold-expert stage, in multiples of
 // 8, off below kPfFetchAutoMin, at most kPfFetchAutoMax; one card fetches into two buffers, more cards into
-// kPfFetchBufs, and the set-aside counts them.
+// kPfFetchBufs, and the set-aside counts them. The reads histogram (model.hpp reads_counted, reads_steer_serving) is
+// counted for the ranking or any serving feature, and kept for the serving features when the ranking file fails.
 #include <cstdio>
 
 #include "xenithium/arch/qwen38/model.hpp"
@@ -76,6 +77,23 @@ int main() {
   CHECK(one.fetch_bufs == 2 && two.fetch_bufs == q::kPfFetchBufs, "fetch buffers: %d on one card, %d on two", one.fetch_bufs, two.fetch_bufs);
   CHECK(one.blobs() == 64 + 2 * 48 && two.blobs() == 64 + q::kPfFetchBufs * 48, "the set-aside counts every buffer (%lld, %lld blobs)",
         static_cast<long long>(one.blobs()), static_cast<long long>(two.blobs()));
+  // the reads histogram: a serving feature keeps it without a ranking file, nothing at all drops it
+  q::ModelOptions r;
+  r.exchange = false;
+  r.expert_cache = 0;
+  r.expert_stats = false;
+  CHECK(!q::reads_counted(r) && !q::reads_steer_serving(r), "no ranking, no serving feature: no histogram");
+  r.rank_file = "rank.bin";
+  CHECK(q::reads_counted(r) && !q::reads_steer_serving(r), "the ranking alone: counted, and dropped with a failed file");
+  for (int f = 0; f < 3; ++f) {
+    q::ModelOptions s = r;
+    s.exchange = f == 0;
+    s.expert_cache = f == 1 ? -1 : 0;
+    s.expert_stats = f == 2;
+    CHECK(q::reads_steer_serving(s), "serving feature %d steers by the reads (kept when the ranking file fails)", f);
+    s.rank_file.clear();
+    CHECK(q::reads_counted(s), "serving feature %d counts the reads without a ranking file", f);
+  }
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

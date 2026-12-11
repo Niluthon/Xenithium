@@ -422,6 +422,13 @@ struct ModelOptions {
 // before the load (serve.cpp), the model's constructor refuses them for every other caller (probes, the bake).
 std::optional<std::string> experts_option_conflict(const Config &cfg, const ModelOptions &opt, int cards);
 
+// The decode's reads per (layer, expert) on card 0, the reads histogram: the exchange, the expert cache and the read
+// counters steer by it while serving, and the recorded ranking saves it. A ranking file that fails to open drops the
+// recording only, never what the serving features read.
+[[nodiscard]] inline bool reads_steer_serving(const ModelOptions &opt) { return opt.exchange || opt.expert_cache != 0 || opt.expert_stats; }
+// The histogram is allocated (runtime_vram.cpp decode_bytes) for the ranking or the serving features.
+[[nodiscard]] inline bool reads_counted(const ModelOptions &opt) { return !opt.rank_file.empty() || reads_steer_serving(opt); }
+
 // Routing counts file (XRC1, model/route_counts.hpp).
 using ::xenithium::model::read_route_counts;
 using ::xenithium::model::write_route_counts;
