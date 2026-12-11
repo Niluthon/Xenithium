@@ -35,6 +35,7 @@
 // KL(ref || this) per position bucket on the reference's top k + a tail bucket, exact on this side
 // (the full bf16 logits row), plus each engine's ppl and top-1 agreement.
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <functional>
 #include <cmath>
@@ -212,6 +213,20 @@ bool pf_key(const std::string &key, const std::string &val, q35::ModelOptions &o
   else if (key == "chunk") o.prefill_chunk_run = v;
   else return false;
   return true;
+}
+
+// The accepted rows of a verified draft tree (step_tree's parents par, the rows' tokens, their picks): from row 0, the
+// child whose token is the last accepted row's pick, as long as one matches. path[0] = 0; returns how many rows.
+int tree_accept_path(std::span<const int> par, std::span<const int32_t> rows, std::span<const int32_t> picks, std::span<int, k::kTreeRows> path) {
+  int n = 1;
+  path[0] = 0;
+  for (int at = 0;;) {
+    int next = -1;
+    for (size_t r = static_cast<size_t>(at) + 1; r < rows.size() && next < 0; ++r)
+      if (par[r] == at && rows[r] == picks[static_cast<size_t>(at)]) next = static_cast<int>(r);
+    if (next < 0) return n;
+    path[n++] = at = next;
+  }
 }
 
 }  // namespace
@@ -1449,15 +1464,8 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
         vms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv).count();
         int n = 1;
         if (tree) {
-          const auto &par = tpar;
           int path[k::kTreeRows] = {0};
-          for (int at = 0;;) {  // the child of the last accepted row whose token is that row's pick
-            int nx = -1;
-            for (int r = at + 1; r < R && nx < 0; ++r)
-              if (par[static_cast<size_t>(r)] == at && rows_t[static_cast<size_t>(r)] == pk[static_cast<size_t>(at)]) nx = r;
-            if (nx < 0) break;
-            path[n++] = at = nx;
-          }
+          n = tree_accept_path(tpar, std::span<const int32_t>(rows_t.data(), static_cast<size_t>(R)), pk, path);
           m.accept_tree(path, n);
           std::vector<int32_t> pp(pk.size());
           for (int r = 0; r < R; ++r) pp[static_cast<size_t>(r)] = pk[static_cast<size_t>(path[std::min(r, n - 1)])];
@@ -1732,7 +1740,7 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
       if (m.dflash()) m.dflash()->clear_stages();  // --dflash-prof: the stepped passes only
       double ms = 0, vms = 0;
       int dprev = cyc ? 0 : d;  // the depth the drafts in dr were made at
-      int64_t steps = 0, emitted = 0;
+      int64_t steps = 0, emitted = 0, tree_segs = 0;  // tree_segs: verified segments that were draft trees
       std::vector<int> hist(static_cast<size_t>(sr) + 1, 0);
       const auto t0 = std::chrono::steady_clock::now();
       for (;;) {
@@ -1743,30 +1751,44 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
         const int ns = static_cast<int>(who.size());
         const int ssr = 1 + dprev;  // this step's rows per segment
         std::vector<std::vector<int32_t>> rt(static_cast<size_t>(ns));
+        std::vector<std::vector<int>> tpar(static_cast<size_t>(ns));  // a segment's tree parents (empty: a chain)
         std::vector<q35::Model::SeqRows> segs;
         for (int s = 0; s < ns; ++s) {
           const int i = who[s];
           rt[s] = {out[i].back()};
           rt[s].insert(rt[s].end(), dr[i].begin(), dr[i].end());
           rt[s].resize(static_cast<size_t>(ssr), 0);
-          segs.push_back({i, rt[s].data(), ssr});
+          if (auto par = m.draft_parents(i); ssr > 1 && par.size() >= static_cast<size_t>(ssr)) tpar[s] = std::move(par);  // --dflash-tree-seqs
+          segs.push_back({i, rt[s].data(), ssr, tpar[s].empty() ? nullptr : tpar[s].data()});
         }
         const auto tv = std::chrono::steady_clock::now();
         m.verify_batch(segs);
         const auto pk = m.picks(0, ns * ssr);
         vms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv).count();
         std::vector<int> keep;
+        std::vector<std::array<int, k::kTreeRows>> paths(static_cast<size_t>(ns));
+        std::vector<const int *> tree_paths(static_cast<size_t>(ns), nullptr);
         std::vector<int32_t> nx(static_cast<size_t>(ns * ssr));
         for (int s = 0; s < ns; ++s) {
+          const std::span<const int32_t> spk(pk.data() + static_cast<size_t>(s * ssr), static_cast<size_t>(ssr));
+          auto &path = paths[static_cast<size_t>(s)];
           int n = 1;
-          while (n < ssr && static_cast<int>(dr[who[s]].size()) >= n && rt[s][static_cast<size_t>(n)] == pk[static_cast<size_t>(s * ssr + n - 1)]) ++n;
+          if (!tpar[s].empty()) {
+            n = tree_accept_path(tpar[s], rt[s], spk, path);
+            tree_paths[static_cast<size_t>(s)] = path.data();
+            ++tree_segs;
+          } else {
+            while (n < ssr && static_cast<int>(dr[who[s]].size()) >= n && rt[s][static_cast<size_t>(n)] == spk[static_cast<size_t>(n - 1)]) ++n;
+            std::iota(path.begin(), path.begin() + n, 0);
+          }
           keep.push_back(n);
           if (ssr > 1) ++hist[static_cast<size_t>(n)];  // cycles: the drafted steps only
-          for (int r = 0; r < n; ++r) out[who[s]].push_back(pk[static_cast<size_t>(s * ssr + r)]);
+          for (int r = 0; r < n; ++r) out[who[s]].push_back(spk[static_cast<size_t>(path[static_cast<size_t>(r)])]);
           emitted += n;
-          for (int r = 0; r < ssr; ++r) nx[static_cast<size_t>(s * ssr + r)] = pk[static_cast<size_t>(s * ssr + std::min(r, n - 1))];
+          // the next drafts read the picks in path order (accept_tree's re-laid rows; a chain's are in place)
+          for (int r = 0; r < ssr; ++r) nx[static_cast<size_t>(s * ssr + r)] = spk[static_cast<size_t>(path[static_cast<size_t>(std::min(r, n - 1))])];
         }
-        m.accept_batch(keep);
+        m.accept_batch(keep, tree_paths);
         const int dd = cyc ? (((steps / 8) & 1) ? d : 0) : d;
         auto d2 = m.draft_batch(nx.data(), dd);
         for (int s = 0; s < ns; ++s) dr[who[s]] = dd > 0 ? d2[static_cast<size_t>(s)] : std::vector<int32_t>{};
@@ -1789,8 +1811,8 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
       if (m.dflash()) std::printf(" [deferred-context passes %d]", m.dflash()->flushes());
       if (m.drafter() && m.drafter()->defers()) std::printf(" [deferred MTP KV passes %d]", m.drafter()->flushes());
       for (int n = 1; n <= sr; ++n) std::printf(" %d:%d", n, hist[static_cast<size_t>(n)]);
-      std::printf("); verify %.2f ms + drafts %.2f ms per step; %.1f tok/s in all; tokens %s\n", vms / steps, (ms - vms) / steps, 1e3 * emitted / ms,
-                  same ? "== alone" : "DIFFER");
+      std::printf("; %lld tree segments); verify %.2f ms + drafts %.2f ms per step; %.1f tok/s in all; tokens %s\n", static_cast<long long>(tree_segs), vms / steps,
+                  (ms - vms) / steps, 1e3 * emitted / ms, same ? "== alone" : "DIFFER");
       check(same, "seqs: speculative batches (depth " + std::to_string(d) + ") == plain greedy alone, token for token");
       if (m.dflash() && g_dflash_prof && m.dflash()->stage_passes() > 0) {  // --dflash-prof 1: the pass's stages at this shape
         const auto *df = m.dflash();
