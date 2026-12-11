@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -281,6 +282,16 @@ void test_settings(Console &c, const Rig &rig, int port) {
          "settings: a value the settings library refuses -> 400 naming the setting");
   const Reply unknown = fetch(port, "PUT", "/api/settings/q38", json::dump(jobj({{"base_version", jint(2)}, {"values", object_of({{"XEN_NOT_A_SETTING", "1"}})}})));
   expect(unknown.status == status::kBadRequest && unknown.error_message().find("XEN_NOT_A_SETTING") != std::string::npos, "settings: an unknown key -> 400 naming it");
+  // The settings files hold one KEY=value per line: a newline in a value would write a second line, a key the
+  // catalogue never checked.
+  const Reply smuggled = fetch(port, "PUT", "/api/settings/q38",
+                               json::dump(jobj({{"base_version", jint(2)}, {"values", with_values(saved, {{"XEN_CHAT_TEMPLATE", "a.jinja\nXEN_ADMIN_TOKEN=x"}})}})));
+  expect(smuggled.status == status::kBadRequest && smuggled.error_message().find("XEN_CHAT_TEMPLATE") != std::string::npos &&
+             file_text(rig.envs / "q38.env").find("XEN_ADMIN_TOKEN") == std::string::npos,
+         "settings: a value with a newline -> 400 naming the setting, no line added");
+  const Reply tab = fetch(port, "PUT", "/api/settings/q38",
+                          json::dump(jobj({{"base_version", jint(2)}, {"values", with_values(saved, {{"XEN_CHAT_TEMPLATE", "a\tb.jinja"}})}})));
+  expect(tab.status == status::kBadRequest, "settings: any control character in a value -> 400");
   expect(int_at(fetch(port, "GET", "/api/settings/q38").json(), "version") == 2, "settings: a refused write changes nothing");
 
   const Reply former = fetch(port, "PUT", "/api/settings/q38",
@@ -380,6 +391,15 @@ void test_plan(int port) {
          "plan: a plan that cannot run at all -> 503 saying why");
   expect(fetch(port, "POST", "/api/plan", json::dump(jobj({{"model_id", jstr("q38")}, {"values", object_of({{"XEN_NOPE", "1"}})}}))).status == status::kBadRequest,
          "plan: an unknown key -> 400");
+
+  // XEN_ADMIN_TOKEN from console.env reaches the console as an environment variable; the plan's command line, which
+  // every browser the console admits reads, must not carry it.
+  constexpr const char *kAdminTokenProbe = "admin-token-probe-5f1c9e0b7d2a";
+  setenv("XEN_ADMIN_TOKEN", kAdminTokenProbe, 1);
+  const Reply with_token = fetch(port, "POST", "/api/plan", json::dump(request));
+  unsetenv("XEN_ADMIN_TOKEN");
+  expect(with_token.status == status::kOk && with_token.body.find(kAdminTokenProbe) == std::string::npos,
+         "plan: the admin token from the environment is not in the answer");
 }
 
 // What a failed plan's stderr says, read as the reason: the server's error line among its warnings and notes.

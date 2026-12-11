@@ -23,6 +23,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -457,6 +458,37 @@ void test_access_file() {
   expect(bad.refusal() && bad.refusal()->find("XEN_CONSOLE_AUTH=no") != std::string::npos, "access file: XEN_CONSOLE_AUTH takes only off there too");
 }
 
+// config/console.example.env is what scripts/console.sh's first start copies into config/console.env, writing a new
+// random token into XEN_CONSOLE_TOKEN. Neither the shipped lines nor the made file may start a console that anyone on
+// the network can use without that token.
+void test_shipped_console_env() {
+  const fs::path dir = scratch_dir("shipped-env");
+  const std::string shipped = read_text_file(fs::path(XEN_SOURCE_DIR) / "config/console.example.env");
+  constexpr std::string_view kAddrKey = "XEN_CONSOLE_ADDR=", kTokenKey = "XEN_CONSOLE_TOKEN=";
+  std::string addr, made;
+  bool token_line = false;
+  for (size_t at = 0; at < shipped.size();) {
+    const size_t eol = std::min(shipped.find('\n', at), shipped.size());
+    std::string line = shipped.substr(at, eol - at);
+    if (line.starts_with(kAddrKey)) addr = line.substr(kAddrKey.size());
+    if (line.starts_with(kTokenKey)) line = std::string(kTokenKey) + "a-made-token-0123456789", token_line = true;  // as make_config does
+    made += line + "\n";
+    at = eol + 1;
+  }
+  std::string err;
+  const std::optional<Bind> bind = parse_bind(addr, err);
+  expect(bind && token_line, "shipped console.env: an address the console takes (" + addr + ") and a token line for the first start");
+  if (!bind) return;
+  write_file(dir / "shipped.env", shipped);
+  write_file(dir / "made.env", made);
+  ConsoleStore store((dir / "console.json").string());
+  AccessControl as_shipped(*bind, {}, store, (dir / "shipped.env").string());
+  expect(bind->loopback || as_shipped.refusal().has_value() || as_shipped.token_required(),
+         "shipped console.env: its lines alone never open the console beyond this machine without a token");
+  AccessControl first_start(*bind, {}, store, (dir / "made.env").string());
+  expect(!first_start.refusal() && first_start.token_required(), "shipped console.env: the file the first start makes requires its token");
+}
+
 void test_assets_and_machine() {
   bool index = false, notices = false, etags = true;
   for (const Asset &a : assets()) {
@@ -856,6 +888,7 @@ int main(int argc, char **argv) {
   test_router();
   test_access();
   test_access_file();
+  test_shipped_console_env();
   test_assets_and_machine();
   test_hub_and_history();
   test_request_lines();
