@@ -341,7 +341,7 @@ constexpr Setting kEntries[] = {
          "Output: identical. Off by itself on four cards (every expert in VRAM) and with the MoE CPU path."},
     {.key = "XEN_EXPERT_CACHE", .flag = "--expert-cache", .label = "Expert cache in spare VRAM", .group = Group::capacity, .kind = Kind::integer,
      .bounds = {.lo = 0, .choices = kExpertCacheChoices, .words = kExpertCacheWords}, .bind = bind_auto<&serve::Options::expert_cache, -1>(),
-     .unit = "blobs", .value_hint = "auto|N", .needs = {Capability::expert_tiering}, .moves_memory = true,
+     .unit = "blobs", .value_hint = "auto|N", .needs = {Capability::expert_tiering},
      .brief = "qwen38 with experts that do not all fit in VRAM (a 16 GB card holds about a third of them): once the warm-up is done, the VRAM still "
          "free on the card holds copies of the experts that live in host memory and were read the most in the last few decode steps. Every "
          "two decode steps the most-read ones take the places of the least-read, copied in the background while the card generates. The host "
@@ -357,7 +357,7 @@ constexpr Setting kEntries[] = {
          "Output: identical. Off without the warm-up (`XEN_WARMUP`), on four cards (every expert in VRAM) and with the MoE CPU path."},
     {.key = "XEN_EXPERT_CACHE_KEEP", .flag = "--expert-cache-keep", .label = "VRAM the expert cache leaves free", .group = Group::capacity,
      .kind = Kind::real, .bounds = {.lo = 0, .hi = 30, .choices = kExpertCacheKeepChoices}, .bind = bind<&serve::Options::expert_cache_keep_gib>(),
-     .unit = "GiB/card", .value_hint = "GIB", .needs = {Capability::expert_tiering}, .moves_memory = true,
+     .unit = "GiB/card", .value_hint = "GIB", .needs = {Capability::expert_tiering},
      .brief = "qwen38 with the expert cache (`XEN_EXPERT_CACHE`): GiB of VRAM per card it leaves free after the warm-up, for the driver and "
          "for buffers that grow later.\n"
          "\n"
