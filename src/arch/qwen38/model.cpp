@@ -3151,7 +3151,7 @@ void Model::cache_tick() {
 // as the kernels read its blob once a step for all its rows) classed every kXsTakeSteps steps by where each blob is then.
 
 void Model::xstats_setup(const ModelOptions &opt) {
-  xs_on_ = (opt.expert_stats || util::env_flag("XEN_EXPERT_STATS")) && hits_ && experts_ && opt.moe_tp;
+  xs_on_ = opt.expert_stats && hits_ && experts_ && opt.moe_tp;
   if (!xs_on_) return;
   const int L = cfg_.layers, per = experts_->per_card();
   xs_seen_.assign(static_cast<size_t>(L) * per, 0u);
