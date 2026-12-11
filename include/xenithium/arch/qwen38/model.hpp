@@ -1268,8 +1268,8 @@ class Model {
   static constexpr size_t kXsProbeBytes = size_t{256} << 20;  // the host-read probe's sweep at most
   static constexpr int kCacheMinSlots = 16;                   // fewer blobs of room: the cache stays off
   static constexpr int kCacheBufBlobs = 256;                  // blobs per cache allocation
-  // where blob (layer, i) is read from now: 0 hot, 1 lent, 2 cached, 3 host memory
-  int xs_where(int layer, int i, const std::vector<uint8_t> &lent) const;
+  enum class ExpertPlace { hot, lent, cached, host };  // where a blob is read from
+  ExpertPlace xs_where(int layer, int i, const std::vector<uint8_t> &lent) const;  // blob (layer, i) now
   int64_t xs_host_blobs() const;  // blobs read from host memory now (every layer)
   void xs_lent_map(std::vector<uint8_t> &lent) const;  // [layer][blob]: lent now
   bool xs_on_ = false;

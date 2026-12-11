@@ -9,6 +9,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace xenithium::model {
@@ -23,10 +24,10 @@ struct ExpertCacheOptions {
 class ExpertCache {
  public:
   struct Move {
-    int slot;   // the slot the move fills
-    int out;    // index (layer x experts + expert) that leaves the slot; -1: the slot was empty
-    int in;     // index that enters it
-    double gain;
+    int slot{};              // the slot the move fills
+    std::optional<int> out;  // the index (layer x experts + expert) that leaves the slot; none: the slot was empty
+    int in{};                // the index that enters it
+    double gain{};
   };
   ExpertCache(int layers, int experts, int slots, const ExpertCacheOptions &o);
 
@@ -35,27 +36,27 @@ class ExpertCache {
   // Scores as they are (a fresh cache seeded from the counts so far or a ranking): [layer][expert].
   void set_scores(const std::vector<double> &scores);
   // A round: the moves (resident() already shows them), then the decay. eligible [layer][expert] != 0: may enter.
-  // max_moves >= 0 replaces the budget for this round (the first fill takes every slot at once).
-  std::vector<Move> round(const std::vector<uint8_t> &eligible, int max_moves = -1);
-  // The slot of index k (-1: not cached) and the index a slot holds (-1: empty).
-  int slot_of(int k) const { return slot_of_[static_cast<size_t>(k)]; }
-  int resident(int slot) const { return held_[static_cast<size_t>(slot)]; }
+  // max_moves replaces the budget for this round (the first fill takes every slot at once).
+  std::vector<Move> round(const std::vector<uint8_t> &eligible, std::optional<int> max_moves = std::nullopt);
+  // The slot of index k (none: not cached) and the index a slot holds (none: empty).
+  [[nodiscard]] std::optional<int> slot_of(int k) const { return slot_of_[static_cast<size_t>(k)]; }
+  [[nodiscard]] std::optional<int> resident(int slot) const { return held_[static_cast<size_t>(slot)]; }
   // Empties a slot (the caller could not keep the expert there, or another VRAM place took it); its index is no longer
   // cached.
   void drop(int slot);
 
-  int slots() const { return static_cast<int>(held_.size()); }
-  int used() const;
-  double score(int k) const { return score_[static_cast<size_t>(k)]; }
-  int64_t rounds() const { return rounds_; }
-  int64_t moves() const { return moves_; }
-  const ExpertCacheOptions &options() const { return o_; }
+  [[nodiscard]] int slots() const { return static_cast<int>(held_.size()); }
+  [[nodiscard]] int used() const;
+  [[nodiscard]] double score(int k) const { return score_[static_cast<size_t>(k)]; }
+  [[nodiscard]] int64_t rounds() const { return rounds_; }
+  [[nodiscard]] int64_t moves() const { return moves_; }
+  [[nodiscard]] const ExpertCacheOptions &options() const { return o_; }
 
  private:
   ExpertCacheOptions o_;
-  std::vector<double> score_;   // [layer][expert]
-  std::vector<int> slot_of_;    // [layer][expert] -> slot or -1
-  std::vector<int> held_;       // [slot] -> index or -1
+  std::vector<double> score_;                // [layer][expert]
+  std::vector<std::optional<int>> slot_of_;  // [layer][expert] -> its slot
+  std::vector<std::optional<int>> held_;     // [slot] -> the index it holds
   int64_t rounds_ = 0, moves_ = 0;
 };
 

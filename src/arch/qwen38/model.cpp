@@ -2866,7 +2866,7 @@ void Model::exchange_tick() {
     if (xc_) {  // a cached expert (or one on its way in) is in VRAM already too
       if (lent.empty()) lent.assign(x_seen_.size(), 0);
       for (int s = 0; s < xc_->slots(); ++s)
-        if (const int k = xc_->resident(s); k >= 0) lent[static_cast<size_t>(k)] = 1;
+        if (const auto k = xc_->resident(s)) lent[static_cast<size_t>(*k)] = 1;
     }
     auto sw = xpl_->round(lent.empty() ? nullptr : &lent);
     while (sw.size() > x_spare_[0].size()) xpl_->undo(sw.back()), sw.pop_back();
@@ -2978,9 +2978,10 @@ void Model::cache_eligible(std::vector<uint8_t> &elig) const {
 // the cache may take it in again. A copy of e still on its way in is forgotten too, so stage 2 writes no entry for it.
 void Model::cache_release(size_t e) {
   if (!xc_) return;
-  const int k = static_cast<int>(e), s = xc_->slot_of(k);
-  if (s < 0) return;
-  xc_->drop(s);
+  const int k = static_cast<int>(e);
+  const std::optional<int> s = xc_->slot_of(k);
+  if (!s) return;
+  xc_->drop(*s);
   xc_in_[e] = 0;
   std::erase_if(xc_pend_, [k](const model::ExpertCache::Move &m) { return m.in == k; });
   ++xc_st_.released;
@@ -3105,11 +3106,12 @@ void Model::cache_tick() {
         int m = 0;
         std::vector<l0::Queue::CopyOp> ops;
         for (const auto &v : mv) {
-          if (v.out >= 0) {
-            const uint8_t *at = experts_->where(v.out / per, v.out % per, c);
-            u[m++] = {at, static_cast<uint32_t>(v.out), 1u};
-            if (!tab_host_[c].empty()) tab_host_[c][static_cast<size_t>(v.out)] = at;
-            if (!cold_host_[c].empty()) cold_host_[c][static_cast<size_t>(v.out)] = 1;
+          if (v.out) {
+            const auto out = static_cast<size_t>(*v.out);
+            const uint8_t *at = experts_->where(*v.out / per, *v.out % per, c);
+            u[m++] = {at, static_cast<uint32_t>(out), 1u};
+            if (!tab_host_[c].empty()) tab_host_[c][out] = at;
+            if (!cold_host_[c].empty()) cold_host_[c][out] = 1;
           }
           ops.push_back({xc_slot_[c][static_cast<size_t>(v.slot)], experts_->where(v.in / per, v.in % per, c), S});
         }
@@ -3117,7 +3119,7 @@ void Model::cache_tick() {
         fab_.copy(static_cast<size_t>(c)).copy_batch(ops, false);
       }
       for (const auto &v : mv)
-        if (v.out >= 0) xc_in_[static_cast<size_t>(v.out)] = 0;
+        if (v.out) xc_in_[static_cast<size_t>(*v.out)] = 0;
       xc_pend_ = std::move(mv);
       xc_stage_ = 1;
     }
@@ -3185,14 +3187,14 @@ void Model::xs_lent_map(std::vector<uint8_t> &lent) const {
     lent[static_cast<size_t>(lend_cand_[static_cast<size_t>(k)].first) * per + lend_cand_[static_cast<size_t>(k)].second] = 1;
 }
 
-int Model::xs_where(int layer, int i, const std::vector<uint8_t> &lent) const {
+Model::ExpertPlace Model::xs_where(int layer, int i, const std::vector<uint8_t> &lent) const {
   bool hot = false;
   experts_->blob(layer, i, &hot, 0);
-  if (hot) return 0;
+  if (hot) return ExpertPlace::hot;
   const size_t k = static_cast<size_t>(layer) * experts_->per_card() + i;
-  if (!lent.empty() && lent[k]) return 1;
-  if (!xc_in_.empty() && xc_in_[k]) return 2;
-  return 3;
+  if (!lent.empty() && lent[k]) return ExpertPlace::lent;
+  if (!xc_in_.empty() && xc_in_[k]) return ExpertPlace::cached;
+  return ExpertPlace::host;
 }
 
 int64_t Model::xs_host_blobs() const {
@@ -3200,7 +3202,7 @@ int64_t Model::xs_host_blobs() const {
   xs_lent_map(lent);
   int64_t n = 0;
   for (int l = 0; l < cfg_.layers; ++l)
-    for (int i = 0; i < experts_->per_card(); ++i) n += xs_where(l, i, lent) == 3 ? 1 : 0;
+    for (int i = 0; i < experts_->per_card(); ++i) n += xs_where(l, i, lent) == ExpertPlace::host ? 1 : 0;
   return n;
 }
 
@@ -3217,10 +3219,10 @@ void Model::xstats_take() {
       const uint64_t d = now[k] - xs_seen_[k];  // uint32 wrap-safe
       if (!d) continue;
       switch (xs_where(l, i, lent)) {
-        case 0: xs_.hot += d; break;
-        case 1: xs_.lent += d; break;
-        case 2: xs_.cached += d; break;
-        default: xs_.host += d; break;
+        case ExpertPlace::hot: xs_.hot += d; break;
+        case ExpertPlace::lent: xs_.lent += d; break;
+        case ExpertPlace::cached: xs_.cached += d; break;
+        case ExpertPlace::host: xs_.host += d; break;
       }
     }
   xs_seen_ = std::move(now);
