@@ -355,6 +355,8 @@ struct ModelOptions {
   // without the MoE CPU path), 0 = off, N = at most N blobs. Outputs are bit-identical to off (the same blobs).
   int expert_cache = 0;
   double expert_cache_keep_gib = 1.0;  // VRAM per card the cache leaves free (graphs recorded later, the driver)
+  // The round's period and copy budget: the cache's first values, not swept (a round's copies share the copy queue with
+  // the exchange's; 32 blobs of a Qwen4-35B-A3B expert are ~52 MB, ~4 ms over a 14 GB/s link).
   int expert_cache_period = 2;         // decode steps between rounds
   int expert_cache_budget = 32;        // copies per round
   // The expert-read counters (XEN_EXPERT_STATS, or XEN_DEC_PROFILE): reads per step from VRAM (hot, lent, cached) and
@@ -1276,8 +1278,12 @@ class Model {
   void xstats_take();  // at a step boundary: card 0's histogram since the last take, classed now
   static constexpr uint64_t kXsTakeSteps = 4;  // decode steps between takes (the exchange and the cache move blobs between)
   static constexpr size_t kXsProbeBytes = size_t{256} << 20;  // the host-read probe's sweep at most
-  static constexpr int kCacheMinSlots = 16;                   // fewer blobs of room: the cache stays off
-  static constexpr int kCacheBufBlobs = 256;                  // blobs per cache allocation
+  // fewer blobs of room: the cache stays off (its rounds' host pass over every expert would cost more than so few
+  // copies save; not measured)
+  static constexpr int kCacheMinSlots = 16;
+  // blobs per cache allocation: buffers of ~0.4 GB at Qwen4-35B-A3B's 1.62 MB blob, so a cache of thousands of slots
+  // takes a few allocations rather than one per slot or one block the driver must find whole
+  static constexpr int kCacheBufBlobs = 256;
   enum class ExpertPlace { hot, lent, cached, host };  // where a blob is read from
   ExpertPlace xs_where(int layer, int i, const std::vector<uint8_t> &lent) const;  // blob (layer, i) now
   int64_t xs_host_blobs() const;  // blobs read from host memory now (every layer)

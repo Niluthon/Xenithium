@@ -14,11 +14,14 @@
 
 namespace xenithium::model {
 
+// The policy's values are the cache's first ones, not swept on this engine yet. The decay sets the window the scores
+// remember (0.9 a round: ~10 rounds of 2 decode steps); the hysteresis and margin keep a resident from leaving for a
+// newcomer that is only a little hotter (the exchange's Placement uses 1.25), which bounds the copies a round.
 struct ExpertCacheOptions {
   int budget = 32;          // moves per round (each one expert's host-to-card copy)
   double decay = 0.90;      // score decay per round
   double hysteresis = 1.5;  // a newcomer replaces a resident when its score > resident x hysteresis + margin
-  double margin = 1.0;
+  double margin = 1.0;      // in reads: the lead a newcomer needs on top, so near-zero scores do not swap
 };
 
 class ExpertCache {
