@@ -277,8 +277,12 @@ void ServerControl::adopt_if_running() {
     std::lock_guard<std::mutex> g(mu_);
     if (run_.pid > 0 || launching_ || restarting_) return;
   }
-  const std::optional<RecordedServer> recorded = recorded_server(paths_.state_dir);
-  const std::vector<ProcInfo> servers = find_servers();
+  // Only a server of this console's own account: the console sends it the admin token, and another local account's
+  // process could name any address on its command line (--host) for that token to go to.
+  std::optional<RecordedServer> recorded = recorded_server(paths_.state_dir);
+  if (recorded && !owned_by_this_user(recorded->pid)) recorded.reset();
+  std::vector<ProcInfo> servers = find_servers();
+  std::erase_if(servers, [](const ProcInfo &p) { return !owned_by_this_user(p.pid); });
   Running r;
   if (recorded) {
     r.pid = recorded->pid;

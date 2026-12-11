@@ -952,6 +952,12 @@ void test_serving_command() {
   expect(!serving_command({"./build/xenithium-server", "--settings", "", "--plan", "idle"}), "servers: --plan idle too");
 }
 
+// The console adopts only servers of its own account: it sends them its admin token.
+void test_owned_by_this_user() {
+  expect(owned_by_this_user(getpid()) && !owned_by_this_user(0) && !owned_by_this_user(-1), "servers: this process is ours; no pid is not");
+  if (geteuid() != 0) expect(!owned_by_this_user(1), "servers: init (root's) is not ours");
+}
+
 // A child gets the environment it is given over the parent's (built before fork, so the parent's threads cannot hold
 // a lock the child would wait on); the parent's own environment is left as it was.
 void test_child_environment() {
@@ -1818,6 +1824,7 @@ int main() {
   test_text();
   test_exit_reason();
   test_serving_command();
+  test_owned_by_this_user();
   test_child_environment();
   test_cards_summary();
   test_app(root);

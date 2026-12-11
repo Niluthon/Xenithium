@@ -11,6 +11,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -239,6 +240,11 @@ bool pid_alive(pid_t pid) {
   std::getline(f, s);
   const size_t rp = s.rfind(')');
   return !(rp != std::string::npos && rp + 2 < s.size() && s[rp + 2] == 'Z');
+}
+
+bool owned_by_this_user(pid_t pid) {
+  struct stat st {};
+  return pid > 0 && stat(("/proc/" + std::to_string(pid)).c_str(), &st) == 0 && st.st_uid == geteuid();
 }
 
 double proc_age(pid_t pid) {
