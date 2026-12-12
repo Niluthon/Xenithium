@@ -46,8 +46,8 @@ constexpr Setting kEntries[] = {
          "Takes (lower, above 0): - time to first token of the new request."},
     {.key = "XEN_PREFILL_PART_MS", .flag = "--prefill-part-ms", .label = "Prefill part length", .group = Group::prompt, .kind = Kind::real,
      .bounds = {.lo = -1, .choices = kPrefillPartMsChoices}, .bind = bind<&serve::Options::prefill_part_ms>(), .unit = "ms", .value_hint = "MS",
-     .brief = "Splits a long prompt's processing into parts of about this many ms, with a generation step for the other streams in between, so running "
-         "streams stay smooth.\n"
+     .brief = "Splits a long prompt's processing, and the encoding of its images, into parts of about this many ms, with a generation step for the "
+         "other streams in between, so running streams stay smooth.\n"
          "\n"
          "`-1`  the model's default (12-90 ms)\n"
          "`0`  no parts\n"
