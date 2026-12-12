@@ -11,6 +11,8 @@
 //   - after 5 wrong tokens from one address, 1 s more for each next try, up to 30 s.
 //   - every request but GET and HEAD carries X-Xenithium-Console: 1 (other origins cannot send it without CORS).
 //   - a Host that is not a bound address, localhost or a name in XEN_CONSOLE_HOSTS gets 421 (DNS rebinding).
+//   - with nothing decided about a token, a request a reverse proxy relayed (a forwarding header) gets 403: the
+//     proxy would hand every client it lets in the rights of this machine.
 #pragma once
 
 #include <chrono>
@@ -26,6 +28,7 @@
 #include "http_server.hpp"
 #include "store.hpp"
 #include "xenithium/util/json.hpp"
+#include "xenithium/util/token_rules.hpp"
 
 namespace xenithium::launch::web {
 
@@ -66,8 +69,9 @@ struct AccessRecord {
   [[nodiscard]] json::Value to_json() const;
 };
 
-// A token the console takes: 16 to 256 characters, no spaces. nullopt = fine; else what is wrong, in the app's words.
-[[nodiscard]] std::optional<std::string> token_problem(std::string_view token);
+// A token the console takes: util/token_rules.hpp (16 to 256 characters, no spaces), shared with the server's admin
+// token.
+using util::token_problem;
 
 class AccessControl {
  public:
@@ -81,11 +85,16 @@ class AccessControl {
   // Why the console must not start with these settings; nullopt = it may.
   [[nodiscard]] std::optional<std::string> refusal() const;
 
-  // The checks before any route. Throw ApiError: 421 (Host), 403 (a write without X-Xenithium-Console), 401 (no
-  // session while a token is required; skipped when needs_session is false).
+  // The checks before any route. Throw ApiError: 421 (Host), 403 (a request a proxy relayed while nobody decided
+  // about a sign-in token; a write without X-Xenithium-Console), 401 (no session while a token is required).
   void check_host(const http::Request &req) const;
+  void check_relayed(const http::Request &req) const;
   void check_write_header(const http::Request &req) const;
   void check_session(const http::Request &req) const;
+
+  // This machine's own browser or program: a loopback peer whose request no proxy relayed (a reverse proxy on this
+  // machine relays everyone from loopback). Only it may set the first token or change keys while none is required.
+  [[nodiscard]] static bool from_this_machine(const http::Request &req, const Peer &peer);
 
   [[nodiscard]] bool token_required() const;
   [[nodiscard]] bool signed_in(const http::Request &req) const;

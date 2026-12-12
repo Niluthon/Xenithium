@@ -107,11 +107,12 @@ bool prepare(const fs::path &source, const fs::path &t, Sandbox *s, std::string 
 }
 
 // One script of the copy, the stub folder first on PATH. `docker` is the stub's mode: "down", or
-// the rows `docker ps` prints.
+// the rows `docker ps` prints. The child inherits this process's environment: BUILD_DIR is emptied (test.sh then takes
+// the copy's build/), since scripts/test.sh exports it when it runs this test against another build tree.
 Run script(const Sandbox &s, const std::vector<std::string> &args, const std::string &docker) {
   const std::string host_path = std::getenv("PATH") ? std::getenv("PATH") : "/usr/bin:/bin";
   std::vector<std::pair<std::string, std::string>> env = {
-      {"PATH", s.stubs.string() + ":" + host_path}, {"HOME", s.home.string()}, {"XEN_STUB", "0"},
+      {"PATH", s.stubs.string() + ":" + host_path}, {"HOME", s.home.string()}, {"XEN_STUB", "0"}, {"BUILD_DIR", ""},
       // a port nothing listens on: the port check must pass for the container check to be reached
       {"XEN_PORT", "1"}, {"DOCKER_STUB", docker == "down" ? "down" : "up"}, {"DOCKER_STUB_ROWS", docker}};
   std::vector<std::string> argv = {"bash"};

@@ -80,6 +80,7 @@ std::optional<PresetSettings> Console::preset_settings(const std::string &model_
 void Console::handle(const http::Request &req, const Peer &peer, Response &res) {
   try {
     access.check_host(req);
+    access.check_relayed(req);
     if (!is_api_path(req.path)) {
       if ((req.method == "GET" || req.method == "HEAD") && serve_asset(req, res)) return;
       throw ApiError(status::kNotFound, "not_found", req.path + " is not a file of the console. Open / for the app.");

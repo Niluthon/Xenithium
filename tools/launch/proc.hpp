@@ -41,6 +41,9 @@ std::vector<ProcInfo> find_servers();
 // a server that stopped.
 [[nodiscard]] bool serving_command(const std::vector<std::string> &args);
 bool pid_alive(pid_t pid);
+// Whether the process runs as this process's effective user (/proc/PID belongs to that user). The console sends its
+// admin token to the server it adopts: a server another local account started is never adopted.
+[[nodiscard]] bool owned_by_this_user(pid_t pid);
 // Live processes whose /proc/PID/comm is exactly `comm` (the kernel cuts it to 15 chars: xenithium-probe, xenithium-serve).
 std::vector<pid_t> pids_named(const std::string &comm);
 // Seconds since the process started (/proc/PID/stat), -1 when unknown.

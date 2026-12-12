@@ -201,6 +201,14 @@ Other ways:
 Without a sign-in token and without `XEN_CONSOLE_AUTH=off`, the console refuses to listen beyond this machine and says
 why.
 
+**Behind a reverse proxy** (nginx, Caddy) on the same machine: every client the proxy lets in reaches the console from
+127.0.0.1, so "this machine only" no longer holds. Give the console a sign-in token (`XEN_CONSOLE_TOKEN`) before you
+put a proxy in front, and set `XEN_LOOPBACK_ADMIN=0` for the servers it launches (docs/server-env.md, "Who may call
+what"). A console without a token answers 403 to any request that carries a proxy's forwarding header
+(`X-Forwarded-For`, `Forwarded`, `X-Real-IP`, `Via`), and such a request never counts as "this machine" (setting the
+first token, changing keys); a proxy that adds none (nginx's bare `proxy_pass`) is not recognised, so the token is
+what protects it.
+
 ## Keys: who gets in
 
 Three different things let someone in, one for each direction. The **Keys** screen (side menu, Set up) shows them in

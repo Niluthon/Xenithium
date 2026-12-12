@@ -53,8 +53,9 @@ class MediaHook {
     int64_t base = 0;  // ids base.. base + count - 1
     int count = 0;
   };
-  // false + err: status 400 (an image the model cannot take) or 503 (no room now: retry).
-  virtual bool add_image(const util::Image &img, Tokens &out, int &status, std::string &err) = 0;
+  // false + err: status 400 (an image the model cannot take) or 503 (no room now: retry). host: the time the server
+  // spent fetching and decoding it (the model adds its own parts for the encode's log line and stats()).
+  virtual bool add_image(const util::Image &img, const util::ImageHostMs &host, Tokens &out, int &status, std::string &err) = 0;
   virtual int32_t image_token() const = 0;
   virtual int64_t max_pixels() const = 0;  // the cap a larger image is scaled down to
   // Video input. A video file's bytes -> one Tokens per temporal patch (two frames) and the text shown before
@@ -73,6 +74,13 @@ class MediaHook {
   virtual int32_t vision_end() const { return -1; }
   // The pad token shown at a virtual id (image or video): prompt logprobs, penalties.
   virtual int32_t pad_token(int64_t id) const { (void)id; return image_token(); }
+  // The image counters /metrics shows (xenithium:vision_*); nullopt = the hook keeps none (no series).
+  struct Stats {
+    uint64_t images = 0, hits = 0, encoded = 0, evicted = 0;  // images: every image and video frame added, hits too
+    double encode_ms = 0, build_ms = 0;  // the encoder's wall time; of it, building kernels for new image sizes
+    util::ImageHostMs host{};  // host time before the encoder, by part, over every image added
+  };
+  virtual std::optional<Stats> stats() const { return std::nullopt; }
 };
 
 // A card the model runs on, as GET /v1/models reports it (benchmarks record what they measured on).
@@ -163,10 +171,12 @@ struct Config {
   std::string settings_file;
   std::string preset;
   std::vector<std::string> inexact_settings;
-  // Who is an admin (the requests log, drain, naming a client): a loopback peer, or a request with
-  // `Authorization: Bearer admin_token` (empty = loopback peers only). The API keys file (XEN_API_KEYS_FILE; empty =
-  // no keys: every request is served as before).
+  // Who is an admin (the requests log, drain, naming a client): a request with `Authorization: Bearer TOKEN`, or a
+  // program of this machine (a loopback peer whose request no proxy relayed, no web page sent and whose Host is no
+  // DNS name: local_caller.hpp) while loopback_admin holds. admin_token empty = loopback callers only. The API keys
+  // file (XEN_API_KEYS_FILE; empty = no keys: every request is served as before).
   std::string admin_token;
+  bool loopback_admin = true;  // XEN_LOOPBACK_ADMIN: false = only the admin token makes an admin (a proxy on this machine)
   std::string api_keys_file;
   // What the start planned (/xenithium/v1/config): the memory plan by card (memory::by_card_json of the plan computed
   // before the load, as --plan prints it); null = none (the stub engine, a runtime without a plan).

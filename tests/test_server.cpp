@@ -511,6 +511,45 @@ void test_sampler_fast() {
 
 // ---------------------------------------------------------------- a fake model for BatchEngine
 
+// A one-shot rendezvous with the engine's loop thread. The model call that meets an armed hold blocks until the
+// test releases it; the loop takes its queued submits and cancels in one swap per iteration, so everything the
+// test queues while the loop is held arrives in the same iteration. A test orders "these prompts arrive together"
+// or "this cancel lands mid-call" by construction instead of by sleeps.
+class LoopHold {
+ public:
+  void arm() {
+    std::lock_guard<std::mutex> lk(mu_);
+    armed_ = true;
+    held_ = released_ = false;
+  }
+  // the loop thread, from inside a model call: blocks once while armed
+  void pass() {
+    std::unique_lock<std::mutex> lk(mu_);
+    if (!armed_) return;
+    armed_ = false;
+    held_ = true;
+    cv_.notify_all();
+    cv_.wait(lk, [&] { return released_; });
+  }
+  // the test thread: true once the loop is held; false after the timeout, with the hold disarmed so no later call
+  // blocks on a release that never comes
+  [[nodiscard]] bool wait_held(std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lk(mu_);
+    if (!cv_.wait_for(lk, timeout, [&] { return held_; })) armed_ = false;
+    return held_;
+  }
+  void release() {
+    std::lock_guard<std::mutex> lk(mu_);
+    released_ = true;
+    cv_.notify_all();
+  }
+
+ private:
+  std::mutex mu_;
+  std::condition_variable cv_;
+  bool armed_ = false, held_ = false, released_ = false;
+};
+
 // Every slot holds the tokens it was fed; the pick of a row is a hash of the slot's whole history,
 // so any mix-up of slots, positions or fed tokens changes the output. Logits put 8 on the pick.
 class FakeModel final : public core::StepModel {
@@ -754,7 +793,8 @@ class FakeModel final : public core::StepModel {
   }
   std::vector<int> held_pages_;
   void prefill(int s, const int32_t *t, int n, int32_t next) override {
-    if (!begun_.at(static_cast<size_t>(s)) || n < 1 || n > chunk_ || (pend_ && pend_slot_ != s)) ++errors;
+    if (!begun_.at(static_cast<size_t>(s)) || n < 1 || n > chunk_ || (pend_ && pend_slot_ != s) || in_pend_) ++errors;
+    encode_inside(t, n, next);
     auto &h = hist_[static_cast<size_t>(s)];
     check_resume(s, t[0]);
     for (int j = 0; j < n; ++j) {
@@ -793,9 +833,10 @@ class FakeModel final : public core::StepModel {
   // Split prefill calls: split_layers > 0 enables them; the call commits (as prefill) when
   // its last layer ran. A step on the pending slot or another prefill while one is pending is an error.
   int split_layers = 0, split_begins = 0, split_parts = 0, split_aborts = 0, steps_between_parts = 0;
+  LoopHold part_hold;  // passed at the start of a part that does not end its call
   int prefill_layers() const override { return split_layers; }
   void prefill_begin(int s, const int32_t *t, int n, int32_t next) override {
-    if (pend_ || split_layers <= 0) ++errors;
+    if (pend_ || split_layers <= 0 || in_pend_) ++errors;
     pend_ = true;
     pend_slot_ = s;
     pend_tok_.assign(t, t + n);
@@ -805,6 +846,7 @@ class FakeModel final : public core::StepModel {
     ++split_begins;
   }
   bool prefill_advance(int layers) override {
+    if (pend_done_ + layers < split_layers) part_hold.pass();
     if (!pend_ || layers < 1) ++errors;
     ++split_parts;
     if (split_parts > 1) steps_between_parts += steps - pend_steps_;
@@ -861,7 +903,7 @@ class FakeModel final : public core::StepModel {
     return merge_max > 1 && t && s >= 0 && s < static_cast<int>(hist_.size()) && n >= merge_min && n <= merge_seg_max;
   }
   void prefill_begin_many(const std::vector<PrefillSeg> &segs) override {
-    if (pend_ || split_layers <= 0 || segs.size() < 2 || static_cast<int>(segs.size()) > merge_max) ++errors;
+    if (pend_ || split_layers <= 0 || segs.size() < 2 || static_cast<int>(segs.size()) > merge_max || in_pend_) ++errors;
     int total = 0;
     std::set<int> u;
     merge_log.emplace_back();
@@ -894,6 +936,64 @@ class FakeModel final : public core::StepModel {
   int pend_slot_ = -1, pend_done_ = 0, pend_steps_ = 0;
   int32_t pend_next_ = -1;
   std::vector<int32_t> pend_tok_;
+  // Prompt input work (StepModel::prefill_inputs_*): with img_units > 0 an id >= the vocabulary names a fake image of
+  // img_units units, img_unit_us each. An image is encoded ahead (begin, then advance until done), or else inside the
+  // first prefill call that names it (inline_encodes). A prefill call or a second begin while work is pending is an
+  // error; steps_between_inputs counts the decode steps between one job's parts.
+  int img_units = 0, img_unit_us = 0;
+  int inputs_begins = 0, inputs_parts = 0, inputs_aborts = 0, inline_encodes = 0, steps_between_inputs = 0;
+  std::set<int32_t> encoded_;
+  std::vector<int32_t> in_todo_;
+  bool in_pend_ = false;
+  int in_left_ = 0, in_job_parts_ = 0, in_steps_ = 0;
+  bool prefill_inputs_begin(int s, const int32_t *t, int n) override {
+    if (img_units <= 0) return false;
+    if (in_pend_ || pend_ || s < 0 || s >= slots()) ++errors;
+    in_todo_.clear();
+    for (int j = 0; j < n; ++j)
+      if (t[j] >= vocab_ && !encoded_.count(t[j]) && std::find(in_todo_.begin(), in_todo_.end(), t[j]) == in_todo_.end()) in_todo_.push_back(t[j]);
+    if (in_todo_.empty()) return false;
+    in_pend_ = true;
+    in_left_ = img_units * static_cast<int>(in_todo_.size());
+    in_job_parts_ = 0;
+    ++inputs_begins;
+    return true;
+  }
+  bool prefill_inputs_advance(double budget_ms) override {
+    if (!in_pend_) {
+      ++errors;
+      return true;
+    }
+    if (in_job_parts_++ > 0) steps_between_inputs += steps - in_steps_;
+    in_steps_ = steps;
+    ++inputs_parts;
+    const int fit = img_unit_us > 0 ? static_cast<int>(budget_ms * 1000 / img_unit_us) : in_left_;
+    const int units = budget_ms <= 0 ? in_left_ : std::clamp(fit, 1, in_left_);
+    if (img_unit_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(img_unit_us * units));
+    in_left_ -= units;
+    if (in_left_ > 0) return false;
+    encoded_.insert(in_todo_.begin(), in_todo_.end());
+    in_todo_.clear();
+    in_pend_ = false;
+    return true;
+  }
+  void prefill_inputs_abort() override {
+    if (!in_pend_) ++errors;
+    in_pend_ = false;
+    in_todo_.clear();
+    ++inputs_aborts;
+  }
+  // a prefill call naming an image not encoded yet encodes it itself (what a model without the work ahead does)
+  void encode_inside(const int32_t *t, int n, int32_t next) {
+    if (img_units <= 0) return;
+    for (int j = 0; j <= n; ++j) {
+      const int32_t id = j < n ? t[j] : next;
+      if (id >= vocab_ && encoded_.insert(id).second) {
+        ++inline_encodes;
+        if (img_unit_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(img_unit_us * img_units));
+      }
+    }
+  }
   int32_t prefill_pick() override { return pf_pick_; }
   void prefill_logits(std::vector<float> &row) override {
     ++logits_calls;
@@ -953,6 +1053,7 @@ class FakeModel final : public core::StepModel {
     return true;
   }
   void step(const std::vector<int> &slots, const int32_t *t) override {
+    step_hold.pass();
     std::set<int> u(slots.begin(), slots.end());
     if (slots.empty() || slots.size() > 4 || u.size() != slots.size() || (pend_ && u.count(pend_slot_))) ++errors;
     for (const auto &mb : many_) errors += u.count(mb.slot) > 0;  // a step on a member of the pending call
@@ -1108,6 +1209,7 @@ class FakeModel final : public core::StepModel {
     return uneq && verify_us > 0 ? verify_us + static_cast<double>(verify_us_row) * rows + (drafting ? 0 : -1) + 0 * n : 0;
   }
   void verify(const std::vector<SpecSeg> &segs) override {
+    step_hold.pass();
     many_pick_.clear();  // the head is the step's now
     const int sr = segs.empty() ? 0 : segs[0].rows;
     int rows = 0, one = 0;
@@ -1227,6 +1329,7 @@ class FakeModel final : public core::StepModel {
   std::function<void()> on_accept, on_first_drafts;
   int errors = 0, steps = 0, prefills = 0, max_batch = 0;
   int pf_us_fixed = 0, pf_us_row = 0, step_us = 0;  // simulated time per prefill call / row / step
+  LoopHold step_hold;  // passed at the start of a decode step or verify
   std::atomic<int> pf_us_once{0};  // added to the next prefill call only (a first use)
   struct PfCall {
     int slot, n, steps_before;
@@ -1861,7 +1964,11 @@ void test_prefill_merge() {
       e.submit(1, prompt_of(0, 6), p);
       for (int i = 0; i < 2000 && fm.steps < 3; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
       p.max_tokens = 10;
+      // the three prompts are queued while a decode step is held, so the loop takes all three in one iteration
+      fm.step_hold.arm();
+      const bool held = fm.step_hold.wait_held(std::chrono::seconds(10));
       for (int i = 0; i < 3; ++i) e.submit(static_cast<uint64_t>(i + 2), prompt_of(30 + i, 60 + 20 * i), p);
+      fm.step_hold.release();
       for (int i = 0; i < 5000 && fm.merge_calls < 1; ++i) std::this_thread::sleep_for(std::chrono::microseconds(200));
       std::this_thread::sleep_for(std::chrono::milliseconds(6));  // a few parts in
       e.cancel(3);
@@ -1872,7 +1979,7 @@ void test_prefill_merge() {
       e.cancel(1);
       e.stop();
       const bool same = c.toks[2] == solo_of(30, 60, 10, depth) && c.toks[4] == solo_of(32, 100, 10, depth);
-      expect(fm.errors == 0 && fm.merge_stale == 0 && fm.merge_calls == 1 && fm.merge_members == 3 && fm.steps_between_parts > 0,
+      expect(held && fm.errors == 0 && fm.merge_stale == 0 && fm.merge_calls == 1 && fm.merge_members == 3 && fm.steps_between_parts > 0,
              tag + ": three prompts beside a decoding request share one call in parts (" + std::to_string(fm.steps_between_parts) + " decode steps between its parts, " +
                  std::to_string(fm.errors) + " errors)");
       expect(fm.merge_rushed == 1 && fm.split_aborts == 0 && same,
@@ -3083,7 +3190,7 @@ void test_prepare(const std::string &tokdir) {
       big_status[k] = xenithium::http::request("POST", r.base + "/v1/completions", big_body, 60).status;
       big_ms[k] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
     });
-    std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<int>(tok_ms / 4) + 30));  // the body is in, preparation under way
+    std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<int>(tok_ms / 4)));  // the body is in, preparation under way
     const auto a = std::chrono::steady_clock::now();
     const int hs = xenithium::http::request("GET", r.base + "/health", "", 60).status;
     health_ms[k] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
@@ -3114,7 +3221,9 @@ void test_prepare(const std::string &tokdir) {
   std::printf("server: a %zu-token prompt (%.1f MB) tokenizes in %.0f ms; /health during its preparation %.1f ms with prepare threads, %.1f ms on the loop thread\n",
               ntok, big.size() / 1048576.0, tok_ms, health_ms[1], health_ms[0]);
   expect(big_status[0] == 400 && big_status[1] == 400, "server: the multi-MB prompt is prepared and refused (over max_model_len) in both modes");
-  expect(health_ms[1] < 50 && health_ms[1] < tok_ms / 4 && health_ms[0] > tok_ms / 3,
+  // relative, so a slow or loaded host does not fail it: the loop-thread probe waits out the rest of the
+  // tokenization (a tenth of its time is the floor that shows it stalled at all); the prepare-thread one does not
+  expect(health_ms[1] < 50 && health_ms[1] * 4 < health_ms[0] && health_ms[0] > tok_ms / 10,
          "server: /health is not stalled by a slow preparation with prepare threads (" + std::to_string(health_ms[1]) + " ms vs " + std::to_string(health_ms[0]) +
              " ms on the loop thread)");
 }
@@ -3344,16 +3453,24 @@ struct FakeMedia final : xenithium::server::MediaHook {
   int32_t pad = -1;
   int64_t next = 300000;
   std::vector<std::pair<int, int>> sizes;  // (w, h) of the decoded images, in order
-  bool add_image(const xenithium::util::Image &img, Tokens &out, int &status, std::string &err) override {
+  std::vector<xenithium::util::ImageHostMs> host;  // the server's fetch / decode times, in order
+  bool add_image(const xenithium::util::Image &img, const xenithium::util::ImageHostMs &h, Tokens &out, int &status, std::string &err) override {
     if (img.w > 4000) {
       status = 400, err = "too big";
       return false;
     }
     sizes.push_back({img.w, img.h});
+    host.push_back(h);
     out.base = next, out.count = 5 + static_cast<int>(sizes.size());  // 6, 7...
     out.lease = std::make_shared<int>(0);
     next += 1000;
     return true;
+  }
+  // the counters /metrics shows: every image counted, its host parts summed
+  std::optional<Stats> stats() const override {
+    Stats s{.images = sizes.size(), .hits = 1, .encoded = sizes.size() - 1, .evicted = 0, .encode_ms = 1500, .build_ms = 250};
+    for (const auto &h : host) s.host += h;
+    return s;
   }
   int32_t image_token() const override { return pad; }
   int64_t max_pixels() const override { return 1 << 20; }
@@ -3488,6 +3605,21 @@ void test_images(const std::string &tokdir) {
   }
   expect(ok && found == 2, "server: two image parts (image_url object, input_image string) -> each image's ids between its vision markers, in order (" +
                                std::to_string(st) + ", " + std::to_string(found) + " found, " + std::to_string(media.sizes.size()) + " decoded)");
+  {  // the server times each image's fetch and decode for the hook; /metrics shows the hook's image counters
+    const bool timed = media.host.size() == 2 && media.host[0].fetch_ms > 0 && media.host[0].decode_ms > 0 && media.host[0].resize_ms == 0;
+    const auto m = xenithium::http::request("GET", r.base + "/metrics", "", 10);
+    auto line = [&](const std::string &series) {  // the series' value, -1 when absent
+      const size_t at = m.body.find("\n" + series);
+      if (at == std::string::npos) return -1.0;
+      const size_t sp = m.body.find("} ", at);
+      return sp == std::string::npos ? -1.0 : std::strtod(m.body.c_str() + sp + 2, nullptr);
+    };
+    const double images = line("xenithium:vision_images_total"), enc_s = line("xenithium:vision_encode_seconds_total"),
+                 build_s = line("xenithium:vision_build_seconds_total"), decode_s = line("xenithium:vision_host_seconds_total{model_name=\"test-model\",part=\"decode\"");
+    expect(timed && images == 2 && enc_s == 1.5 && build_s == 0.25 && decode_s > 0 && line("xenithium:vision_cache_hits_total") == 1,
+           "server: images get their fetch / decode ms; /metrics has the xenithium:vision_* counters (" + std::to_string(images) + " images, " +
+               std::to_string(enc_s) + " s encode, decode " + std::to_string(decode_s) + " s)");
+  }
   int s1 = 0, s2 = 0, s3 = 0, s4 = 0;
   post(r.base + "/v1/chat/completions", body("{\"type\":\"image_url\",\"image_url\":{\"url\":\"file:///tmp/a.png\"}}"), &s1);
   post(r.base + "/v1/chat/completions", body("{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,AAAA\"}}"), &s2);
@@ -4356,6 +4488,7 @@ void test_server(const std::string &tokdir) {
     expect(res.status == 200 && res.body.find("vllm:generation_tokens_total") != std::string::npos &&
                res.body.find("vllm:time_to_first_token_seconds_bucket") != std::string::npos,
            "server: /metrics carries the vllm:* counters and histograms");
+    expect(res.body.find("xenithium:vision_") == std::string::npos, "server: /metrics without image input has no xenithium:vision_* series");
   }
   r.srv->stop();
   r.th.join();
@@ -5113,10 +5246,12 @@ void test_prefix_cache() {
     lp.max_tokens = 100000;
     fm.step_us = 300;
     e.submit(9, prompt_of(9, 30), lp);  // decodes beside: the next prompt runs in parts
-    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    for (int k = 0; k < 2000 && fm.steps < 1; ++k) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    fm.part_hold.arm();  // the cancel is queued while a part of request 1's call runs: it lands mid-call
     e.submit(1, pr, p);
-    for (int k = 0; k < 400 && fm.split_parts < 2; ++k) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const bool held = fm.part_hold.wait_held(std::chrono::seconds(10));
     e.cancel(1);
+    fm.part_hold.release();
     c.wait(1);
     e.submit(2, pr, p);
     for (int k = 0; k < 2000; ++k) {
@@ -5129,7 +5264,7 @@ void test_prefix_cache() {
     e.cancel(9);
     c.wait(3);
     e.stop();
-    expect(fm.split_aborts >= 1 && c.fin[1] == core::Finish::cancelled && c.toks[2] == ref && fm.errors == 0 && fm.resumes == 0,
+    expect(held && fm.split_aborts == 1 && c.fin[1] == core::Finish::cancelled && c.toks[2] == ref && fm.errors == 0 && fm.resumes == 0,
            "prefix cache: a request cancelled inside a split call (" + std::to_string(fm.split_aborts) +
                " aborts) leaves no live state to resume; the same prompt again gives the uncancelled output");
   }
@@ -5531,8 +5666,10 @@ RawReply raw_call(int port, const std::string &method, const std::string &target
   RawReply r;
   const int fd = raw_connect_to(addr, port);
   if (fd < 0) return r;
-  raw_send(fd, method + " " + target + " HTTP/1.1\r\nHost: x\r\nConnection: close\r\n" + headers + "Content-Length: " + std::to_string(body.size()) +
-                   "\r\n\r\n" + body);
+  // A test that names its own Host sends that one instead of this machine's address.
+  const bool own_host = headers.starts_with("Host:") || headers.find("\r\nHost:") != std::string::npos;
+  raw_send(fd, method + " " + target + " HTTP/1.1\r\n" + (own_host ? "" : "Host: 127.0.0.1\r\n") + "Connection: close\r\n" + headers +
+                   "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body);
   const std::string all = raw_read_all(fd);
   ::close(fd);
   const size_t sep = all.find("\r\n\r\n");
@@ -5597,7 +5734,7 @@ SseRead read_sse(int fd, int ms) {
 
 int open_events(int port, const std::string &query, const std::string &headers = {}, uint32_t addr = INADDR_LOOPBACK) {
   const int fd = raw_connect_to(addr, port);
-  if (fd >= 0) raw_send(fd, "GET /xenithium/v1/events" + query + " HTTP/1.1\r\nHost: x\r\n" + headers + "\r\n");
+  if (fd >= 0) raw_send(fd, "GET /xenithium/v1/events" + query + " HTTP/1.1\r\nHost: 127.0.0.1\r\n" + headers + "\r\n");
   return fd;
 }
 
@@ -5897,6 +6034,49 @@ void test_events_stream(const std::string &tokdir) {
   expect(kept_ticks >= 2, "console: an events stream asked with Connection: close keeps ticking (" + std::to_string(kept_ticks) + " ticks in 0.9 s)");
 }
 
+// Who is an admin on a loopback connection: a program of this machine, not whatever a loopback peer relays. A proxy's
+// forwarding header, a web page's Origin or a Host that is a DNS name takes the loopback right away; the admin token
+// still works; XEN_LOOPBACK_ADMIN=0 leaves the token as the only way.
+void test_loopback_admin(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  const std::string token = "Authorization: Bearer admin-secret\r\n";
+  {
+    core::StubEngine stub(console_stub(tok, 1, 2));  // one engine per server: a stopped server stops its engine
+    Running r;
+    start_server(r, stub, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [](xenithium::server::Config &cfg) { cfg.admin_token = "admin-secret"; });
+    const int port = r.srv->port();
+    const auto log_status = [&](const std::string &headers) { return raw_call(port, "GET", "/xenithium/v1/requests", headers).status; };
+    expect(log_status({}) == 200 && log_status("Host: localhost:8000\r\n") == 200 && log_status("Host: [::1]:8000\r\n") == 200,
+           "loopback admin: a local program by address or localhost is an admin");
+    const RawReply proxied = raw_call(port, "GET", "/xenithium/v1/requests", "X-Forwarded-For: 192.168.0.7\r\n");
+    expect(proxied.status == 401 && proxied.body.find("x-forwarded-for") != std::string::npos,
+           "loopback admin: a request a proxy relayed is not (401 naming the header: " + std::to_string(proxied.status) + ")");
+    expect(log_status("Forwarded: for=192.168.0.7\r\n") == 401 && log_status("Via: 1.1 proxy\r\n") == 401 && log_status("X-Real-IP: 192.168.0.7\r\n") == 401,
+           "loopback admin: Forwarded, Via and X-Real-IP mark a proxy too");
+    const RawReply page = raw_call(port, "POST", "/xenithium/v1/drain", "Origin: https://example.com\r\n", "{}");
+    expect(page.status == 401 && page.body.find("Origin") != std::string::npos, "loopback admin: a web page (Origin) cannot drain (" + std::to_string(page.status) + ")");
+    expect(log_status("Host: rebound.example:8000\r\n") == 401, "loopback admin: a Host that is a DNS name (a rebinding page) is not an admin");
+    expect(log_status("Origin: https://example.com\r\n" + token) == 200 && log_status("X-Forwarded-For: 192.168.0.7\r\n" + token) == 200,
+           "loopback admin: the admin token works through a proxy and from a page");
+  }
+  {
+    core::StubEngine stub(console_stub(tok, 1, 2));
+    Running r;
+    start_server(r, stub, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [](xenithium::server::Config &cfg) {
+      cfg.admin_token = "admin-secret";
+      cfg.loopback_admin = false;
+    });
+    const int port = r.srv->port();
+    const RawReply plain = raw_call(port, "GET", "/xenithium/v1/requests");
+    expect(plain.status == 401 && plain.body.find("XEN_LOOPBACK_ADMIN") != std::string::npos &&
+               raw_call(port, "GET", "/xenithium/v1/requests", token).status == 200 && raw_call(port, "POST", "/xenithium/v1/drain", {}, "{}").status == 401,
+           "loopback admin: off, a local program needs the token too (" + std::to_string(plain.status) + ")");
+  }
+}
+
 // The drain endpoint: 202 with the deadline, new generation requests 503 + Retry-After, the running one finishes, a
 // second call keeps the deadline, the events stream says draining and then idle; bad bodies 400.
 void test_drain(const std::string &tokdir) {
@@ -6078,6 +6258,108 @@ void test_trace(const std::string &tokdir) {
          "trace: a level string and a non-object get 400; unknown fields are ignored; a body without streaming carries no trace");
 }
 
+// A prompt naming images (ids >= the vocabulary) has them encoded before its prefill calls
+// (StepModel::prefill_inputs_*): in parts between decode steps while another request decodes, whole when nothing does,
+// dropped on a cancel; outputs as the same prompt alone on a model without the work ahead.
+void test_prefill_inputs() {
+  constexpr int32_t kImageA = kVocab + 1, kImageB = kVocab + 2, kImageC = kVocab + 3;
+  auto with_images = [](int i, int32_t first, int32_t second) {
+    std::vector<int32_t> p = prompt_of(i, 20);
+    p.insert(p.end(), 8, first);
+    const auto mid = prompt_of(i + 1, 10);
+    p.insert(p.end(), mid.begin(), mid.end());
+    p.insert(p.end(), 8, second);
+    p.push_back(5);
+    return p;
+  };
+  const auto img_p = with_images(30, kImageA, kImageB), img_q = with_images(40, kImageC, kImageC);
+  core::SamplingParams p;
+  p.temperature = 0;
+  p.max_tokens = 10;
+  core::SamplingParams dp = p;
+  dp.max_tokens = 1 << 20;
+  auto solo_of = [&](const std::vector<int32_t> &prompt) {
+    FakeModel fm(1, 8192, 256, kVocab);  // no work ahead: the call encodes its images itself
+    core::BatchConfig bc;
+    bc.log_interval_s = 0;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    e.submit(1, prompt, p);
+    c.wait(1);
+    e.stop();
+    return c.toks[1];
+  };
+  const auto solo_p = solo_of(img_p), solo_q = solo_of(img_q);
+  auto first_token = [](Collect &c, uint64_t id) {
+    while (true) {
+      {
+        std::lock_guard<std::mutex> lk(c.mu);
+        if (!c.toks[id].empty()) return;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  };
+  {  // beside a decoding request: parts of about prefill_part_ms, decode steps between them
+    FakeModel fm(4, 8192, 256, kVocab);
+    fm.img_units = 10, fm.img_unit_us = 3000;  // 30 ms per image: parts of 3 units at a 10 ms budget
+    fm.step_us = 2000;
+    core::BatchConfig bc;
+    bc.log_interval_s = 0;
+    bc.prefill_part_ms = 10;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    e.submit(1, prompt_of(8, 5), dp);
+    first_token(c, 1);
+    e.submit(2, img_p, p);
+    c.wait(1);
+    const int begins = fm.inputs_begins;
+    e.submit(3, img_p, p);  // the same images again: encoded already, nothing ahead
+    c.wait(2);
+    // a cancel while the work is in parts
+    e.submit(4, with_images(50, kVocab + 9, kVocab + 10), p);
+    while (fm.inputs_begins == begins) std::this_thread::sleep_for(std::chrono::microseconds(100));
+    e.cancel(4);
+    c.wait(3);
+    e.cancel(1);
+    c.wait(4);
+    e.stop();
+    std::printf("  inputs ahead: %d jobs, %d parts, %d decode steps between parts, %d aborts, %d encoded inside a call\n", fm.inputs_begins, fm.inputs_parts,
+                fm.steps_between_inputs, fm.inputs_aborts, fm.inline_encodes);
+    expect(begins == 1 && fm.inputs_parts > 2 && fm.steps_between_inputs > 0,
+           "batch engine: while a request decodes, a prompt's images are encoded in parts with decode steps between them");
+    expect(fm.inputs_begins == 2 && fm.inline_encodes == 0, "batch engine: images already encoded need no work ahead; no call encodes inside");
+    expect(c.toks[2] == solo_p && c.toks[3] == solo_p, "batch engine: a prompt whose images were encoded ahead == the prompt alone");
+    expect(fm.inputs_aborts == 1 && c.fin.count(4) == 1, "batch engine: a cancel while its images are encoded drops the work");
+    expect(fm.errors == 0, "batch engine: no prefill call while a prompt's images are encoded");
+  }
+  {  // nothing decoding: the work runs whole before the call; the call's time (the cost fit's sample) leaves it out
+    FakeModel fm(2, 8192, 256, kVocab);
+    fm.img_units = 10, fm.img_unit_us = 20000;  // 200 ms per image, a call ~1 ms
+    fm.pf_us_fixed = 1000;
+    core::BatchConfig bc;
+    bc.log_interval_s = 0;
+    bc.prefill_part_ms = 10;
+    bc.prefix_cache = false;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    e.submit(1, img_p, p);
+    c.wait(1);
+    e.submit(2, img_q, p);  // a second image prompt: the fit takes its sample (it skips one far off its prediction)
+    c.wait(2);
+    e.stop();
+    const auto [a, b] = e.pf_fit();
+    const double predicted_ms = a + b * static_cast<double>(img_q.size());
+    std::printf("  inputs whole: %d jobs, %d parts; the fit predicts %.1f ms for a %zu-row call\n", fm.inputs_begins, fm.inputs_parts, predicted_ms, img_q.size());
+    expect(fm.inputs_begins == 2 && fm.inputs_parts == 2 && fm.inline_encodes == 0, "batch engine: with nothing decoding a prompt's images are encoded in one part");
+    expect(c.toks[1] == solo_p && c.toks[2] == solo_q, "batch engine: images encoded whole ahead == the prompt alone");
+    expect(predicted_ms < 100, "batch engine: the prefill cost fit leaves the images' encode out");
+    expect(fm.errors == 0, "batch engine: no slot misuse with images encoded ahead");
+  }
+}
+
 int main() {
   const std::string dir = write_tokenizer_dir();
   test_env_flags();
@@ -6095,6 +6377,7 @@ int main() {
   test_prefix_cache();
   test_prefix_policy();
   test_prefill_fit();
+  test_prefill_inputs();
   test_warm_up();
   test_constraint(dir);
   test_server(dir);
@@ -6113,6 +6396,7 @@ int main() {
   test_requests_log(dir);
   test_events_stream(dir);
   test_drain(dir);
+  test_loopback_admin(dir);
   test_api_keys(dir);
   test_trace(dir);
   test_sse_keepalive(dir);

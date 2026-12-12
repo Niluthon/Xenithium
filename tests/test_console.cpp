@@ -23,6 +23,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -397,6 +398,36 @@ std::string read_text_file(const fs::path &p) {
   return {std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
 }
 
+// A reverse proxy on this machine relays every client from loopback. A relayed request is not "this machine": it may
+// not set the first sign-in token. While nobody decided about a token it is refused outright (403 naming the fix);
+// a decided console (a token, or sign-in turned off on purpose) takes it like any other.
+void test_access_relayed() {
+  const fs::path dir = scratch_dir("access-relayed");
+  std::string err;
+  const Bind local = *parse_bind("127.0.0.1:8800", err);
+  const Peer here{.address = "127.0.0.1", .loopback = true};
+  const Peer far{.address = "192.0.2.7", .loopback = false};
+  const http::Request direct = request("PUT", "/api/access");
+  const http::Request relayed = request("PUT", "/api/access", {{.name = "x-forwarded-for", .value = "192.0.2.7"}});
+  expect(AccessControl::from_this_machine(direct, here) && !AccessControl::from_this_machine(relayed, here) && !AccessControl::from_this_machine(direct, far),
+         "access relayed: this machine = a loopback peer whose request no proxy relayed");
+
+  ConsoleStore store((dir / "console.json").string());
+  AccessControl undecided(local, {}, store);
+  const std::optional<ApiError> refused = error_of([&] { undecided.check_relayed(request("GET", "/", {{.name = "via", .value = "1.1 nginx"}})); });
+  expect(refused && refused->http_status() == status::kForbidden && refused->code() == "relayed" && std::string(refused->what()).find("XEN_CONSOLE_TOKEN") != std::string::npos,
+         "access relayed: no token decided, a relayed request gets 403 naming XEN_CONSOLE_TOKEN");
+  expect(!error_of([&] { undecided.check_relayed(direct); }), "access relayed: a direct request from this machine passes");
+  std::optional<std::string> cookie;
+  const std::optional<ApiError> first = error_of([&] { (void)undecided.change(jobj({{"auth", jstr("token")}, {"token", jstr("a-long-enough-token-1")}}), relayed, here, cookie); });
+  expect(first && first->http_status() == status::kForbidden && !undecided.token_required(), "access relayed: a relayed request cannot set the first token");
+
+  AccessControl open(local, {.token = std::nullopt, .auth = "off", .hosts = {}}, store);
+  AccessControl with_token(local, {.token = "an-environment-token-42", .auth = std::nullopt, .hosts = {}}, store);
+  expect(!error_of([&] { open.check_relayed(relayed); }) && !error_of([&] { with_token.check_relayed(relayed); }),
+         "access relayed: a console with sign-in decided (off on purpose, or a token) takes relayed requests");
+}
+
 // console.env (--console-env): the sign-in lines are read from the file, a change on the screen goes back into it with
 // every other line kept, and only a value exported in the environment locks the screen.
 void test_access_file() {
@@ -455,6 +486,37 @@ void test_access_file() {
   write_file(dir / "bad-auth.env", "XEN_CONSOLE_AUTH=no\n");
   AccessControl bad(local, {}, store, (dir / "bad-auth.env").string());
   expect(bad.refusal() && bad.refusal()->find("XEN_CONSOLE_AUTH=no") != std::string::npos, "access file: XEN_CONSOLE_AUTH takes only off there too");
+}
+
+// config/console.example.env is what scripts/console.sh's first start copies into config/console.env, writing a new
+// random token into XEN_CONSOLE_TOKEN. Neither the shipped lines nor the made file may start a console that anyone on
+// the network can use without that token.
+void test_shipped_console_env() {
+  const fs::path dir = scratch_dir("shipped-env");
+  const std::string shipped = read_text_file(fs::path(XEN_SOURCE_DIR) / "config/console.example.env");
+  constexpr std::string_view kAddrKey = "XEN_CONSOLE_ADDR=", kTokenKey = "XEN_CONSOLE_TOKEN=";
+  std::string addr, made;
+  bool token_line = false;
+  for (size_t at = 0; at < shipped.size();) {
+    const size_t eol = std::min(shipped.find('\n', at), shipped.size());
+    std::string line = shipped.substr(at, eol - at);
+    if (line.starts_with(kAddrKey)) addr = line.substr(kAddrKey.size());
+    if (line.starts_with(kTokenKey)) line = std::string(kTokenKey) + "a-made-token-0123456789", token_line = true;  // as make_config does
+    made += line + "\n";
+    at = eol + 1;
+  }
+  std::string err;
+  const std::optional<Bind> bind = parse_bind(addr, err);
+  expect(bind && token_line, "shipped console.env: an address the console takes (" + addr + ") and a token line for the first start");
+  if (!bind) return;
+  write_file(dir / "shipped.env", shipped);
+  write_file(dir / "made.env", made);
+  ConsoleStore store((dir / "console.json").string());
+  AccessControl as_shipped(*bind, {}, store, (dir / "shipped.env").string());
+  expect(bind->loopback || as_shipped.refusal().has_value() || as_shipped.token_required(),
+         "shipped console.env: its lines alone never open the console beyond this machine without a token");
+  AccessControl first_start(*bind, {}, store, (dir / "made.env").string());
+  expect(!first_start.refusal() && first_start.token_required(), "shipped console.env: the file the first start makes requires its token");
 }
 
 void test_assets_and_machine() {
@@ -855,7 +917,9 @@ int main(int argc, char **argv) {
 
   test_router();
   test_access();
+  test_access_relayed();
   test_access_file();
+  test_shipped_console_env();
   test_assets_and_machine();
   test_hub_and_history();
   test_request_lines();

@@ -378,7 +378,8 @@ void test_hc_rows(xenithium::Device &dev, const k::HcShape &s, int m, unsigned s
   // 9: hc_mixer_rows_part over every row in one part (hc_mixer_rows runs passes of kHcRowsPass rows)
   auto path = [&](int mode) {
     k::HcState st = fresh();
-    if (mode >= 6) {
+    const bool by_owner = mode >= 6 && mode <= 8;  // hc_mixer_at takes a step's rows only (kPairRows): never mode 9's
+    if (by_owner) {
       // The four cards' ranges on this one state: every range runs a launch before any runs the next (a range's down
       // GEMM writes its whole row shape, past its last row), each on a copy of the indices, which flip once.
       auto each_owner = [&](auto &&launch) {
