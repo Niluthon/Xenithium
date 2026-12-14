@@ -22,6 +22,7 @@ class Device;
 std::vector<double> plain_read_ms(xenithium::Device &dev, size_t bytes, int iters);
 // tune.cpp: the launch-shape sweep of one card (synthetic weights, no checkpoint); its own flags.
 int cmd_tune(int argc, char **argv);
+int cmd_tp1_gu(int argc, char **argv);  // matched-prefix gate/up split-K screen (tp1_gu.cpp)
 
 // ---- flags (flags.cpp) ---------------------------------------------------------------------------------------------
 // model35: --dflash DIR = the DFlash 2 drafter for --spec / --seq-depths (instead of the MTP layer),

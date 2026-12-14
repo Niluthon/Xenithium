@@ -1790,6 +1790,10 @@ int cmd_store(const Options &o) {
 
 
 int main(int argc, char **argv) {
+  if (argc >= 2 && std::string(argv[1]) == "tp1-gu") {
+    try { return cmd_tp1_gu(argc - 2, argv + 2); }
+    catch (const std::exception &e) { std::fprintf(stderr, "tp1-gu: %s\n", e.what()); return 1; }
+  }
   if (argc >= 2 && std::string(argv[1]) == "rank") {  // a hot-expert ranking for a MoE checkpoint (rank.cpp)
     try {
       return cmd_rank(argc - 2, argv + 2);
