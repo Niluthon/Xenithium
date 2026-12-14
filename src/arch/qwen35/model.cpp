@@ -1951,8 +1951,8 @@ struct Model::Graphs {
     std::vector<Exec> exec;  // [card]
     int end_mix = 0, end_mlp = 0, end_moe = 0;
   };
-  std::map<std::array<int64_t, 13>, Entry> map;  // see run_graph's key
-  std::map<std::array<int64_t, 13>, uint64_t> used;  // LRU stamps
+  std::map<std::array<int64_t, 14>, Entry> map;  // see run_graph's key
+  std::map<std::array<int64_t, 14>, uint64_t> used;  // LRU stamps
   uint64_t tick = 0;
   int evicted = 0;
   double record_ms = 0;
@@ -2004,10 +2004,11 @@ void Model::run_graph(int rows, int seg_rows, int pb) {
   // the GDN replay bound as the core's template classes (a larger bound is exact): 1, 4, 8, 16, at most rows_max_
   const int acc_true = gdn_accept_max_;
   const int acc = cfg_.flint ? acc_true : std::min(rows_max_, acc_true <= 1 ? 1 : acc_true <= 4 ? 4 : acc_true <= 8 ? 8 : 16 > acc_true ? 16 : acc_true);
-  const std::array<int64_t, 13> key =
-      fl ? std::array<int64_t, 13>{rows, seg_rows, mix_parity_, mlp_p, moe_p}
-         : std::array<int64_t, 13>{rows, seg_rows, mix_parity_, mlp_p, moe_p, tree_attn_, tree_gdn_, qsa_step_sparse_,
-                                   static_cast<int64_t>(qsa_stage_rows_), static_cast<int64_t>(qsa_dense_rows_), acc, gdn_commit_, bound};
+  // Changing the gate/up split in a probe must not replay a graph recorded at another split.
+  const std::array<int64_t, 14> key =
+      fl ? std::array<int64_t, 14>{rows, seg_rows, mix_parity_, mlp_p, moe_p}
+         : std::array<int64_t, 14>{rows, seg_rows, mix_parity_, mlp_p, moe_p, tree_attn_, tree_gdn_, qsa_step_sparse_,
+                                   static_cast<int64_t>(qsa_stage_rows_), static_cast<int64_t>(qsa_dense_rows_), acc, gdn_commit_, bound, gate_up_items()};
   auto it = graphs_->map.find(key);
   if (it == graphs_->map.end()) {
     static const size_t max = static_cast<size_t>(std::max(4, util::env_int_or("XEN_STEP_GRAPHS_MAX", 32)));

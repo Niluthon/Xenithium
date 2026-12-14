@@ -434,6 +434,7 @@ curl -s http://localhost:8000/v1/chat/completions \
 | 🔗 [Engine Endpoints](docs/engine-endpoints.md) | The server's status, config, stats, events, requests and drain endpoints |
 | 🧩 [LoRA Adapter Support](docs/lora.md) | Loading runtime LoRA adapters on dense architectures |
 | 🎯 [Swift-1.5 27B Tuning](docs/qwen38-27b/recommended-settings.md) | Measured high-performance flags per use case |
+| [TP1 gate/up split-K screen](docs/qwen38-27b/tp1-gu-sweep.md) | Experimental matched-prefix profiles and repeated timings |
 | ⚡ [Qwen3.8 Flash-Next Tuning](docs/qwen38-flash-next/recommended-settings.md) | Measured 4-card high-throughput configuration |
 | 📊 [Benchmarking Manual](docs/bench-guide.md) | Running synthetic and standard benchmark suites |
 | 🔬 [Benchmark Reference](docs/bench.md) | Metric computation formulas, concurrency sweeps, and scenarios |
