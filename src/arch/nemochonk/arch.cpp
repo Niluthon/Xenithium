@@ -227,8 +227,12 @@ class NemoChonkArch final : public model::Arch {
     b.experts_per_card = static_cast<int64_t>(cfg_.n_moe) * cfg_.num_experts;
     b.unique_experts = cfg_.topk;
     b.expert_step_bytes = static_cast<double>(cfg_.n_moe) * cfg_.topk * expert_bytes;
-    // BF16 KV cache (1 KV head replicated, head_dim 256, K+V + indexer K 128) across 8 DSA layers:
-    b.kv_bytes_per_token = static_cast<double>(cfg_.n_attn) * (2 * cfg_.head_dim + cfg_.dsa_idx_dim) * 2.0;
+    // DSA KV cache (1 KV head replicated, head_dim 256, K+V + indexer K 128) across 8 DSA layers:
+    // INT8 (+3 fp32 scales/tok) = 5,216 B/tok (~5.1 KiB/tok); BF16 = 10,240 B/tok (10.0 KiB/tok).
+    const bool kv_i8 = (p.kv_bytes <= 1);
+    b.kv_bytes_per_token = static_cast<double>(cfg_.n_attn) *
+                           (kv_i8 ? static_cast<double>(2 * cfg_.head_dim + cfg_.dsa_idx_dim + 12)
+                                  : static_cast<double>(2 * cfg_.head_dim + cfg_.dsa_idx_dim) * 2.0);
     // Non-expert dense trunk + lm_head per card (~2.09 GiB in INT8 or ~4.10 GiB in BF16 on TP=2) + KV:
     const bool i8 = (p.dense_bytes <= 1);
     const double dense_bytes = (i8 ? 2.09 : 4.10) * 1073741824.0 * (2.0 / cards);
@@ -237,7 +241,8 @@ class NemoChonkArch final : public model::Arch {
     b.rows.push_back({i8 ? "dense_i8" : "dense_bf16", dense_bytes, dense_bytes,
                       i8 ? "TP-sharded per-row INT8 trunk + lm_head (BF16 router/decay)"
                          : "TP-sharded BF16 trunk + lm_head"});
-    b.rows.push_back({"kv_and_indexer", static_cast<double>(kv_toks) * b.kv_bytes_per_token, 0, "BF16 DSA KV + indexer K"});
+    b.rows.push_back({"kv_and_indexer", static_cast<double>(kv_toks) * b.kv_bytes_per_token, 0,
+                      kv_i8 ? "INT8 DSA KV + indexer K (+fp32 per-token scales)" : "BF16 DSA KV + indexer K"});
     const double avail = (p.vram_gib - p.reserve_gib) * 1073741824.0 - b.resident_non_expert;
     b.hot_experts_fit = avail > 0 ? std::min<int64_t>(b.experts_per_card, static_cast<int64_t>(avail / expert_bytes)) : 0;
     const double step_bytes = dense_bytes + b.expert_step_bytes;

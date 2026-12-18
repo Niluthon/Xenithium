@@ -24,8 +24,11 @@ struct ModelOptions {
   int threads = 16;
   bool dense_int8 = true;    // per-row INT8 quantization for dense trunk GEMMs (halves dense VRAM & BW)
   bool lm_head_int8 = true;  // per-row INT8 quantization for LM head (halves LM head VRAM & BW)
+  bool kv_int8 = true;       // per-token INT8 DSA KV + indexer K cache (~5.1 KiB/tok vs 10 KiB/tok BF16)
   bool wire_bf16 = true;     // BF16 two-card all-reduce wire (halves PCIe exchange bytes)
   bool graphs = true;        // SYCL command_graph replay for decode steps
+  int64_t hot_experts = 0;   // total routed experts in VRAM across all MoE layers (0 = auto: fit as many as possible)
+  double reserve_gib = 0.75; // per-card VRAM headroom kept free when auto-sizing hot experts
 };
 
 struct LoadStats {
@@ -33,6 +36,9 @@ struct LoadStats {
   double dense_s = 0;
   double experts_s = 0;
   double vram_per_card_gib = 0;
+  int64_t hot_experts = 0;
+  int64_t total_experts = 0;
+  double host_experts_gib = 0;
 };
 
 class Model {
@@ -63,10 +69,10 @@ class Model {
   struct LayerWeights;
   struct Scratch;
 
-  void load_weights(const std::string &model_dir);
+  void load_weights(const l0::Loader &loader, const std::string &model_dir);
   void alloc_state_and_scratch();
   void run_blocks(int rows, bool is_prefill, int prefill_slot, int64_t pos0,
-                  const int32_t *host_slot_ids, const int64_t *host_positions);
+                  int64_t decode_grid_len);
   void run_head(int rows, int last_row_only);
   void gemm_card(int c, int rows, const bf16 *x, const kernels::DenseWeights &w, float *y_f32, bf16 *y_b16 = nullptr);
   sycl::event gemm_card_ev(int c, int rows, const bf16 *x, const kernels::DenseWeights &w, float *y_f32, bf16 *y_b16 = nullptr);
@@ -105,13 +111,17 @@ class Model {
   std::unique_ptr<CardMem> card_[kMaxCards];
   int wire_parity_ = 0;
   int rows_wire_parity_ = 0;
+  uint32_t split_seq_ = 0;
 
   struct Graphs;
   std::unique_ptr<Graphs> graphs_;
   bool dense_int8_ = true;
   bool lm_head_int8_ = true;
+  bool kv_int8_ = true;
   bool wire_bf16_ = true;
   bool use_graphs_ = true;
+  int64_t hot_experts_opt_ = 0;
+  double reserve_gib_ = 0.75;
 };
 
 }  // namespace xenithium::arch::nemochonk

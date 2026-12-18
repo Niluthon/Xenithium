@@ -25,9 +25,14 @@ class NemoChonkBackend final : public serve::Backend {
         model_(loader_, fab_, cfg.dir(), make_opts(o)),
         adapter_(model_) {
     const auto &st = model_.load_stats();
-    std::fprintf(stderr, "server: nemochonk loaded in %.1fs (dense %.1fs, experts %.1fs), ~%.2f GiB VRAM/card, TP=%d, slots=%d, ctx=%lld\n",
+    std::fprintf(stderr,
+                 "server: nemochonk loaded in %.1fs (dense %.1fs, experts %.1fs), ~%.2f GiB VRAM/card, TP=%d, slots=%d, ctx=%lld, kv=%s, experts=%lld/%lld hot\n",
                  st.total_s, st.dense_s, st.experts_s, st.vram_per_card_gib, model_.cards(), model_.slots(),
-                 static_cast<long long>(model_.capacity()));
+                 static_cast<long long>(model_.capacity()), (o.kv != "bf16" ? "int8" : "bf16"),
+                 static_cast<long long>(st.hot_experts), static_cast<long long>(st.total_experts));
+    if (st.host_experts_gib > 0.0) {
+      std::fprintf(stderr, "server: nemochonk cold experts in pinned host RAM: %.2f GiB total\n", st.host_experts_gib);
+    }
     if (const double free_gib = serve::vram_free_gib(loader_, fab_); free_gib >= 0)
       std::fprintf(stderr, "server: free VRAM on tighter card after load: %.2f GiB\n", free_gib);
   }
@@ -55,13 +60,16 @@ class NemoChonkBackend final : public serve::Backend {
   static ModelOptions make_opts(const serve::Options &o) {
     ModelOptions mo;
     mo.slots = std::clamp(o.slots, 1, 16);
-    mo.context = o.context > 0 ? std::min<int64_t>(o.context, 262144) : 65536;
+    mo.context = o.context > 0 ? std::min<int64_t>(o.context, 1048576) : 131072;
     mo.prefill_chunk = o.prefill_chunk > 0 ? std::clamp(o.prefill_chunk, 16, 1024) : 512;
     mo.threads = o.threads > 0 ? o.threads : 16;
     mo.dense_int8 = (o.gdn_w4 != "bf16");
     mo.lm_head_int8 = (o.lm_head != "bf16");
+    mo.kv_int8 = (o.kv != "bf16");
     mo.wire_bf16 = (o.wire != "fp32");
     mo.graphs = o.graphs;
+    mo.hot_experts = o.hot;
+    mo.reserve_gib = o.reserve_gib > 0.0 ? std::max(o.reserve_gib, 0.5) : 0.75;
     return mo;
   }
 
