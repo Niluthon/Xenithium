@@ -4,6 +4,7 @@
 #pragma once
 
 #include <charconv>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <initializer_list>
@@ -139,11 +140,27 @@ template <class T>
     return false;
   } else {
     if (s.empty()) return false;
+    int mul = 1;
+    if (std::is_arithmetic_v<T> && std::isalpha(s.back())) {
+      switch (s.back()) {
+        case 'k': mul = 1000; break;
+        case 'm': mul = 1000'000; break;
+        case 'g': mul = 1000'000'000; break;
+        case 'K': mul = 1024; break;
+        case 'M': mul = 1024*1024; break;
+        case 'G': mul = 1024*1024*1024; break;
+        default: return false;
+      }
+      s.remove_suffix(1);
+    }
     T v{};
     const auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
     if (ec != std::errc() || end != s.data() + s.size()) return false;
-    if constexpr (std::is_floating_point_v<T>)
-      if (!std::isfinite(v)) return false;
+    if constexpr (std::is_floating_point_v<T>) {
+      if (!std::isfinite(v *= mul)) return false;
+    } else {
+      if (__builtin_mul_overflow(v, mul, &v)) return false;
+    }
     out = v;
     return true;
   }

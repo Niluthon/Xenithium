@@ -130,6 +130,14 @@ void test_parse() {
                     &pool = *cat.find("XEN_KV_POOL_TOKENS");
   expect(!slots.bind.set(o, "abc") && !slots.bind.set(o, "12x") && !slots.bind.set(o, "") && !slots.bind.set(o, "99999999999"),
          "strict parse: a number is the whole text and fits the field");
+  expect(slots.bind.set(o, "1k") && o.slots == 1000 && slots.bind.set(o, "1m") && o.slots == 1000000 && slots.bind.set(o, "1g") && o.slots == 1000000000 &&
+             slots.bind.set(o, "1K") && o.slots == 1024 && slots.bind.set(o, "1M") && o.slots == 1048576 && slots.bind.set(o, "1G") && o.slots == 1073741824,
+         "parse: the six suffixes: k/m/g are 1000-based, K/M/G are 1024-based");
+  expect(!slots.bind.set(o, "2G") && !slots.bind.set(o, "3g"), "parse: a suffix that overflows the field is refused");
+  expect(!stall.bind.set(o, "1e308K") && !stall.bind.set(o, "inf"), "parse: a non-finite real is refused, also after a suffix scales it");
+  expect(stall.bind.set(o, "1.5K") && o.prefill_stall_ms == 1536 && stall.bind.set(o, "2.5M") && o.prefill_stall_ms == 2621440,
+         "parse: reals take suffixes (1.5K = 1536, 2.5M = 2621440)");
+  expect(pool.bind.set(o, "4M") && o.kv_pool_tokens == 4194304 && pool.bind.get(o) == "4194304", "parse: the KV pool takes a suffix and formats back as the plain number");
   expect(!stall.bind.set(o, "abc") && stall.bind.set(o, "2.5") && o.prefill_stall_ms == 2.5 && !stall.bind.set(o, "inf"), "strict parse: reals");
   expect(!graphs.bind.set(o, "2") && graphs.bind.set(o, "0") && !o.graphs, "strict parse: a toggle is 0 or 1");
   expect(pool.bind.set(o, "auto") && o.kv_pool_tokens == -1 && pool.bind.set(o, "4096") && o.kv_pool_tokens == 4096 && pool.bind.get(o) == "4096",

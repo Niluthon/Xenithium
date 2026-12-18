@@ -1,9 +1,10 @@
 #include "params.hpp"
 
 #include <algorithm>
-#include <charconv>
 #include <stdexcept>
 #include <type_traits>
+
+#include "xenithium/settings/setting.hpp"
 
 namespace xenithium::bench {
 namespace {
@@ -13,16 +14,15 @@ std::invalid_argument bad(std::string_view key, std::string_view why) { return s
 template <typename T>
 T number(std::string_view key, std::string_view text) {
   T value{};
-  const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
-  if (ec != std::errc{} || end != text.data() + text.size()) throw bad(key, "\"" + std::string(text) + (std::is_integral_v<T> ? "\" is not a whole number" : "\" is not a number"));
+  if (!settings::parse_value(text, value))
+    throw bad(key, "\"" + std::string(text) + (std::is_integral_v<T> ? "\" is not a whole number" : "\" is not a number"));
   return value;
 }
 
 template <typename T>
 bool reads_as(std::string_view text) {
   T value{};
-  const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
-  return ec == std::errc{} && end == text.data() + text.size();
+  return settings::parse_value(text, value);
 }
 
 bool reads_as_list(std::string_view text) {

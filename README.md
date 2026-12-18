@@ -318,7 +318,7 @@ Define server configuration in `./server.env`:
 XEN_MODEL=$HOME/models/flint-int4
 XEN_SERVED_NAME=flint
 XEN_SLOTS=4             # Concurrent request slots
-XEN_CONTEXT=32768       # Max context length per request
+XEN_CONTEXT=32768       # Max context length per request; accepts k/m/g/K/M/G suffix, eg 100k = 100000, 256K = 262144
 XEN_TP=2                # 2 = Dual GPU (TP2), 1 = Single GPU
 XEN_KV=int8             # INT8 KV cache
 ```
@@ -342,6 +342,8 @@ scripts/start-server.sh
   --context 32768 \
   --tp 2
 ```
+
+`--context` accepts k/m/g/K/M/G suffix, eg `--context 32K` is equivalent to `--context 32768`.
 
 </details>
 

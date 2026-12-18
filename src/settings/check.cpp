@@ -89,14 +89,16 @@ std::string value_problem(const Setting &s, std::string_view v) {
   switch (s.kind) {
     case Kind::integer: {
       int64_t x = 0;
-      if (!parse_value(v, x)) return b.words.empty() ? "a whole number" : "a whole number or " + std::string(b.words.front());
+      if (!parse_value(v, x))
+        return std::string(b.words.empty() ? "a whole number" : "a whole number or " + std::string(b.words.front())) +
+               " (k/m/g = 1000-based, K/M/G = 1024-based suffix allowed)";
       if (!in_range(b, static_cast<double>(x))) return range_text(b);
       if (b.multiple_of > 0 && x % b.multiple_of) return "a multiple of " + std::to_string(b.multiple_of);
       return "";
     }
     case Kind::real: {
       double x = 0;
-      if (!parse_value(v, x)) return "a number";
+      if (!parse_value(v, x)) return "a number (k/m/g = 1000-based, K/M/G = 1024-based suffix allowed)";
       return in_range(b, x) ? "" : range_text(b);
     }
     case Kind::choice:

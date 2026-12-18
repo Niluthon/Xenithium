@@ -124,6 +124,8 @@ build/xenithium-bench run --scenario decode,concurrency
 build/xenithium-bench run --scenario prefill,needle --set prefill.depths=32000,128000
 ```
 
+Number suffixes: All numeric options, such as `--context` or `--set prefill.depths`, accept k/m/g suffix for 1000-based multiplier, or K/M/G for 1024-based multiplier.
+
 ## Scenarios
 
 Each scenario answers one question. They are grouped here by that question; [bench.md](bench.md#scenarios) has the
