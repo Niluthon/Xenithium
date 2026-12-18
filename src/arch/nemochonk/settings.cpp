@@ -12,13 +12,14 @@ settings::Profile settings_profile(const model::ModelConfig *cfg) {
   p.trained_positions = cfg ? Config::parse(*cfg).max_positions : 1048576;
   if (cfg) {
     const auto c = Config::parse(*cfg);
-    p.max_hot = static_cast<int64_t>(c.n_moe) * c.num_experts;
+    p.max_hot = static_cast<int64_t>(c.n_moe + (c.has_mtp ? 1 : 0)) * c.num_experts;
   } else {
-    p.max_hot = 14336;
+    p.max_hot = 14848;
   }
+  p.has = {settings::Capability::drafter_switch};
   p.reads = {"XEN_TP", "XEN_CARD", "XEN_SLOTS", "XEN_CONTEXT", "XEN_KV", "XEN_RESERVE",
-             "XEN_HOT", "XEN_PREFILL_CHUNK", "XEN_THREADS", "XEN_GRAPHS", "XEN_WIRE",
-             "XEN_GDN_W4", "XEN_LM_HEAD"};
+             "XEN_HOT", "XEN_DRAFTER", "XEN_MTP_DEPTH", "XEN_PREFILL_CHUNK", "XEN_THREADS",
+             "XEN_GRAPHS", "XEN_WIRE", "XEN_GDN_W4", "XEN_LM_HEAD"};
   p.narrow.push_back({.key = "XEN_KV", .without = {"int8-v4"}, .why = "nemochonk supports int8 or bf16 DSA KV"});
   return p;
 }

@@ -14,15 +14,41 @@ class StepModelAdapter final : public core::StepModel {
   int slots() const override { return m_.slots(); }
   int64_t capacity() const override { return m_.capacity(); }
   int64_t vocab() const override { return m_.config().vocab; }
-  int max_rows() const override { return m_.slots(); }
+  int max_rows() const override { return m_.has_mtp() ? m_.max_verify_rows() : m_.slots(); }
+  int seg_rows_max() const override { return m_.has_mtp() ? (1 + m_.mtp_depth()) : 1; }
   int prefill_chunk() const override { return m_.prefill_chunk(); }
   void begin(int slot) override { m_.begin_sequence(slot); }
-  void prefill(int slot, const int32_t *tokens, int n, int32_t) override { m_.prefill(slot, tokens, n); }
+  void prefill(int slot, const int32_t *tokens, int n, int32_t next) override { m_.prefill(slot, tokens, n, next); }
   int32_t prefill_pick() override { return m_.prefill_pick(); }
   void prefill_logits(std::vector<float> &row) override { m_.prefill_logits(row); }
   void step(const std::vector<int> &slots, const int32_t *tokens) override { m_.step(slots, tokens); }
   void picks(int rows, int32_t *out) override { m_.picks(rows, out); }
   void logits(int rows, std::vector<float> &out) override { m_.logits(rows, out); }
+
+  int draft_depth(int sequences) const override {
+    if (!m_.has_mtp() || sequences <= 0) return 0;
+    const int max_per_seq = m_.max_verify_rows() / sequences - 1;
+    return max_per_seq > 0 ? std::min(m_.mtp_depth(), max_per_seq) : 0;
+  }
+
+  std::vector<int32_t> first_drafts(int slot, int32_t first, int depth, int) override {
+    if (!m_.has_mtp()) return {};
+    return m_.first_drafts(slot, first, depth);
+  }
+
+  void verify(const std::vector<SpecSeg> &segs) override {
+    std::vector<Model::VerifySeg> v;
+    v.reserve(segs.size());
+    for (const auto &s : segs) v.push_back({s.slot, s.tokens, s.rows});
+    m_.verify_batch(v);
+  }
+
+  std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &a) override {
+    std::vector<Model::AcceptSeg> v;
+    v.reserve(a.size());
+    for (const auto &x : a) v.push_back({x.n, x.next, x.depth});
+    return m_.accept_batch(v);
+  }
 
  private:
   Model &m_;

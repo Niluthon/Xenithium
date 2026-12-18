@@ -134,6 +134,41 @@ struct Model::LayerWeights {
   const uint8_t **exp_w2_scale_ptrs = nullptr;  // device [E]
 };
 
+struct Model::MtpWeights {
+  bf16 *norm_e = nullptr;
+  bf16 *norm_h = nullptr;
+  bf16 *out_norm = nullptr;
+  k::DenseWeights linear_half{};  // TP2 col-split of mtp_linear [3072, 6144] -> [3072, 3072]/card
+
+  bf16 *attn_norm = nullptr;
+  k::DenseWeights dsa_wqkv_idxk{};
+  k::DenseWeights dsa_wo{};
+  bf16 *idx_q_norm_w = nullptr;
+  bf16 *idx_q_norm_b = nullptr;
+  k::DenseWeights idx_wq_b{};
+  bf16 *idx_k_norm_w = nullptr;
+  bf16 *idx_k_norm_b = nullptr;
+  k::DenseWeights idx_weights_proj{};
+
+  bf16 *shortcut_norm = nullptr;
+  bf16 *ffn_norm = nullptr;
+  k::DenseWeights shared_w1{};
+  k::DenseWeights shared_w2{};
+  k::DenseWeights router_gate{};
+  float *router_bias = nullptr;
+  k::DenseWeights routed_down{};
+  bf16 *routed_norm = nullptr;
+  k::DenseWeights routed_up{};
+  uint8_t *exp_w1_data = nullptr;
+  uint8_t *exp_w1_scale = nullptr;
+  uint8_t *exp_w2_data = nullptr;
+  uint8_t *exp_w2_scale = nullptr;
+  const uint8_t **exp_w1_data_ptrs = nullptr;
+  const uint8_t **exp_w1_scale_ptrs = nullptr;
+  const uint8_t **exp_w2_data_ptrs = nullptr;
+  const uint8_t **exp_w2_scale_ptrs = nullptr;
+};
+
 struct Model::CardMem {
   std::vector<void *> dev_allocs;
   std::vector<void *> mail_allocs;
@@ -149,15 +184,26 @@ struct Model::CardMem {
   int vocab_base = 0;
 
   std::vector<LayerWeights> blocks;
+  MtpWeights mtp{};
 
   // Per-slot states:
   // GDP: [n_linear] pointers to [slots, 3, total_ch_local] bf16 conv_state and [slots, local_heads, 64, 128] fp32 ssm_state
   std::vector<bf16 *> gdp_conv_state;
   std::vector<float *> gdp_ssm_state;
-  // DSA BF16 caches (when !kv_int8_): [n_attn] pointers to [slots, cap, 256] bf16 K & V, [slots, cap, 128] bf16 idx K
+  // GDP verify snapshots (only allocated when mtp_loaded_): [n_linear] pointers to [kMaxVerifyRows, ...]
+  std::vector<bf16 *> gdp_conv_snap;
+  std::vector<float *> gdp_ssm_snap;
+  const bf16 **gdp_conv_snap_ptrs = nullptr;
+  bf16 **gdp_conv_state_ptrs = nullptr;
+  const float **gdp_ssm_snap_ptrs = nullptr;
+  float **gdp_ssm_state_ptrs = nullptr;
+  // DSA BF16 caches (when !kv_int8_): [n_attn] pointers + 1 MTP DSA layer
   std::vector<bf16 *> dsa_k_cache;
   std::vector<bf16 *> dsa_v_cache;
   std::vector<bf16 *> dsa_idx_k_cache;
+  bf16 *mtp_k_cache = nullptr;
+  bf16 *mtp_v_cache = nullptr;
+  bf16 *mtp_idx_k_cache = nullptr;
   // DSA INT8 caches + per-token FP32 scales (when kv_int8_): ~5.1 KiB/tok vs 10.0 KiB/tok BF16
   std::vector<int8_t *> dsa_k_cache_i8;
   std::vector<float *> dsa_k_scale;
@@ -165,6 +211,27 @@ struct Model::CardMem {
   std::vector<float *> dsa_v_scale;
   std::vector<int8_t *> dsa_idx_k_cache_i8;
   std::vector<float *> dsa_idx_k_scale;
+  int8_t *mtp_k_cache_i8 = nullptr;
+  float *mtp_k_scale = nullptr;
+  int8_t *mtp_v_cache_i8 = nullptr;
+  float *mtp_v_scale = nullptr;
+  int8_t *mtp_idx_k_cache_i8 = nullptr;
+  float *mtp_idx_k_scale = nullptr;
+  // MTP scratch & hidden-state buffers (only allocated when mtp_loaded_)
+  bf16 *last_h_slots = nullptr;     // [slots, H]
+  bf16 *verify_h = nullptr;         // [kMaxVerifyRows, H]
+  bf16 *prefill_h = nullptr;        // [max_rows, H]
+  bf16 *mtp_e = nullptr;            // [max_rows, H]
+  bf16 *mtp_x = nullptr;            // [max_rows, H]
+  bf16 *mtp_h_in = nullptr;         // [kMaxVerifyRows, H]
+  bf16 *mtp_h_out = nullptr;        // [kMaxVerifyRows, H]
+  bf16 *mtp_h_gather = nullptr;     // [kMaxVerifyRows, H]
+  bf16 *mtp_h_chain[2] = {};        // [kMaxVerifyRows, H] ping-pong
+  int32_t *mtp_tok[2] = {};         // [kMaxVerifyRows] ping-pong
+  int32_t *d_draft_out = nullptr;   // [8 * kMaxVerifyRows] collected drafts across chained passes
+  int32_t *d_seg_slots = nullptr;   // [kMaxVerifyRows]
+  int32_t *d_seg_keep = nullptr;    // [kMaxVerifyRows]
+  int32_t *d_gather_rows = nullptr; // [kMaxVerifyRows]
 
   // Scratch buffers (sized for max_rows = max(chunk_, 64))
   int32_t *d_tokens = nullptr;
@@ -262,10 +329,15 @@ struct Model::Graphs {
   using Exec = sycl::ext::oneapi::experimental::command_graph<sycl::ext::oneapi::experimental::graph_state::executable>;
   struct Entry {
     std::vector<Exec> exec;
-    int end_parity = 0;
+    int end_wire_parity = 0;
+    int end_rows_wire_parity = 0;
   };
-  // Keyed by (batch, start_wire_parity, sparse_bucket) where sparse_bucket=0 is dense (<=2048) and 1..9 are power-of-2 buckets up to 1M.
+  // Keyed by (batch, start_wire_parity, sparse_bucket) for plain step.
   std::map<std::tuple<int, int, int>, Entry> map;
+  // Keyed by (n_segs, seg_rows, start_parity, sparse_bucket) for speculative verify_batch.
+  std::map<std::tuple<int, int, int, int>, Entry> verify_map;
+  // Keyed by (n_segs, total_kept, max_depth, start_parity, sparse_bucket) for accept_batch + chained MTP.
+  std::map<std::tuple<int, int, int, int, int>, Entry> accept_map;
 };
 
 Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &model_dir, const ModelOptions &opt)
@@ -282,6 +354,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &model_dir
       kv_int8_(opt.kv_int8),
       wire_bf16_(opt.wire_bf16),
       use_graphs_(opt.graphs),
+      mtp_opt_(opt.mtp && cfg_.has_mtp),
+      mtp_depth_(std::clamp(opt.mtp_depth, 1, cfg_.mtp_depth)),
       hot_experts_opt_(opt.hot_experts),
       reserve_gib_(opt.reserve_gib) {
   if (nc_ != 2) throw std::runtime_error("nemochonk: currently requires TP=2 (2 GPUs)");
@@ -374,6 +448,12 @@ Model::~Model() {
   if (h_tokens_) fab_.release(h_tokens_);
   if (h_slots_) fab_.release(h_slots_);
   if (h_positions_) fab_.release(h_positions_);
+  if (h_seg_slots_) fab_.release(h_seg_slots_);
+  if (h_seg_keep_) fab_.release(h_seg_keep_);
+  if (h_gather_rows_) fab_.release(h_gather_rows_);
+  if (h_lm_gather_) fab_.release(h_lm_gather_);
+  if (h_slots_chain_) fab_.release(h_slots_chain_);
+  if (h_positions_chain_) fab_.release(h_positions_chain_);
 }
 
 void Model::load_weights(const l0::Loader &loader, const std::string &model_dir) {
@@ -724,24 +804,107 @@ void Model::load_weights(const l0::Loader &loader, const std::string &model_dir)
       }
     }
   }
+  // 3b. Optional MTP speculative drafter dense weights (1 DSA + Shortcut MoE layer)
+  if (mtp_opt_ && ck.find("mtp_norm.weight") != nullptr) {
+    mtp_loaded_ = true;
+    const std::string mp = "mtp_layers.0.";
+    std::vector<uint16_t> ne(static_cast<size_t>(H)), nh(static_cast<size_t>(H)), on(static_cast<size_t>(H));
+    std::vector<uint16_t> an(static_cast<size_t>(H)), sn(static_cast<size_t>(H)), fn(static_cast<size_t>(H)), rn(static_cast<size_t>(latent));
+    std::vector<float> rb(static_cast<size_t>(cfg_.num_experts));
+    fds.read_tensor(ck, "mtp_norm_e.weight", ne.data(), ne.size() * 2);
+    fds.read_tensor(ck, "mtp_norm_h.weight", nh.data(), nh.size() * 2);
+    fds.read_tensor(ck, "mtp_norm.weight", on.data(), on.size() * 2);
+    fds.read_tensor(ck, mp + "attention_norm.weight", an.data(), an.size() * 2);
+    fds.read_tensor(ck, mp + "shortcut_moe_pre_norm.weight", sn.data(), sn.size() * 2);
+    fds.read_tensor(ck, mp + "ffn_norm.weight", fn.data(), fn.size() * 2);
+    fds.read_tensor(ck, mp + "routed_expert_norm.weight", rn.data(), rn.size() * 2);
+    fds.read_tensor(ck, mp + "router_biases", rb.data(), rb.size() * sizeof(float));
+
+    k::DenseWeights lin_half[kMaxCards];
+    // Keep MTP dense projections BF16 (only 1 layer = ~55 MiB/card, preserves high outlier-ratio mtp_linear precision!).
+    load_col_split("mtp_linear.weight", H, 2 * H, lin_half, false);
+
+    // Fused DSA [wq (row-split) | wk (rep) | wv (rep) | idx_wk (rep)]
+    const int kv_dim = cfg_.kv_heads * cfg_.head_dim;
+    const int dsa_in_rows = local_q_dim + 2 * kv_dim + cfg_.dsa_idx_dim;
+    std::vector<uint16_t> dsa_buf(static_cast<size_t>(dsa_in_rows) * H);
+    std::vector<uint16_t> wk_raw(static_cast<size_t>(kv_dim) * H);
+    std::vector<uint16_t> wv_raw(static_cast<size_t>(kv_dim) * H);
+    std::vector<uint16_t> iwk_raw(static_cast<size_t>(cfg_.dsa_idx_dim) * H);
+    fds.read_tensor(ck, mp + "attention.wk.weight", wk_raw.data(), wk_raw.size() * 2);
+    fds.read_tensor(ck, mp + "attention.wv.weight", wv_raw.data(), wv_raw.size() * 2);
+    fds.read_tensor(ck, mp + "attention.indexer.wk.weight", iwk_raw.data(), iwk_raw.size() * 2);
+    for (int c = 0; c < nc_; ++c) {
+      fds.read_slice(ck, mp + "attention.wq.weight", static_cast<uint64_t>(c) * local_q_dim * H * 2,
+                     dsa_buf.data(), static_cast<size_t>(local_q_dim) * H * 2);
+      std::memcpy(dsa_buf.data() + static_cast<size_t>(local_q_dim) * H, wk_raw.data(), wk_raw.size() * 2);
+      std::memcpy(dsa_buf.data() + static_cast<size_t>(local_q_dim + kv_dim) * H, wv_raw.data(), wv_raw.size() * 2);
+      std::memcpy(dsa_buf.data() + static_cast<size_t>(local_q_dim + 2 * kv_dim) * H, iwk_raw.data(), iwk_raw.size() * 2);
+      card_[c]->mtp.dsa_wqkv_idxk = pack_and_upload(c, dsa_buf.data(), dsa_in_rows, H, dense_int8_);
+    }
+    k::DenseWeights dwo[kMaxCards], wqb[kMaxCards], sw1[kMaxCards], sw2[kMaxCards], gw[kMaxCards], rdn[kMaxCards], rup[kMaxCards];
+    load_col_split(mp + "attention.wo.weight", H, cfg_.q_heads * cfg_.head_dim, dwo, dense_int8_);
+    load_replicated(mp + "attention.indexer.wq_b.weight", cfg_.dsa_idx_heads * cfg_.dsa_idx_dim, H, wqb, dense_int8_);
+    load_row_split(mp + "shared_experts.w1.weight", cfg_.shared_inter, H, sw1, dense_int8_);
+    load_col_split(mp + "shared_experts.w2.weight", H, cfg_.shared_inter, sw2, dense_int8_);
+    load_replicated(mp + "gate.weight", cfg_.num_experts, H, gw, false);
+    load_replicated(mp + "routed_expert_down_proj.weight", latent, H, rdn, dense_int8_);
+    load_replicated(mp + "routed_expert_up_proj.weight", H, latent, rup, dense_int8_);
+
+    std::vector<uint16_t> qnw(static_cast<size_t>(H)), qnb(static_cast<size_t>(H));
+    std::vector<uint16_t> knw(static_cast<size_t>(cfg_.dsa_idx_dim)), knb(static_cast<size_t>(cfg_.dsa_idx_dim));
+    fds.read_tensor(ck, mp + "attention.indexer.q_input_norm.weight", qnw.data(), qnw.size() * 2);
+    fds.read_tensor(ck, mp + "attention.indexer.q_input_norm.bias", qnb.data(), qnb.size() * 2);
+    fds.read_tensor(ck, mp + "attention.indexer.k_norm.weight", knw.data(), knw.size() * 2);
+    fds.read_tensor(ck, mp + "attention.indexer.k_norm.bias", knb.data(), knb.size() * 2);
+    std::vector<uint16_t> wp(static_cast<size_t>(16) * H, 0);
+    fds.read_tensor(ck, mp + "attention.indexer.weights_proj.weight", wp.data(), static_cast<size_t>(cfg_.dsa_idx_heads) * H * 2);
+
+    for (int c = 0; c < nc_; ++c) {
+      auto &mw = card_[c]->mtp;
+      mw.norm_e = static_cast<bf16 *>(upload(c, ne.data(), ne.size() * 2));
+      mw.norm_h = static_cast<bf16 *>(upload(c, nh.data(), nh.size() * 2));
+      mw.out_norm = static_cast<bf16 *>(upload(c, on.data(), on.size() * 2));
+      mw.linear_half = lin_half[c];
+      mw.attn_norm = static_cast<bf16 *>(upload(c, an.data(), an.size() * 2));
+      mw.dsa_wo = dwo[c];
+      mw.idx_q_norm_w = static_cast<bf16 *>(upload(c, qnw.data(), qnw.size() * 2));
+      mw.idx_q_norm_b = static_cast<bf16 *>(upload(c, qnb.data(), qnb.size() * 2));
+      mw.idx_wq_b = wqb[c];
+      mw.idx_k_norm_w = static_cast<bf16 *>(upload(c, knw.data(), knw.size() * 2));
+      mw.idx_k_norm_b = static_cast<bf16 *>(upload(c, knb.data(), knb.size() * 2));
+      mw.idx_weights_proj = pack_and_upload_bf16(c, wp.data(), 16, H);
+      mw.shortcut_norm = static_cast<bf16 *>(upload(c, sn.data(), sn.size() * 2));
+      mw.ffn_norm = static_cast<bf16 *>(upload(c, fn.data(), fn.size() * 2));
+      mw.routed_norm = static_cast<bf16 *>(upload(c, rn.data(), rn.size() * 2));
+      mw.router_bias = static_cast<float *>(upload(c, rb.data(), rb.size() * sizeof(float)));
+      mw.shared_w1 = sw1[c];
+      mw.shared_w2 = sw2[c];
+      mw.router_gate = gw[c];
+      mw.routed_down = rdn[c];
+      mw.routed_up = rup[c];
+    }
+  }
+
   for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
   stats_.dense_s = std::chrono::duration<double>(Clock::now() - t_dense0).count();
-  std::fprintf(stderr, "nemochonk: dense weights loaded in %.1fs\n", stats_.dense_s);
+  std::fprintf(stderr, "nemochonk: dense weights loaded in %.1fs%s\n", stats_.dense_s,
+               mtp_loaded_ ? " (incl. MTP layer)" : "");
 
   // Allocate KV caches, GDP states, and scratch BEFORE MoE experts so auto-sizing sees exact remaining VRAM.
   alloc_state_and_scratch();
   for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
 
-  // 4. Routed MXFP4 experts: 28 MoE layers x 512 experts, TP=2 split along intermediate dim (4096 -> 2048/card).
-  //    Supports full VRAM placement or hybrid VRAM (hot) + pinned host RAM (cold) offload via per-expert pointer tables.
+  // 4. Routed MXFP4 experts: 28 main MoE layers (+ 1 MTP MoE layer if enabled) x 512 experts, TP=2 split.
   const auto t_exp0 = Clock::now();
   const int E = cfg_.num_experts;
+  const int n_moe_total = cfg_.n_moe + (mtp_loaded_ ? 1 : 0);
   const size_t w1d_exp = static_cast<size_t>(moe_inter_l) * (latent / 2);
   const size_t w1s_exp = static_cast<size_t>(moe_inter_l) * (latent / 32);
   const size_t w2d_exp = static_cast<size_t>(latent) * (moe_inter_l / 2);
   const size_t w2s_exp = static_cast<size_t>(latent) * (moe_inter_l / 32);
   const size_t per_exp_bytes = w1d_exp + w1s_exp + w2d_exp + w2s_exp;
-  const int64_t total_experts = static_cast<int64_t>(cfg_.n_moe) * E;
+  const int64_t total_experts = static_cast<int64_t>(n_moe_total) * E;
 
   // Query tighter card free VRAM after dense + KV + scratch allocation.
   size_t min_free_bytes = std::numeric_limits<size_t>::max();
@@ -779,16 +942,11 @@ void Model::load_weights(const l0::Loader &loader, const std::string &model_dir)
     stage_w2s[c].resize(static_cast<size_t>(E) * w2s_exp);
   }
 
-  int moe_done = 0;
-  for (size_t bi = 0; bi < cfg_.blocks.size(); ++bi) {
-    const BlockSpec &bs = cfg_.blocks[bi];
-    if (!bs.has_ffn || !bs.is_moe) continue;
-    const std::string fp = "layers." + std::to_string(bs.ffn_sublayer) + ".";
-    const int hot_m = static_cast<int>(hot_total / cfg_.n_moe + (moe_done < (hot_total % cfg_.n_moe) ? 1 : 0));
+  auto load_one_moe_layer = [&](const std::string &fp, int moe_idx,
+                                auto &&bind_ptrs) {
+    const int hot_m = static_cast<int>(hot_total / n_moe_total + (moe_idx < (hot_total % n_moe_total) ? 1 : 0));
     const int cold_m = E - hot_m;
 
-    // Parallel read & VNNI-tile-pack all 512 experts of this layer into host staging.
-    // VNNI layout: [N/16][K/32][256] bytes data, [N/16][K/32][16] bytes scale (zero extra VRAM).
     auto pack_mxfp4_vnni = [](const uint8_t *src_d, const uint8_t *src_s,
                               size_t src_d_stride, size_t src_s_stride,
                               int n, int k_dim, uint8_t *dst_d, uint8_t *dst_s) {
@@ -823,7 +981,6 @@ void Model::load_weights(const l0::Loader &loader, const std::string &model_dir)
           const int e = next_e.fetch_add(1, std::memory_order_relaxed);
           if (e >= E) break;
           const std::string ep = fp + "experts." + std::to_string(e) + ".";
-          // w1: row-split contiguous halves, then pack to VNNI 16-col tiles
           for (int c = 0; c < nc_; ++c) {
             fds.read_slice(ck, ep + "w1.weight", static_cast<uint64_t>(c) * w1d_exp, tmp_w1d.data(), w1d_exp);
             fds.read_slice(ck, ep + "w1.weight_scale", static_cast<uint64_t>(c) * w1s_exp, tmp_w1s.data(), w1s_exp);
@@ -833,7 +990,6 @@ void Model::load_weights(const l0::Loader &loader, const std::string &model_dir)
                             stage_w1d[c].data() + static_cast<size_t>(e) * w1d_exp,
                             stage_w1s[c].data() + static_cast<size_t>(e) * w1s_exp);
           }
-          // w2: col-split per row d in 0..latent-1 and pack directly to VNNI 16-col tiles
           fds.read_tensor(ck, ep + "w2.weight", tmp_w2d.data(), tmp_w2d.size());
           fds.read_tensor(ck, ep + "w2.weight_scale", tmp_w2s.data(), tmp_w2s.size());
           const size_t full_d_row = static_cast<size_t>(cfg_.moe_inter / 2);
@@ -853,19 +1009,18 @@ void Model::load_weights(const l0::Loader &loader, const std::string &model_dir)
     }
     for (auto &th : workers) th.join();
 
-    // Place [0..hot_m) in VRAM and [hot_m..E) in pinned host USM, then populate per-expert pointer tables.
     for (int c = 0; c < nc_; ++c) {
       auto &q = fab_.compute(static_cast<size_t>(c));
-      auto &lw = card_[c]->blocks[bi];
+      uint8_t *v_w1d = nullptr, *v_w1s = nullptr, *v_w2d = nullptr, *v_w2s = nullptr;
       if (hot_m > 0) {
-        lw.exp_w1_data = static_cast<uint8_t *>(card_[c]->alloc(fab_, c, static_cast<size_t>(hot_m) * w1d_exp));
-        lw.exp_w1_scale = static_cast<uint8_t *>(card_[c]->alloc(fab_, c, static_cast<size_t>(hot_m) * w1s_exp));
-        lw.exp_w2_data = static_cast<uint8_t *>(card_[c]->alloc(fab_, c, static_cast<size_t>(hot_m) * w2d_exp));
-        lw.exp_w2_scale = static_cast<uint8_t *>(card_[c]->alloc(fab_, c, static_cast<size_t>(hot_m) * w2s_exp));
-        q.memcpy(lw.exp_w1_data, stage_w1d[c].data(), static_cast<size_t>(hot_m) * w1d_exp);
-        q.memcpy(lw.exp_w1_scale, stage_w1s[c].data(), static_cast<size_t>(hot_m) * w1s_exp);
-        q.memcpy(lw.exp_w2_data, stage_w2d[c].data(), static_cast<size_t>(hot_m) * w2d_exp);
-        q.memcpy(lw.exp_w2_scale, stage_w2s[c].data(), static_cast<size_t>(hot_m) * w2s_exp);
+        v_w1d = static_cast<uint8_t *>(card_[c]->alloc(fab_, c, static_cast<size_t>(hot_m) * w1d_exp));
+        v_w1s = static_cast<uint8_t *>(card_[c]->alloc(fab_, c, static_cast<size_t>(hot_m) * w1s_exp));
+        v_w2d = static_cast<uint8_t *>(card_[c]->alloc(fab_, c, static_cast<size_t>(hot_m) * w2d_exp));
+        v_w2s = static_cast<uint8_t *>(card_[c]->alloc(fab_, c, static_cast<size_t>(hot_m) * w2s_exp));
+        q.memcpy(v_w1d, stage_w1d[c].data(), static_cast<size_t>(hot_m) * w1d_exp);
+        q.memcpy(v_w1s, stage_w1s[c].data(), static_cast<size_t>(hot_m) * w1s_exp);
+        q.memcpy(v_w2d, stage_w2d[c].data(), static_cast<size_t>(hot_m) * w2d_exp);
+        q.memcpy(v_w2s, stage_w2s[c].data(), static_cast<size_t>(hot_m) * w2s_exp);
       }
       uint8_t *h_w1d = nullptr, *h_w1s = nullptr, *h_w2d = nullptr, *h_w2s = nullptr;
       if (cold_m > 0) {
@@ -881,10 +1036,10 @@ void Model::load_weights(const l0::Loader &loader, const std::string &model_dir)
       std::vector<const uint8_t *> p1d(E), p1s(E), p2d(E), p2s(E);
       for (int e = 0; e < E; ++e) {
         if (e < hot_m) {
-          p1d[e] = lw.exp_w1_data + static_cast<size_t>(e) * w1d_exp;
-          p1s[e] = lw.exp_w1_scale + static_cast<size_t>(e) * w1s_exp;
-          p2d[e] = lw.exp_w2_data + static_cast<size_t>(e) * w2d_exp;
-          p2s[e] = lw.exp_w2_scale + static_cast<size_t>(e) * w2s_exp;
+          p1d[e] = v_w1d + static_cast<size_t>(e) * w1d_exp;
+          p1s[e] = v_w1s + static_cast<size_t>(e) * w1s_exp;
+          p2d[e] = v_w2d + static_cast<size_t>(e) * w2d_exp;
+          p2s[e] = v_w2s + static_cast<size_t>(e) * w2s_exp;
         } else {
           const size_t ce = static_cast<size_t>(e - hot_m);
           p1d[e] = h_w1d + ce * w1d_exp;
@@ -893,17 +1048,56 @@ void Model::load_weights(const l0::Loader &loader, const std::string &model_dir)
           p2s[e] = h_w2s + ce * w2s_exp;
         }
       }
-      lw.exp_w1_data_ptrs = static_cast<const uint8_t **>(upload(c, p1d.data(), p1d.size() * sizeof(uint8_t *)));
-      lw.exp_w1_scale_ptrs = static_cast<const uint8_t **>(upload(c, p1s.data(), p1s.size() * sizeof(uint8_t *)));
-      lw.exp_w2_data_ptrs = static_cast<const uint8_t **>(upload(c, p2d.data(), p2d.size() * sizeof(uint8_t *)));
-      lw.exp_w2_scale_ptrs = static_cast<const uint8_t **>(upload(c, p2s.data(), p2s.size() * sizeof(uint8_t *)));
+      bind_ptrs(c, v_w1d, v_w1s, v_w2d, v_w2s,
+                static_cast<const uint8_t **>(upload(c, p1d.data(), p1d.size() * sizeof(uint8_t *))),
+                static_cast<const uint8_t **>(upload(c, p1s.data(), p1s.size() * sizeof(uint8_t *))),
+                static_cast<const uint8_t **>(upload(c, p2d.data(), p2d.size() * sizeof(uint8_t *))),
+                static_cast<const uint8_t **>(upload(c, p2s.data(), p2s.size() * sizeof(uint8_t *))));
     }
     for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
+  };
+
+  int moe_done = 0;
+  for (size_t bi = 0; bi < cfg_.blocks.size(); ++bi) {
+    const BlockSpec &bs = cfg_.blocks[bi];
+    if (!bs.has_ffn || !bs.is_moe) continue;
+    const std::string fp = "layers." + std::to_string(bs.ffn_sublayer) + ".";
+    load_one_moe_layer(fp, moe_done,
+                       [&](int c, uint8_t *w1d, uint8_t *w1s, uint8_t *w2d, uint8_t *w2s,
+                           const uint8_t **p1d, const uint8_t **p1s, const uint8_t **p2d, const uint8_t **p2s) {
+                         auto &lw = card_[c]->blocks[bi];
+                         lw.exp_w1_data = w1d;
+                         lw.exp_w1_scale = w1s;
+                         lw.exp_w2_data = w2d;
+                         lw.exp_w2_scale = w2s;
+                         lw.exp_w1_data_ptrs = p1d;
+                         lw.exp_w1_scale_ptrs = p1s;
+                         lw.exp_w2_data_ptrs = p2d;
+                         lw.exp_w2_scale_ptrs = p2s;
+                       });
     ++moe_done;
     if (moe_done % 7 == 0 || moe_done == cfg_.n_moe) {
       std::fprintf(stderr, "nemochonk: loaded %d/%d MoE layers (%.1fs)\n",
-                   moe_done, cfg_.n_moe, std::chrono::duration<double>(Clock::now() - t_exp0).count());
+                   moe_done, n_moe_total, std::chrono::duration<double>(Clock::now() - t_exp0).count());
     }
+  }
+  if (mtp_loaded_) {
+    load_one_moe_layer("mtp_layers.0.", moe_done,
+                       [&](int c, uint8_t *w1d, uint8_t *w1s, uint8_t *w2d, uint8_t *w2s,
+                           const uint8_t **p1d, const uint8_t **p1s, const uint8_t **p2d, const uint8_t **p2s) {
+                         auto &mw = card_[c]->mtp;
+                         mw.exp_w1_data = w1d;
+                         mw.exp_w1_scale = w1s;
+                         mw.exp_w2_data = w2d;
+                         mw.exp_w2_scale = w2s;
+                         mw.exp_w1_data_ptrs = p1d;
+                         mw.exp_w1_scale_ptrs = p1s;
+                         mw.exp_w2_data_ptrs = p2d;
+                         mw.exp_w2_scale_ptrs = p2s;
+                       });
+    ++moe_done;
+    std::fprintf(stderr, "nemochonk: loaded %d/%d MoE layers incl. MTP (%.1fs)\n",
+                 moe_done, n_moe_total, std::chrono::duration<double>(Clock::now() - t_exp0).count());
   }
   stats_.experts_s = std::chrono::duration<double>(Clock::now() - t_exp0).count();
   (void)local_q_dim;
@@ -923,7 +1117,7 @@ void Model::alloc_state_and_scratch() {
     auto &cm = *card_[c];
     auto &q = fab_.compute(static_cast<size_t>(c));
 
-    // GDP states
+    // GDP states (+ speculative verify snapshots & commit tables when MTP is loaded)
     cm.gdp_conv_state.resize(static_cast<size_t>(cfg_.n_linear));
     cm.gdp_ssm_state.resize(static_cast<size_t>(cfg_.n_linear));
     for (int i = 0; i < cfg_.n_linear; ++i) {
@@ -934,8 +1128,35 @@ void Model::alloc_state_and_scratch() {
       q.memset(cm.gdp_conv_state[static_cast<size_t>(i)], 0, cb);
       q.memset(cm.gdp_ssm_state[static_cast<size_t>(i)], 0, sb);
     }
+    if (mtp_loaded_) {
+      cm.gdp_conv_snap.resize(static_cast<size_t>(cfg_.n_linear));
+      cm.gdp_ssm_snap.resize(static_cast<size_t>(cfg_.n_linear));
+      std::vector<const bf16 *> csnap_h(cfg_.n_linear);
+      std::vector<bf16 *> cst_h(cfg_.n_linear);
+      std::vector<const float *> ssnap_h(cfg_.n_linear);
+      std::vector<float *> sst_h(cfg_.n_linear);
+      const size_t csb = static_cast<size_t>(kMaxVerifyRows) * 3 * qkv_ch_l * sizeof(bf16);
+      const size_t ssb = static_cast<size_t>(kMaxVerifyRows) * local_gdp_heads * cfg_.gdp_v_dim * cfg_.gdp_qk_dim * sizeof(float);
+      for (int i = 0; i < cfg_.n_linear; ++i) {
+        cm.gdp_conv_snap[static_cast<size_t>(i)] = static_cast<bf16 *>(cm.alloc(fab_, c, csb));
+        cm.gdp_ssm_snap[static_cast<size_t>(i)] = static_cast<float *>(cm.alloc(fab_, c, ssb));
+        csnap_h[i] = cm.gdp_conv_snap[static_cast<size_t>(i)];
+        cst_h[i] = cm.gdp_conv_state[static_cast<size_t>(i)];
+        ssnap_h[i] = cm.gdp_ssm_snap[static_cast<size_t>(i)];
+        sst_h[i] = cm.gdp_ssm_state[static_cast<size_t>(i)];
+      }
+      const size_t ptr_b = static_cast<size_t>(cfg_.n_linear) * sizeof(void *);
+      cm.gdp_conv_snap_ptrs = static_cast<const bf16 **>(cm.alloc(fab_, c, ptr_b));
+      cm.gdp_conv_state_ptrs = static_cast<bf16 **>(cm.alloc(fab_, c, ptr_b));
+      cm.gdp_ssm_snap_ptrs = static_cast<const float **>(cm.alloc(fab_, c, ptr_b));
+      cm.gdp_ssm_state_ptrs = static_cast<float **>(cm.alloc(fab_, c, ptr_b));
+      q.memcpy(cm.gdp_conv_snap_ptrs, csnap_h.data(), ptr_b);
+      q.memcpy(cm.gdp_conv_state_ptrs, cst_h.data(), ptr_b);
+      q.memcpy(cm.gdp_ssm_snap_ptrs, ssnap_h.data(), ptr_b);
+      q.memcpy(cm.gdp_ssm_state_ptrs, sst_h.data(), ptr_b);
+    }
 
-    // DSA KV caches + indexer K caches (INT8 + per-token FP32 scale OR BF16)
+    // DSA KV caches + indexer K caches (INT8 + per-token FP32 scale OR BF16) + 1 MTP DSA layer
     if (kv_int8_) {
       cm.dsa_k_cache_i8.resize(static_cast<size_t>(cfg_.n_attn));
       cm.dsa_k_scale.resize(static_cast<size_t>(cfg_.n_attn));
@@ -952,17 +1173,48 @@ void Model::alloc_state_and_scratch() {
         cm.dsa_idx_k_cache_i8[static_cast<size_t>(i)] = static_cast<int8_t *>(cm.alloc(fab_, c, n_toks * cfg_.dsa_idx_dim));
         cm.dsa_idx_k_scale[static_cast<size_t>(i)] = static_cast<float *>(cm.alloc(fab_, c, n_toks * sizeof(float)));
       }
+      if (mtp_loaded_) {
+        cm.mtp_k_cache_i8 = static_cast<int8_t *>(cm.alloc(fab_, c, n_toks * cfg_.head_dim));
+        cm.mtp_k_scale = static_cast<float *>(cm.alloc(fab_, c, n_toks * sizeof(float)));
+        cm.mtp_v_cache_i8 = static_cast<int8_t *>(cm.alloc(fab_, c, n_toks * cfg_.head_dim));
+        cm.mtp_v_scale = static_cast<float *>(cm.alloc(fab_, c, n_toks * sizeof(float)));
+        cm.mtp_idx_k_cache_i8 = static_cast<int8_t *>(cm.alloc(fab_, c, n_toks * cfg_.dsa_idx_dim));
+        cm.mtp_idx_k_scale = static_cast<float *>(cm.alloc(fab_, c, n_toks * sizeof(float)));
+      }
     } else {
       cm.dsa_k_cache.resize(static_cast<size_t>(cfg_.n_attn));
       cm.dsa_v_cache.resize(static_cast<size_t>(cfg_.n_attn));
       cm.dsa_idx_k_cache.resize(static_cast<size_t>(cfg_.n_attn));
+      const size_t kvb = static_cast<size_t>(slots_) * static_cast<size_t>(cap_) * cfg_.head_dim * sizeof(bf16);
+      const size_t ikb = static_cast<size_t>(slots_) * static_cast<size_t>(cap_) * cfg_.dsa_idx_dim * sizeof(bf16);
       for (int i = 0; i < cfg_.n_attn; ++i) {
-        const size_t kvb = static_cast<size_t>(slots_) * static_cast<size_t>(cap_) * cfg_.head_dim * sizeof(bf16);
-        const size_t ikb = static_cast<size_t>(slots_) * static_cast<size_t>(cap_) * cfg_.dsa_idx_dim * sizeof(bf16);
         cm.dsa_k_cache[static_cast<size_t>(i)] = static_cast<bf16 *>(cm.alloc(fab_, c, kvb));
         cm.dsa_v_cache[static_cast<size_t>(i)] = static_cast<bf16 *>(cm.alloc(fab_, c, kvb));
         cm.dsa_idx_k_cache[static_cast<size_t>(i)] = static_cast<bf16 *>(cm.alloc(fab_, c, ikb));
       }
+      if (mtp_loaded_) {
+        cm.mtp_k_cache = static_cast<bf16 *>(cm.alloc(fab_, c, kvb));
+        cm.mtp_v_cache = static_cast<bf16 *>(cm.alloc(fab_, c, kvb));
+        cm.mtp_idx_k_cache = static_cast<bf16 *>(cm.alloc(fab_, c, ikb));
+      }
+    }
+    if (mtp_loaded_) {
+      cm.last_h_slots = static_cast<bf16 *>(cm.alloc(fab_, c, static_cast<size_t>(slots_) * H * sizeof(bf16)));
+      cm.verify_h = static_cast<bf16 *>(cm.alloc(fab_, c, static_cast<size_t>(kMaxVerifyRows) * H * sizeof(bf16)));
+      cm.prefill_h = static_cast<bf16 *>(cm.alloc(fab_, c, static_cast<size_t>(max_rows) * H * sizeof(bf16)));
+      cm.mtp_e = static_cast<bf16 *>(cm.alloc(fab_, c, static_cast<size_t>(max_rows) * H * sizeof(bf16)));
+      cm.mtp_x = static_cast<bf16 *>(cm.alloc(fab_, c, static_cast<size_t>(max_rows) * H * sizeof(bf16)));
+      cm.mtp_h_in = static_cast<bf16 *>(cm.alloc(fab_, c, static_cast<size_t>(kMaxVerifyRows) * H * sizeof(bf16)));
+      cm.mtp_h_out = static_cast<bf16 *>(cm.alloc(fab_, c, static_cast<size_t>(kMaxVerifyRows) * H * sizeof(bf16)));
+      cm.mtp_h_gather = static_cast<bf16 *>(cm.alloc(fab_, c, static_cast<size_t>(kMaxVerifyRows) * H * sizeof(bf16)));
+      cm.mtp_h_chain[0] = static_cast<bf16 *>(cm.alloc(fab_, c, static_cast<size_t>(kMaxVerifyRows) * H * sizeof(bf16)));
+      cm.mtp_h_chain[1] = static_cast<bf16 *>(cm.alloc(fab_, c, static_cast<size_t>(kMaxVerifyRows) * H * sizeof(bf16)));
+      cm.mtp_tok[0] = static_cast<int32_t *>(cm.alloc(fab_, c, static_cast<size_t>(kMaxVerifyRows) * sizeof(int32_t)));
+      cm.mtp_tok[1] = static_cast<int32_t *>(cm.alloc(fab_, c, static_cast<size_t>(kMaxVerifyRows) * sizeof(int32_t)));
+      cm.d_draft_out = static_cast<int32_t *>(cm.alloc(fab_, c, static_cast<size_t>(8) * kMaxVerifyRows * sizeof(int32_t)));
+      cm.d_seg_slots = static_cast<int32_t *>(cm.alloc(fab_, c, static_cast<size_t>(kMaxVerifyRows) * sizeof(int32_t)));
+      cm.d_seg_keep = static_cast<int32_t *>(cm.alloc(fab_, c, static_cast<size_t>(kMaxVerifyRows) * sizeof(int32_t)));
+      cm.d_gather_rows = static_cast<int32_t *>(cm.alloc(fab_, c, static_cast<size_t>(kMaxVerifyRows) * sizeof(int32_t)));
     }
 
     // Scratch buffers
@@ -1053,6 +1305,12 @@ void Model::alloc_state_and_scratch() {
   h_tokens_ = static_cast<int32_t *>(fab_.alloc_host(static_cast<size_t>(max_rows) * sizeof(int32_t)));
   h_slots_ = static_cast<int32_t *>(fab_.alloc_host(static_cast<size_t>(max_rows) * sizeof(int32_t)));
   h_positions_ = static_cast<int64_t *>(fab_.alloc_host(static_cast<size_t>(max_rows) * sizeof(int64_t)));
+  h_seg_slots_ = static_cast<int32_t *>(fab_.alloc_host(static_cast<size_t>(kMaxVerifyRows) * sizeof(int32_t)));
+  h_seg_keep_ = static_cast<int32_t *>(fab_.alloc_host(static_cast<size_t>(kMaxVerifyRows) * sizeof(int32_t)));
+  h_gather_rows_ = static_cast<int32_t *>(fab_.alloc_host(static_cast<size_t>(kMaxVerifyRows) * sizeof(int32_t)));
+  h_lm_gather_ = static_cast<int32_t *>(fab_.alloc_host(static_cast<size_t>(kMaxVerifyRows) * sizeof(int32_t)));
+  h_slots_chain_ = static_cast<int32_t *>(fab_.alloc_host(static_cast<size_t>(kMaxVerifyRows) * sizeof(int32_t)));
+  h_positions_chain_ = static_cast<int64_t *>(fab_.alloc_host(static_cast<size_t>(8) * kMaxVerifyRows * sizeof(int64_t)));
 
   // Link peer mailboxes across cards 0 and 1 (BF16 wire halves PCIe exchange bytes)
   for (int c = 0; c < nc_; ++c) {
@@ -1073,7 +1331,8 @@ void Model::alloc_state_and_scratch() {
     card_[c]->split.stage = card_[c]->split_stage;
     card_[c]->split.cards = nc_;
     card_[c]->split.card = c;
-    void *peer_bufs[4] = {card_[c]->split_recv, card_[c]->y_attn, card_[c]->y_sh, card_[c]->z_out};
+    void *peer_bufs[5] = {card_[c]->split_recv, card_[c]->y_attn, card_[c]->y_sh, card_[c]->z_out,
+                          mtp_loaded_ ? card_[c]->mtp_x : card_[c]->y_attn};
     fab_.ready_for_peer_copies(static_cast<size_t>(c), peer_bufs);
   }
 }
@@ -1138,7 +1397,7 @@ void Model::begin_sequence(int slot) {
 }
 
 void Model::run_blocks(int rows, bool is_prefill, int prefill_slot, int64_t pos0,
-                       int64_t decode_grid_len) {
+                       int64_t decode_grid_len, int verify_n_segs, int verify_seg_rows) {
   const int H = cfg_.hidden;
   const int S = cfg_.num_residuals;
   const float eps = static_cast<float>(cfg_.norm_eps);
@@ -1198,6 +1457,13 @@ void Model::run_blocks(int rows, bool is_prefill, int prefill_slot, int64_t pos0
           ec = gdp_conv1d_silu_prefill(q, rows, qkv_ch_l, qkv_gate_stride, cm.qkv_f32, lw.gdp_conv_w, conv_st, cm.qkv_bf16);
           er = gdp_recurrence_prefill(q, rows, local_gdp_heads, cfg_.gdp_qk_dim, cfg_.gdp_v_dim, cfg_.gdp_householder,
                                       cm.qkv_bf16, cm.decay_beta_f32, lw.gdp_a_log, lw.gdp_dt_bias, ssm_st, cm.gdp_o);
+        } else if (verify_n_segs > 0) {
+          const size_t li = static_cast<size_t>(bs.linear_idx);
+          ec = gdp_conv1d_silu_verify(q, verify_n_segs, verify_seg_rows, qkv_ch_l, qkv_gate_stride, cm.d_seg_slots,
+                                      cm.qkv_f32, lw.gdp_conv_w, cm.gdp_conv_state[li], cm.gdp_conv_snap[li], cm.qkv_bf16);
+          er = gdp_recurrence_verify(q, verify_n_segs, verify_seg_rows, local_gdp_heads, cfg_.gdp_qk_dim, cfg_.gdp_v_dim,
+                                     cfg_.gdp_householder, cm.d_seg_slots, cm.qkv_bf16, cm.decay_beta_f32,
+                                     lw.gdp_a_log, lw.gdp_dt_bias, cm.gdp_ssm_state[li], cm.gdp_ssm_snap[li], cm.gdp_o);
         } else {
           ec = gdp_conv1d_silu_decode(q, rows, qkv_ch_l, qkv_gate_stride, cm.d_slots, cm.qkv_f32, lw.gdp_conv_w,
                                       cm.gdp_conv_state[static_cast<size_t>(bs.linear_idx)], cm.qkv_bf16);
@@ -1496,7 +1762,7 @@ void Model::run_blocks(int rows, bool is_prefill, int prefill_slot, int64_t pos0
   }
 }
 
-void Model::run_head(int rows, int last_row_only) {
+void Model::run_head(int rows, int last_row_only, bool save_prefill_h, int save_last_slot, bool save_verify_h) {
   const int H = cfg_.hidden;
   const int S = cfg_.num_residuals;
   const float eps = static_cast<float>(cfg_.norm_eps);
@@ -1506,6 +1772,17 @@ void Model::run_head(int rows, int last_row_only) {
   for (int c = 0; c < nc_; ++c) {
     auto &q = fab_.compute(static_cast<size_t>(c));
     auto &cm = *card_[c];
+    if (save_prefill_h) {
+      // Megatron MTP receives the pre-final_norm wide-residual readout h.
+      wide_read_raw(q, rows, H, S, cm.R, cm.readout_logit, cm.prefill_h);
+      if (save_last_slot >= 0) {
+        q.memcpy(cm.last_h_slots + static_cast<size_t>(save_last_slot) * H,
+                 cm.prefill_h + static_cast<size_t>(rows - 1) * H, static_cast<size_t>(H) * sizeof(bf16));
+      }
+    }
+    if (save_verify_h) {
+      wide_read_raw(q, head_rows, H, S, cm.R + r_off, cm.readout_logit, cm.verify_h);
+    }
     auto e1 = wide_read_rmsnorm(q, head_rows, H, S, cm.R + r_off, cm.readout_logit, cm.final_norm, eps, cm.x_attn);
     auto e2 = gemm_card_ev(c, head_rows, cm.x_attn, cm.lm_head, cm.logits_f32);
     auto e3 = k::greedy_pick(q, cm.logits_f32, cm.vocab_local, head_rows, cm.vocab_local, cm.vocab_base,
@@ -1520,7 +1797,220 @@ void Model::run_head(int rows, int last_row_only) {
   last_pick_row_ = 0;
 }
 
-void Model::prefill(int slot, const int32_t *tokens, int n) {
+void Model::run_mtp_prefill_kv(int slot, int64_t pos0, int rows, const int32_t *next_tokens) {
+  if (!mtp_loaded_ || rows <= 0) return;
+  const int H = cfg_.hidden;
+  const float eps = static_cast<float>(cfg_.norm_eps);
+  const int local_q_dim = (cfg_.q_heads / nc_) * cfg_.head_dim;
+  const int kv_dim = cfg_.kv_heads * cfg_.head_dim;
+  const int dsa_stride = local_q_dim + 2 * kv_dim + cfg_.dsa_idx_dim;
+  const size_t slot_tok_off = static_cast<size_t>(slot) * static_cast<size_t>(cap_);
+
+  // Card 0 holds mtp_linear[:, 0:H] (embedding half), Card 1 holds mtp_linear[:, H:2H] (hidden half).
+  std::memcpy(h_tokens_, next_tokens, static_cast<size_t>(rows) * sizeof(int32_t));
+  for (int c = 0; c < nc_; ++c) {
+    auto &q = fab_.compute(static_cast<size_t>(c));
+    auto &cm = *card_[c];
+    if (c == 0) {
+      q.memcpy(cm.d_tokens, h_tokens_, static_cast<size_t>(rows) * sizeof(int32_t));
+      k::embed_gather(q, embed_host_, cm.d_tokens, rows, H, 1, cm.mtp_e);
+      rmsnorm_bf16(q, rows, H, cm.mtp_e, cm.mtp.norm_e, eps, cm.x_attn);
+    } else {
+      rmsnorm_bf16(q, rows, H, cm.prefill_h, cm.mtp.norm_h, eps, cm.x_attn);
+    }
+    gemm_card(c, rows, cm.x_attn, cm.mtp.linear_half, cm.part_hidden);
+  }
+  {
+    float *parts[kMaxCards] = {card_[0]->part_hidden, card_[1]->part_hidden};
+    bf16 *outs[kMaxCards] = {card_[0]->mtp_x, card_[1]->mtp_x};
+    (void)all_reduce(rows, H, parts, outs);
+  }
+  for (int c = 0; c < nc_; ++c) {
+    auto &q = fab_.compute(static_cast<size_t>(c));
+    auto &cm = *card_[c];
+    rmsnorm_bf16(q, rows, H, cm.mtp_x, cm.mtp.attn_norm, eps, cm.x_attn);
+    gemm_card(c, rows, cm.x_attn, cm.mtp.dsa_wqkv_idxk, cm.qkv_f32);
+    const float *k_src = cm.qkv_f32 + local_q_dim;
+    const float *v_src = cm.qkv_f32 + local_q_dim + kv_dim;
+    const float *ik_src = cm.qkv_f32 + local_q_dim + 2 * kv_dim;
+    if (kv_int8_) {
+      dsa_kv_write_i8_prefill(q, rows, cfg_.head_dim, pos0, k_src, v_src, dsa_stride,
+                              cm.mtp_k_cache_i8 + slot_tok_off * cfg_.head_dim, cm.mtp_k_scale + slot_tok_off,
+                              cm.mtp_v_cache_i8 + slot_tok_off * cfg_.head_dim, cm.mtp_v_scale + slot_tok_off);
+      layernorm_f32_to_bf16(q, rows, cfg_.dsa_idx_dim, ik_src, dsa_stride, cm.mtp.idx_k_norm_w, cm.mtp.idx_k_norm_b,
+                            static_cast<float>(cfg_.dsa_norm_eps), cm.idx_k_bf16);
+      dsa_idx_k_write_i8_prefill(q, rows, cfg_.dsa_idx_dim, pos0, cm.idx_k_bf16,
+                                 cm.mtp_idx_k_cache_i8 + slot_tok_off * cfg_.dsa_idx_dim,
+                                 cm.mtp_idx_k_scale + slot_tok_off);
+    } else {
+      dsa_kv_write_prefill(q, rows, cfg_.head_dim, pos0, k_src, v_src, dsa_stride,
+                           cm.mtp_k_cache + slot_tok_off * cfg_.head_dim,
+                           cm.mtp_v_cache + slot_tok_off * cfg_.head_dim);
+      layernorm_f32_to_bf16(q, rows, cfg_.dsa_idx_dim, ik_src, dsa_stride, cm.mtp.idx_k_norm_w, cm.mtp.idx_k_norm_b,
+                            static_cast<float>(cfg_.dsa_norm_eps), cm.idx_k_bf16);
+      dsa_idx_k_write_prefill(q, rows, cfg_.dsa_idx_dim, pos0, cm.idx_k_bf16,
+                              cm.mtp_idx_k_cache + slot_tok_off * cfg_.dsa_idx_dim);
+    }
+  }
+}
+
+void Model::run_mtp_step(int rows, bool kv_only, int lm_rows, const int32_t *const d_lm_gather[kMaxCards],
+                         const bf16 *const h_in[kMaxCards], const int32_t *const tok_in[kMaxCards],
+                         int out_buf, int64_t decode_grid_len) {
+  const int H = cfg_.hidden;
+  const float eps = static_cast<float>(cfg_.norm_eps);
+  const float clamp_scale = static_cast<float>(cfg_.clamp_scale);
+  const float routed_scale = static_cast<float>(cfg_.routed_scale);
+  const int local_q_heads = cfg_.q_heads / nc_;
+  const int local_q_dim = local_q_heads * cfg_.head_dim;
+  const int kv_dim = cfg_.kv_heads * cfg_.head_dim;
+  const int dsa_stride = local_q_dim + 2 * kv_dim + cfg_.dsa_idx_dim;
+  const int shared_inter_l = cfg_.shared_inter / nc_;
+  const int moe_inter_l = cfg_.moe_inter / nc_;
+
+  // 1. Input fusion: mtp_linear . [norm_e(e) | norm_h(h)] via TP2 col-split (card 0 = e, card 1 = h).
+  for (int c = 0; c < nc_; ++c) {
+    auto &q = fab_.compute(static_cast<size_t>(c));
+    auto &cm = *card_[c];
+    if (c == 0) {
+      k::embed_gather(q, embed_host_, tok_in[c], rows, H, 1, cm.mtp_e);
+      rmsnorm_bf16(q, rows, H, cm.mtp_e, cm.mtp.norm_e, eps, cm.x_attn);
+    } else {
+      rmsnorm_bf16(q, rows, H, h_in[c], cm.mtp.norm_h, eps, cm.x_attn);
+    }
+    gemm_card(c, rows, cm.x_attn, cm.mtp.linear_half, cm.part_hidden);
+  }
+  {
+    float *parts[kMaxCards] = {card_[0]->part_hidden, card_[1]->part_hidden};
+    bf16 *outs[kMaxCards] = {card_[0]->mtp_x, card_[1]->mtp_x};
+    (void)all_reduce(rows, H, parts, outs);
+  }
+
+  // 2. DSA MQA + KV/indexer update (+ pre-attention shortcut MoE pre-norm!)
+  for (int c = 0; c < nc_; ++c) {
+    auto &q = fab_.compute(static_cast<size_t>(c));
+    auto &cm = *card_[c];
+    const auto &mw = cm.mtp;
+    rmsnorm_bf16(q, rows, H, cm.mtp_x, mw.attn_norm, eps, cm.x_attn);
+    if (!kv_only) rmsnorm_bf16(q, rows, H, cm.mtp_x, mw.shortcut_norm, eps, cm.x_shortcut);
+    gemm_card(c, rows, cm.x_attn, mw.dsa_wqkv_idxk, cm.qkv_f32);
+    const float *k_src = cm.qkv_f32 + local_q_dim;
+    const float *v_src = cm.qkv_f32 + local_q_dim + kv_dim;
+    const float *ik_src = cm.qkv_f32 + local_q_dim + 2 * kv_dim;
+    if (kv_int8_) {
+      dsa_kv_write_i8_decode(q, rows, cfg_.head_dim, cap_, cm.d_slots, cm.d_positions, k_src, v_src, dsa_stride,
+                             cm.mtp_k_cache_i8, cm.mtp_k_scale, cm.mtp_v_cache_i8, cm.mtp_v_scale);
+      layernorm_f32_to_bf16(q, rows, cfg_.dsa_idx_dim, ik_src, dsa_stride, mw.idx_k_norm_w, mw.idx_k_norm_b,
+                            static_cast<float>(cfg_.dsa_norm_eps), cm.idx_k_bf16);
+      dsa_idx_k_write_i8_decode(q, rows, cfg_.dsa_idx_dim, cap_, cm.d_slots, cm.d_positions, cm.idx_k_bf16,
+                                cm.mtp_idx_k_cache_i8, cm.mtp_idx_k_scale);
+    } else {
+      dsa_kv_write_decode(q, rows, cfg_.head_dim, cap_, cm.d_slots, cm.d_positions, k_src, v_src, dsa_stride,
+                          cm.mtp_k_cache, cm.mtp_v_cache);
+      layernorm_f32_to_bf16(q, rows, cfg_.dsa_idx_dim, ik_src, dsa_stride, mw.idx_k_norm_w, mw.idx_k_norm_b,
+                            static_cast<float>(cfg_.dsa_norm_eps), cm.idx_k_bf16);
+      dsa_idx_k_write_decode(q, rows, cfg_.dsa_idx_dim, cap_, cm.d_slots, cm.d_positions, cm.idx_k_bf16,
+                             cm.mtp_idx_k_cache);
+    }
+    if (kv_only) continue;
+
+    const int32_t *topk_ptr = nullptr;
+    if (decode_grid_len > 0) {
+      layernorm_bf16(q, rows, H, cm.x_attn, mw.idx_q_norm_w, mw.idx_q_norm_b,
+                     static_cast<float>(cfg_.dsa_norm_eps), cm.idx_q_in);
+      gemm_card(c, rows, cm.idx_q_in, mw.idx_wq_b, cm.idx_q_f32);
+      gemm_card(c, rows, cm.x_attn, mw.idx_weights_proj, cm.idx_w_f32);
+      if (kv_int8_) {
+        dsa_indexer_topk_i8_decode(q, rows, cfg_.dsa_idx_heads, cfg_.dsa_idx_dim, cfg_.dsa_topk,
+                                   cap_, decode_grid_len, cm.d_slots, cm.d_positions,
+                                   cm.idx_q_f32, cm.idx_w_f32, 16,
+                                   cm.mtp_idx_k_cache_i8, cm.mtp_idx_k_scale, cm.idx_scores, cm.idx_topk);
+      } else {
+        dsa_indexer_topk_decode(q, rows, cfg_.dsa_idx_heads, cfg_.dsa_idx_dim, cfg_.dsa_topk,
+                                cap_, decode_grid_len, cm.d_slots, cm.d_positions,
+                                cm.idx_q_f32, cm.idx_w_f32, 16, cm.mtp_idx_k_cache, cm.idx_scores, cm.idx_topk);
+      }
+      topk_ptr = cm.idx_topk;
+    }
+    if (kv_int8_) {
+      dsa_mqa_i8_decode(q, rows, local_q_heads, cfg_.head_dim, cap_, cm.d_slots, cm.d_positions,
+                        cm.qkv_f32, dsa_stride, cm.mtp_k_cache_i8, cm.mtp_k_scale,
+                        cm.mtp_v_cache_i8, cm.mtp_v_scale, topk_ptr, cfg_.dsa_topk, cm.gdp_o);
+    } else {
+      dsa_mqa_decode(q, rows, local_q_heads, cfg_.head_dim, cap_, cm.d_slots, cm.d_positions,
+                     cm.qkv_f32, dsa_stride, cm.mtp_k_cache, cm.mtp_v_cache, topk_ptr, cfg_.dsa_topk, cm.gdp_o);
+    }
+    gemm_card(c, rows, cm.gdp_o, mw.dsa_wo, cm.part_hidden);
+  }
+  if (kv_only) return;
+
+  {
+    float *parts[kMaxCards] = {card_[0]->part_hidden, card_[1]->part_hidden};
+    bf16 *outs[kMaxCards] = {card_[0]->y_attn, card_[1]->y_attn};
+    (void)all_reduce(rows, H, parts, outs);
+  }
+
+  // 3. Residual add + Shared FFN + Shortcut Routed MoE
+  for (int c = 0; c < nc_; ++c) {
+    auto &q = fab_.compute(static_cast<size_t>(c));
+    auto &cm = *card_[c];
+    const auto &mw = cm.mtp;
+    residual_add_bf16(q, static_cast<size_t>(rows) * H, cm.mtp_x, cm.y_attn, nullptr, cm.mtp_x);
+    rmsnorm_bf16(q, rows, H, cm.mtp_x, mw.ffn_norm, eps, cm.x_ffn);
+    gemm_card(c, rows, cm.x_ffn, mw.shared_w1, cm.qkv_f32);
+    clamped_relu2_f32_to_bf16(q, static_cast<size_t>(rows) * shared_inter_l, cm.qkv_f32, cm.qkv_bf16, clamp_scale);
+    gemm_card(c, rows, cm.qkv_bf16, mw.shared_w2, cm.part_hidden);
+  }
+  {
+    float *parts[kMaxCards] = {card_[0]->part_hidden, card_[1]->part_hidden};
+    bf16 *outs[kMaxCards] = {card_[0]->y_sh, card_[1]->y_sh};
+    (void)all_reduce(rows, H, parts, outs);
+  }
+  for (int c = 0; c < nc_; ++c) {
+    auto &q = fab_.compute(static_cast<size_t>(c));
+    auto &cm = *card_[c];
+    const auto &mw = cm.mtp;
+    gemm_card(c, rows, cm.x_shortcut, mw.router_gate, cm.router_logits);
+    gemm_card(c, rows, cm.x_shortcut, mw.routed_down, cm.part_latent);
+    moe_route_sigmoid(q, rows, cfg_.num_experts, cfg_.topk, routed_scale,
+                      cm.router_logits, mw.router_bias, cm.topk_ids, cm.topk_weights,
+                      cm.part_latent, cm.z_in, cfg_.latent_dim);
+    const MoeTileScratch *ts = (rows > 8) ? &cm.moe_tiles : nullptr;
+    if (ts) moe_build_tiles(q, rows, cfg_.topk, cfg_.num_experts, cm.topk_ids, *ts);
+    moe_mxfp4_w1_act(q, rows, cfg_.topk, moe_inter_l, cfg_.latent_dim, clamp_scale,
+                     cm.z_in, cm.topk_ids, mw.exp_w1_data_ptrs, mw.exp_w1_scale_ptrs, cm.moe_h, ts, cfg_.num_experts);
+    moe_mxfp4_w2_accum(q, rows, cfg_.topk, moe_inter_l, cfg_.latent_dim,
+                       cm.moe_h, cm.topk_ids, cm.topk_weights, mw.exp_w2_data_ptrs, mw.exp_w2_scale_ptrs,
+                       cm.part_latent, ts, cfg_.num_experts);
+  }
+  {
+    float *parts[kMaxCards] = {card_[0]->part_latent, card_[1]->part_latent};
+    bf16 *outs[kMaxCards] = {card_[0]->z_out, card_[1]->z_out};
+    (void)all_reduce(rows, cfg_.latent_dim, parts, outs);
+  }
+  for (int c = 0; c < nc_; ++c) {
+    auto &q = fab_.compute(static_cast<size_t>(c));
+    auto &cm = *card_[c];
+    const auto &mw = cm.mtp;
+    rmsnorm_bf16(q, rows, cfg_.latent_dim, cm.z_out, mw.routed_norm, eps, cm.z_norm);
+    gemm_card(c, rows, cm.z_norm, mw.routed_up, cm.part_hidden);
+    residual_add_bf16(q, static_cast<size_t>(rows) * H, cm.mtp_x, cm.y_sh, cm.part_hidden, cm.mtp_h_out);
+
+    // 4. Gather rows needing draft picks, apply mtp_norm, run shared lm_head + greedy_pick
+    const bf16 *src = cm.mtp_h_out;
+    if (d_lm_gather != nullptr) {
+      gather_rows_bf16(q, lm_rows, H, cm.mtp_h_out, d_lm_gather[c], cm.mtp_h_gather);
+      src = cm.mtp_h_gather;
+    }
+    rmsnorm_bf16(q, lm_rows, H, src, mw.out_norm, eps, cm.x_attn);
+    q.memcpy(cm.mtp_h_chain[out_buf], cm.x_attn, static_cast<size_t>(lm_rows) * H * sizeof(bf16));
+    gemm_card(c, lm_rows, cm.x_attn, cm.lm_head, cm.logits_f32);
+    k::greedy_pick(q, cm.logits_f32, cm.vocab_local, lm_rows, cm.vocab_local, cm.vocab_base,
+                   cm.pick_scratch, &cm.pick_wire, cm.mtp_tok[out_buf]);
+  }
+}
+
+void Model::prefill(int slot, const int32_t *tokens, int n, int32_t next_tok) {
   if (slot < 0 || slot >= slots_) throw std::out_of_range("nemochonk: bad slot");
   if (n <= 0 || n > chunk_) throw std::invalid_argument("nemochonk: prefill n out of range");
   const int64_t pos0 = pos_[static_cast<size_t>(slot)];
@@ -1535,7 +2025,16 @@ void Model::prefill(int slot, const int32_t *tokens, int n) {
     if (c == 0) prof_rec(kProfEmbed, ee);
   }
   run_blocks(n, true, slot, pos0, 0);
-  run_head(n, 1);
+  run_head(n, 1, /*save_prefill_h=*/mtp_loaded_, /*save_last_slot=*/(mtp_loaded_ && next_tok < 0) ? slot : -1, false);
+  if (mtp_loaded_) {
+    const int kv_rows = (next_tok >= 0) ? n : (n - 1);
+    if (kv_rows > 0) {
+      std::vector<int32_t> nxt(static_cast<size_t>(kv_rows));
+      for (int i = 0; i < n - 1; ++i) nxt[static_cast<size_t>(i)] = tokens[i + 1];
+      if (next_tok >= 0) nxt[static_cast<size_t>(n - 1)] = next_tok;
+      run_mtp_prefill_kv(slot, pos0, kv_rows, nxt.data());
+    }
+  }
   if (prof_) {
     for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
     prof_flush("prefill", std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
@@ -1625,14 +2124,16 @@ void Model::step(const std::vector<int> &slots, const int32_t *tokens) {
       }
       for (int c = 0; c < nc_; ++c) g[static_cast<size_t>(c)].end_recording();
       Graphs::Entry ent;
-      ent.end_parity = wire_parity_;
+      ent.end_wire_parity = wire_parity_;
+      ent.end_rows_wire_parity = rows_wire_parity_;
       wire_parity_ = start_par;
       ent.exec.reserve(static_cast<size_t>(nc_));
       for (int c = 0; c < nc_; ++c) ent.exec.push_back(g[static_cast<size_t>(c)].finalize());
       it = graphs_->map.emplace(key, std::move(ent)).first;
     }
     for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).ext_oneapi_graph(it->second.exec[static_cast<size_t>(c)]);
-    wire_parity_ = it->second.end_parity;
+    wire_parity_ = it->second.end_wire_parity;
+    rows_wire_parity_ = it->second.end_rows_wire_parity;
     last_rows_ = batch;
     last_pick_row_ = 0;
     for (int b = 0; b < batch; ++b) pos_[static_cast<size_t>(h_slots_[b])]++;
@@ -1675,6 +2176,351 @@ void Model::logits(int rows, std::vector<float> &out) {
     }
   }
   for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
+}
+
+std::vector<int32_t> Model::first_drafts(int slot, int32_t first, int depth) {
+  if (!mtp_loaded_ || slot < 0 || slot >= slots_) return {};
+  const int64_t p_last = pos_[static_cast<size_t>(slot)] - 1;
+  if (p_last < 0) return {};
+  const int max_d = static_cast<int>(std::min<int64_t>(std::clamp(depth, 0, mtp_depth_), std::max<int64_t>(0, cap_ - pos_[static_cast<size_t>(slot)] - 1)));
+  const int H = cfg_.hidden;
+
+  auto calc_grid_len = [&](int64_t pos_val) -> int64_t {
+    if (pos_val + 1 <= cfg_.dsa_topk) return 0;
+    if (!card_[0]->idx_scores) {
+      for (int c = 0; c < nc_; ++c) {
+        card_[c]->idx_scores = static_cast<float *>(
+            card_[c]->alloc(fab_, c, static_cast<size_t>(kIdxScoreBatch) * static_cast<size_t>(cap_) * sizeof(float)));
+      }
+    }
+    return std::min<int64_t>(cap_, pos_val + 1);
+  };
+
+  // Pass 1: (last_h_slots[slot], first) at MTP KV pos = p_last
+  h_tokens_[0] = first;
+  h_slots_[0] = slot;
+  h_positions_[0] = p_last;
+  const bf16 *h_ptrs[kMaxCards];
+  const int32_t *t_ptrs[kMaxCards];
+  for (int c = 0; c < nc_; ++c) {
+    auto &q = fab_.compute(static_cast<size_t>(c));
+    q.memcpy(card_[c]->d_tokens, h_tokens_, sizeof(int32_t));
+    q.memcpy(card_[c]->d_slots, h_slots_, sizeof(int32_t));
+    q.memcpy(card_[c]->d_positions, h_positions_, sizeof(int64_t));
+    h_ptrs[c] = card_[c]->last_h_slots + static_cast<size_t>(slot) * H;
+    t_ptrs[c] = card_[c]->d_tokens;
+  }
+  run_mtp_step(1, /*kv_only=*/(max_d == 0), 1, nullptr, h_ptrs, t_ptrs, 0, calc_grid_len(p_last));
+  if (max_d == 0) {
+    for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
+    return {};
+  }
+
+  std::vector<int32_t> out(static_cast<size_t>(max_d));
+  fab_.compute(0).memcpy(&out[0], card_[0]->mtp_tok[0], sizeof(int32_t));
+  int cur_buf = 0;
+  for (int d = 1; d < max_d; ++d) {
+    const int nxt_buf = cur_buf ^ 1;
+    const int64_t p_d = p_last + d;
+    h_positions_[0] = p_d;
+    for (int c = 0; c < nc_; ++c) {
+      fab_.compute(static_cast<size_t>(c)).memcpy(card_[c]->d_positions, h_positions_, sizeof(int64_t));
+      h_ptrs[c] = card_[c]->mtp_h_chain[cur_buf];
+      t_ptrs[c] = card_[c]->mtp_tok[cur_buf];
+    }
+    run_mtp_step(1, false, 1, nullptr, h_ptrs, t_ptrs, nxt_buf, calc_grid_len(p_d));
+    fab_.compute(0).memcpy(&out[static_cast<size_t>(d)], card_[0]->mtp_tok[nxt_buf], sizeof(int32_t));
+    cur_buf = nxt_buf;
+  }
+  for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
+  return out;
+}
+
+void Model::verify_batch(const std::vector<VerifySeg> &segs) {
+  if (!mtp_loaded_) throw std::runtime_error("nemochonk: verify_batch called without MTP loaded");
+  const int n_segs = static_cast<int>(segs.size());
+  if (n_segs <= 0 || n_segs > slots_) throw std::invalid_argument("nemochonk: verify_batch bad n_segs");
+  const int seg_rows = segs[0].rows;
+  const int total_rows = n_segs * seg_rows;
+  if (seg_rows <= 0 || total_rows > kMaxVerifyRows)
+    throw std::invalid_argument("nemochonk: verify_batch total_rows exceeds kMaxVerifyRows");
+
+  verify_slots_.resize(static_cast<size_t>(n_segs));
+  verify_pos0_.resize(static_cast<size_t>(n_segs));
+  verify_seg_rows_ = seg_rows;
+
+  int64_t max_len = 0;
+  for (int s = 0; s < n_segs; ++s) {
+    if (segs[static_cast<size_t>(s)].rows != seg_rows)
+      throw std::invalid_argument("nemochonk: verify_batch requires uniform seg_rows");
+    const int slot = segs[static_cast<size_t>(s)].slot;
+    if (slot < 0 || slot >= slots_) throw std::out_of_range("nemochonk: bad slot in verify_batch");
+    const int64_t p0 = pos_[static_cast<size_t>(slot)];
+    if (p0 + seg_rows > cap_) throw std::runtime_error("nemochonk: context capacity exceeded in verify_batch");
+    verify_slots_[static_cast<size_t>(s)] = slot;
+    verify_pos0_[static_cast<size_t>(s)] = p0;
+    h_seg_slots_[s] = slot;
+    for (int j = 0; j < seg_rows; ++j) {
+      const int row = s * seg_rows + j;
+      h_tokens_[row] = segs[static_cast<size_t>(s)].tokens[j];
+      h_slots_[row] = slot;
+      h_positions_[row] = p0 + j;
+    }
+    max_len = std::max(max_len, p0 + seg_rows);
+  }
+
+  int sparse_bucket = 0;
+  int64_t decode_grid_len = 0;
+  if (max_len > cfg_.dsa_topk) {
+    decode_grid_len = std::min<int64_t>(cap_, static_cast<int64_t>(cfg_.dsa_topk) * 2);
+    sparse_bucket = 1;
+    while (decode_grid_len < max_len && decode_grid_len < cap_) {
+      decode_grid_len = std::min<int64_t>(cap_, decode_grid_len * 2);
+      ++sparse_bucket;
+    }
+    if (!card_[0]->idx_scores) {
+      for (int c = 0; c < nc_; ++c) {
+        card_[c]->idx_scores = static_cast<float *>(
+            card_[c]->alloc(fab_, c, static_cast<size_t>(kIdxScoreBatch) * static_cast<size_t>(cap_) * sizeof(float)));
+      }
+    }
+  }
+
+  if (use_graphs_ && total_rows <= kMaxVerifyRows) {
+    namespace sx = sycl::ext::oneapi::experimental;
+    if (!graphs_) graphs_ = std::make_unique<Graphs>();
+    const int start_p = (total_rows <= 8) ? wire_parity_ : rows_wire_parity_;
+    const auto key = std::make_tuple(n_segs, seg_rows, start_p, sparse_bucket);
+    auto it = graphs_->verify_map.find(key);
+    if (it == graphs_->verify_map.end()) {
+      for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
+      const int saved_wp = wire_parity_;
+      const int saved_rwp = rows_wire_parity_;
+      std::vector<sx::command_graph<sx::graph_state::modifiable>> g;
+      g.reserve(static_cast<size_t>(nc_));
+      for (int c = 0; c < nc_; ++c) {
+        g.emplace_back(fab_.compute(static_cast<size_t>(c)).get_context(),
+                       fab_.compute(static_cast<size_t>(c)).get_device());
+      }
+      for (int c = 0; c < nc_; ++c) g[static_cast<size_t>(c)].begin_recording(fab_.compute(static_cast<size_t>(c)));
+      try {
+        for (int c = 0; c < nc_; ++c) {
+          auto &q = fab_.compute(static_cast<size_t>(c));
+          q.memcpy(card_[c]->d_tokens, h_tokens_, static_cast<size_t>(total_rows) * sizeof(int32_t));
+          q.memcpy(card_[c]->d_slots, h_slots_, static_cast<size_t>(total_rows) * sizeof(int32_t));
+          q.memcpy(card_[c]->d_positions, h_positions_, static_cast<size_t>(total_rows) * sizeof(int64_t));
+          q.memcpy(card_[c]->d_seg_slots, h_seg_slots_, static_cast<size_t>(n_segs) * sizeof(int32_t));
+          k::embed_gather(q, embed_host_, card_[c]->d_tokens, total_rows, cfg_.hidden, cfg_.num_residuals, card_[c]->R);
+        }
+        run_blocks(total_rows, false, -1, 0, decode_grid_len, n_segs, seg_rows);
+        run_head(total_rows, 0, false, -1, /*save_verify_h=*/true);
+      } catch (...) {
+        wire_parity_ = saved_wp;
+        rows_wire_parity_ = saved_rwp;
+        for (int c = 0; c < nc_; ++c) g[static_cast<size_t>(c)].end_recording();
+        throw;
+      }
+      for (int c = 0; c < nc_; ++c) g[static_cast<size_t>(c)].end_recording();
+      Graphs::Entry ent;
+      ent.end_wire_parity = wire_parity_;
+      ent.end_rows_wire_parity = rows_wire_parity_;
+      wire_parity_ = saved_wp;
+      rows_wire_parity_ = saved_rwp;
+      ent.exec.reserve(static_cast<size_t>(nc_));
+      for (int c = 0; c < nc_; ++c) ent.exec.push_back(g[static_cast<size_t>(c)].finalize());
+      it = graphs_->verify_map.emplace(key, std::move(ent)).first;
+    }
+    for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).ext_oneapi_graph(it->second.exec[static_cast<size_t>(c)]);
+    wire_parity_ = it->second.end_wire_parity;
+    rows_wire_parity_ = it->second.end_rows_wire_parity;
+    last_rows_ = total_rows;
+    last_pick_row_ = 0;
+    return;
+  }
+
+  for (int c = 0; c < nc_; ++c) {
+    auto &q = fab_.compute(static_cast<size_t>(c));
+    q.memcpy(card_[c]->d_tokens, h_tokens_, static_cast<size_t>(total_rows) * sizeof(int32_t));
+    q.memcpy(card_[c]->d_slots, h_slots_, static_cast<size_t>(total_rows) * sizeof(int32_t));
+    q.memcpy(card_[c]->d_positions, h_positions_, static_cast<size_t>(total_rows) * sizeof(int64_t));
+    q.memcpy(card_[c]->d_seg_slots, h_seg_slots_, static_cast<size_t>(n_segs) * sizeof(int32_t));
+    k::embed_gather(q, embed_host_, card_[c]->d_tokens, total_rows, cfg_.hidden, cfg_.num_residuals, card_[c]->R);
+  }
+  run_blocks(total_rows, false, -1, 0, decode_grid_len, n_segs, seg_rows);
+  run_head(total_rows, 0, false, -1, /*save_verify_h=*/true);
+  last_rows_ = total_rows;
+  last_pick_row_ = 0;
+}
+
+std::vector<std::vector<int32_t>> Model::accept_batch(const std::vector<AcceptSeg> &acc) {
+  const int n_segs = static_cast<int>(verify_slots_.size());
+  if (static_cast<int>(acc.size()) != n_segs)
+    throw std::invalid_argument("nemochonk: accept_batch size mismatch");
+
+  const int H = cfg_.hidden;
+  const int local_gdp_heads = cfg_.gdp_qk_heads / nc_;
+  const int qkv_ch_l = local_gdp_heads * (cfg_.gdp_qk_dim * (1 + cfg_.gdp_householder) + cfg_.gdp_v_dim * cfg_.gdp_householder);
+  const size_t state_elems = static_cast<size_t>(local_gdp_heads) * cfg_.gdp_v_dim * cfg_.gdp_qk_dim;
+
+  // 1. Prepare host-pinned commit + Pass 1..max_depth metadata (allows single command_graph replay!).
+  int total_kept = 0;
+  int max_depth = 0;
+  int64_t max_len_all = 0;
+  std::vector<int> seg_max_d(static_cast<size_t>(n_segs), 0);
+  for (int s = 0; s < n_segs; ++s) {
+    const int keep = std::clamp(acc[static_cast<size_t>(s)].keep, 1, verify_seg_rows_);
+    const int slot = verify_slots_[static_cast<size_t>(s)];
+    const int64_t p0 = verify_pos0_[static_cast<size_t>(s)];
+    h_seg_slots_[s] = slot;
+    h_seg_keep_[s] = keep;
+    h_slots_chain_[s] = slot;
+    pos_[static_cast<size_t>(slot)] = p0 + keep;
+
+    for (int j = 0; j < keep; ++j) {
+      h_gather_rows_[total_kept] = s * verify_seg_rows_ + j;
+      h_tokens_[total_kept] = acc[static_cast<size_t>(s)].next[j];
+      h_slots_[total_kept] = slot;
+      h_positions_[total_kept] = p0 + j;
+      ++total_kept;
+    }
+    h_lm_gather_[s] = total_kept - 1;
+
+    const int avail = static_cast<int>(std::max<int64_t>(0, cap_ - pos_[static_cast<size_t>(slot)] - 1));
+    const int d = std::min(std::clamp(acc[static_cast<size_t>(s)].depth, 0, mtp_depth_), avail);
+    seg_max_d[static_cast<size_t>(s)] = d;
+    max_depth = std::max(max_depth, d);
+    max_len_all = std::max(max_len_all, p0 + keep + std::max(0, d - 1));
+  }
+  for (int d = 1; d < max_depth; ++d) {
+    for (int s = 0; s < n_segs; ++s) {
+      const int slot = verify_slots_[static_cast<size_t>(s)];
+      h_positions_chain_[static_cast<size_t>(d) * kMaxVerifyRows + s] = pos_[static_cast<size_t>(slot)] - 1 + d;
+    }
+  }
+
+  int sparse_bucket = 0;
+  int64_t decode_grid_len = 0;
+  if (max_len_all > cfg_.dsa_topk) {
+    decode_grid_len = std::min<int64_t>(cap_, static_cast<int64_t>(cfg_.dsa_topk) * 2);
+    sparse_bucket = 1;
+    while (decode_grid_len < max_len_all && decode_grid_len < cap_) {
+      decode_grid_len = std::min<int64_t>(cap_, decode_grid_len * 2);
+      ++sparse_bucket;
+    }
+    if (!card_[0]->idx_scores) {
+      for (int c = 0; c < nc_; ++c) {
+        card_[c]->idx_scores = static_cast<float *>(
+            card_[c]->alloc(fab_, c, static_cast<size_t>(kIdxScoreBatch) * static_cast<size_t>(cap_) * sizeof(float)));
+      }
+    }
+  }
+
+  auto emit_accept_body = [&]() {
+    for (int c = 0; c < nc_; ++c) {
+      auto &q = fab_.compute(static_cast<size_t>(c));
+      auto &cm = *card_[c];
+      q.memcpy(cm.d_seg_slots, h_seg_slots_, static_cast<size_t>(n_segs) * sizeof(int32_t));
+      q.memcpy(cm.d_seg_keep, h_seg_keep_, static_cast<size_t>(n_segs) * sizeof(int32_t));
+      gdp_commit_all(q, cfg_.n_linear, n_segs, verify_seg_rows_, qkv_ch_l, state_elems,
+                     cm.d_seg_slots, cm.d_seg_keep,
+                     cm.gdp_conv_snap_ptrs, cm.gdp_conv_state_ptrs,
+                     cm.gdp_ssm_snap_ptrs, cm.gdp_ssm_state_ptrs);
+      q.memcpy(cm.d_gather_rows, h_gather_rows_, static_cast<size_t>(total_kept) * sizeof(int32_t));
+      gather_rows_bf16(q, total_kept, H, cm.verify_h, cm.d_gather_rows, cm.mtp_h_in);
+      q.memcpy(cm.d_tokens, h_tokens_, static_cast<size_t>(total_kept) * sizeof(int32_t));
+      q.memcpy(cm.d_slots, h_slots_, static_cast<size_t>(total_kept) * sizeof(int32_t));
+      q.memcpy(cm.d_positions, h_positions_, static_cast<size_t>(total_kept) * sizeof(int64_t));
+      if (max_depth > 0 && total_kept != n_segs) {
+        q.memcpy(cm.d_gather_rows, h_lm_gather_, static_cast<size_t>(n_segs) * sizeof(int32_t));
+      }
+    }
+    const bf16 *h_ptrs[kMaxCards] = {card_[0]->mtp_h_in, card_[1]->mtp_h_in};
+    const int32_t *t_ptrs[kMaxCards] = {card_[0]->d_tokens, card_[1]->d_tokens};
+    const int32_t *g_ptrs[kMaxCards] = {card_[0]->d_gather_rows, card_[1]->d_gather_rows};
+    run_mtp_step(total_kept, /*kv_only=*/(max_depth == 0), n_segs, (total_kept == n_segs ? nullptr : g_ptrs),
+                 h_ptrs, t_ptrs, 0, decode_grid_len);
+    if (max_depth == 0) return;
+
+    fab_.compute(0).memcpy(card_[0]->d_draft_out, card_[0]->mtp_tok[0], static_cast<size_t>(n_segs) * sizeof(int32_t));
+    int cur_buf = 0;
+    for (int d = 1; d < max_depth; ++d) {
+      const int nxt_buf = cur_buf ^ 1;
+      for (int c = 0; c < nc_; ++c) {
+        auto &q = fab_.compute(static_cast<size_t>(c));
+        q.memcpy(card_[c]->d_slots, h_slots_chain_, static_cast<size_t>(n_segs) * sizeof(int32_t));
+        q.memcpy(card_[c]->d_positions, h_positions_chain_ + static_cast<size_t>(d) * kMaxVerifyRows,
+                 static_cast<size_t>(n_segs) * sizeof(int64_t));
+        h_ptrs[c] = card_[c]->mtp_h_chain[cur_buf];
+        t_ptrs[c] = card_[c]->mtp_tok[cur_buf];
+      }
+      run_mtp_step(n_segs, false, n_segs, nullptr, h_ptrs, t_ptrs, nxt_buf, decode_grid_len);
+      fab_.compute(0).memcpy(card_[0]->d_draft_out + static_cast<size_t>(d) * static_cast<size_t>(n_segs),
+                             card_[0]->mtp_tok[nxt_buf], static_cast<size_t>(n_segs) * sizeof(int32_t));
+      cur_buf = nxt_buf;
+    }
+  };
+
+  if (use_graphs_ && total_kept <= kMaxVerifyRows) {
+    namespace sx = sycl::ext::oneapi::experimental;
+    if (!graphs_) graphs_ = std::make_unique<Graphs>();
+    const int start_p = (wire_parity_ << 1) | rows_wire_parity_;
+    const auto key = std::make_tuple(n_segs, total_kept, max_depth, start_p, sparse_bucket);
+    auto it = graphs_->accept_map.find(key);
+    if (it == graphs_->accept_map.end()) {
+      for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
+      const int saved_wp = wire_parity_;
+      const int saved_rwp = rows_wire_parity_;
+      std::vector<sx::command_graph<sx::graph_state::modifiable>> g;
+      g.reserve(static_cast<size_t>(nc_));
+      for (int c = 0; c < nc_; ++c) {
+        g.emplace_back(fab_.compute(static_cast<size_t>(c)).get_context(),
+                       fab_.compute(static_cast<size_t>(c)).get_device());
+      }
+      for (int c = 0; c < nc_; ++c) g[static_cast<size_t>(c)].begin_recording(fab_.compute(static_cast<size_t>(c)));
+      try {
+        emit_accept_body();
+      } catch (...) {
+        wire_parity_ = saved_wp;
+        rows_wire_parity_ = saved_rwp;
+        for (int c = 0; c < nc_; ++c) g[static_cast<size_t>(c)].end_recording();
+        throw;
+      }
+      for (int c = 0; c < nc_; ++c) g[static_cast<size_t>(c)].end_recording();
+      Graphs::Entry ent;
+      ent.end_wire_parity = wire_parity_;
+      ent.end_rows_wire_parity = rows_wire_parity_;
+      wire_parity_ = saved_wp;
+      rows_wire_parity_ = saved_rwp;
+      ent.exec.reserve(static_cast<size_t>(nc_));
+      for (int c = 0; c < nc_; ++c) ent.exec.push_back(g[static_cast<size_t>(c)].finalize());
+      it = graphs_->accept_map.emplace(key, std::move(ent)).first;
+    }
+    for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).ext_oneapi_graph(it->second.exec[static_cast<size_t>(c)]);
+    wire_parity_ = it->second.end_wire_parity;
+    rows_wire_parity_ = it->second.end_rows_wire_parity;
+  } else {
+    emit_accept_body();
+  }
+
+  std::vector<std::vector<int32_t>> out(static_cast<size_t>(n_segs));
+  if (max_depth == 0) {
+    for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
+    return out;
+  }
+
+  std::vector<int32_t> draft_grid(static_cast<size_t>(max_depth) * static_cast<size_t>(n_segs));
+  fab_.compute(0).memcpy(draft_grid.data(), card_[0]->d_draft_out, draft_grid.size() * sizeof(int32_t)).wait();
+  fab_.compute(1).wait();
+
+  for (int s = 0; s < n_segs; ++s) {
+    const int d = seg_max_d[static_cast<size_t>(s)];
+    out[static_cast<size_t>(s)].resize(static_cast<size_t>(d));
+    for (int j = 0; j < d; ++j) {
+      out[static_cast<size_t>(s)][static_cast<size_t>(j)] =
+          draft_grid[static_cast<size_t>(j) * static_cast<size_t>(n_segs) + static_cast<size_t>(s)];
+    }
+  }
+  return out;
 }
 
 }  // namespace xenithium::arch::nemochonk

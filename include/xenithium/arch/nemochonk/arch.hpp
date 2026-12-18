@@ -72,6 +72,10 @@ struct Config {
   int n_moe = 0;
   int n_dense_ffn = 0;
 
+  // MTP speculative drafter (1-layer DSA + MXFP4 Shortcut MoE)
+  bool has_mtp = false;
+  int mtp_depth = 3;
+
   int64_t bos = 1;
   std::vector<int64_t> eos = {2};
 

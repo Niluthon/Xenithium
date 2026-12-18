@@ -26,7 +26,9 @@ struct ModelOptions {
   bool lm_head_int8 = true;  // per-row INT8 quantization for LM head (halves LM head VRAM & BW)
   bool kv_int8 = true;       // per-token INT8 DSA KV + indexer K cache (~5.1 KiB/tok vs 10 KiB/tok BF16)
   bool wire_bf16 = true;     // BF16 two-card all-reduce wire (halves PCIe exchange bytes)
-  bool graphs = true;        // SYCL command_graph replay for decode steps
+  bool graphs = true;        // SYCL command_graph replay for decode/verify steps
+  bool mtp = true;           // load and enable 1-layer depth-3 MTP speculative drafter if present in checkpoint
+  int mtp_depth = 3;         // speculative draft depth (1..3)
   int64_t hot_experts = 0;   // total routed experts in VRAM across all MoE layers (0 = auto: fit as many as possible)
   double reserve_gib = 0.75; // per-card VRAM headroom kept free when auto-sizing hot experts
 };
@@ -54,9 +56,24 @@ class Model {
   int64_t capacity() const { return cap_; }
   int prefill_chunk() const { return chunk_; }
   int cards() const { return nc_; }
+  bool has_mtp() const { return mtp_loaded_; }
+  int mtp_depth() const { return mtp_loaded_ ? mtp_depth_ : 0; }
+  int max_verify_rows() const { return kMaxVerifyRows; }
+  static constexpr int kMaxVerifyRows = 16;
+
+  struct VerifySeg {
+    int slot = 0;
+    const int32_t *tokens = nullptr;
+    int rows = 1;
+  };
+  struct AcceptSeg {
+    int keep = 1;
+    const int32_t *next = nullptr;
+    int depth = 0;
+  };
 
   void begin_sequence(int slot);
-  void prefill(int slot, const int32_t *tokens, int n);
+  void prefill(int slot, const int32_t *tokens, int n, int32_t next_tok = -1);
   int32_t prefill_pick();
   void prefill_logits(std::vector<float> &row);
 
@@ -64,16 +81,26 @@ class Model {
   void picks(int rows, int32_t *out);
   void logits(int rows, std::vector<float> &out);
 
+  // MTP speculative decoding API (active when has_mtp() == true).
+  std::vector<int32_t> first_drafts(int slot, int32_t first, int depth);
+  void verify_batch(const std::vector<VerifySeg> &segs);
+  std::vector<std::vector<int32_t>> accept_batch(const std::vector<AcceptSeg> &acc);
+
  private:
   struct CardMem;
   struct LayerWeights;
+  struct MtpWeights;
   struct Scratch;
 
   void load_weights(const l0::Loader &loader, const std::string &model_dir);
   void alloc_state_and_scratch();
   void run_blocks(int rows, bool is_prefill, int prefill_slot, int64_t pos0,
-                  int64_t decode_grid_len);
-  void run_head(int rows, int last_row_only);
+                  int64_t decode_grid_len, int verify_n_segs = 0, int verify_seg_rows = 0);
+  void run_head(int rows, int last_row_only, bool save_prefill_h = false, int save_last_slot = -1, bool save_verify_h = false);
+  void run_mtp_prefill_kv(int slot, int64_t pos0, int rows, const int32_t *next_tokens);
+  void run_mtp_step(int rows, bool kv_only, int lm_rows, const int32_t *const d_lm_gather[kMaxCards],
+                    const bf16 *const h_in[kMaxCards], const int32_t *const tok_in[kMaxCards],
+                    int out_buf, int64_t decode_grid_len);
   void gemm_card(int c, int rows, const bf16 *x, const kernels::DenseWeights &w, float *y_f32, bf16 *y_b16 = nullptr);
   sycl::event gemm_card_ev(int c, int rows, const bf16 *x, const kernels::DenseWeights &w, float *y_f32, bf16 *y_b16 = nullptr);
   sycl::event all_reduce(int rows, int n, float *const part[kMaxCards], bf16 *const out[kMaxCards]);
@@ -103,8 +130,17 @@ class Model {
   int32_t *h_tokens_ = nullptr;
   int32_t *h_slots_ = nullptr;
   int64_t *h_positions_ = nullptr;
+  int32_t *h_seg_slots_ = nullptr;
+  int32_t *h_seg_keep_ = nullptr;
+  int32_t *h_gather_rows_ = nullptr;
+  int32_t *h_lm_gather_ = nullptr;
+  int32_t *h_slots_chain_ = nullptr;
+  int64_t *h_positions_chain_ = nullptr;  // [8 * kMaxVerifyRows] (per chained MTP depth)
 
   std::vector<int64_t> pos_;  // [slots]
+  std::vector<int> verify_slots_;
+  std::vector<int64_t> verify_pos0_;
+  int verify_seg_rows_ = 0;
   int last_rows_ = 0;
   int last_pick_row_ = 0;
 
@@ -120,6 +156,9 @@ class Model {
   bool kv_int8_ = true;
   bool wire_bf16_ = true;
   bool use_graphs_ = true;
+  bool mtp_opt_ = true;
+  bool mtp_loaded_ = false;
+  int mtp_depth_ = 3;
   int64_t hot_experts_opt_ = 0;
   double reserve_gib_ = 0.75;
 };

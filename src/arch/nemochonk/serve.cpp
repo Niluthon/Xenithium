@@ -26,9 +26,10 @@ class NemoChonkBackend final : public serve::Backend {
         adapter_(model_) {
     const auto &st = model_.load_stats();
     std::fprintf(stderr,
-                 "server: nemochonk loaded in %.1fs (dense %.1fs, experts %.1fs), ~%.2f GiB VRAM/card, TP=%d, slots=%d, ctx=%lld, kv=%s, experts=%lld/%lld hot\n",
+                 "server: nemochonk loaded in %.1fs (dense %.1fs, experts %.1fs), ~%.2f GiB VRAM/card, TP=%d, slots=%d, ctx=%lld, kv=%s, drafter=%s, experts=%lld/%lld hot\n",
                  st.total_s, st.dense_s, st.experts_s, st.vram_per_card_gib, model_.cards(), model_.slots(),
                  static_cast<long long>(model_.capacity()), (o.kv != "bf16" ? "int8" : "bf16"),
+                 model_.has_mtp() ? "mtp" : "none",
                  static_cast<long long>(st.hot_experts), static_cast<long long>(st.total_experts));
     if (st.host_experts_gib > 0.0) {
       std::fprintf(stderr, "server: nemochonk cold experts in pinned host RAM: %.2f GiB total\n", st.host_experts_gib);
@@ -54,7 +55,7 @@ class NemoChonkBackend final : public serve::Backend {
   }
 
   std::vector<server::Device> devices() const override { return serve::devices_of(loader_, fab_); }
-  std::string drafter() const override { return "none"; }
+  std::string drafter() const override { return model_.has_mtp() ? "mtp" : "none"; }
 
  private:
   static ModelOptions make_opts(const serve::Options &o) {
@@ -68,6 +69,8 @@ class NemoChonkBackend final : public serve::Backend {
     mo.kv_int8 = (o.kv != "bf16");
     mo.wire_bf16 = (o.wire != "fp32");
     mo.graphs = o.graphs;
+    mo.mtp = (o.drafter != 0);
+    mo.mtp_depth = o.mtp_depth > 0 ? std::clamp(o.mtp_depth, 1, 3) : 3;
     mo.hot_experts = o.hot;
     mo.reserve_gib = o.reserve_gib > 0.0 ? std::max(o.reserve_gib, 0.5) : 0.75;
     return mo;

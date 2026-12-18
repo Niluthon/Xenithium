@@ -43,6 +43,18 @@ sycl::event layernorm_bf16(sycl::queue &q, int rows, int dim, const bf16 *x, con
 sycl::event layernorm_f32_to_bf16(sycl::queue &q, int rows, int dim, const float *x, int x_stride,
                                   const bf16 *w, const bf16 *b, float eps, bf16 *out);
 
+// Wide residual raw read (without RMSNorm, for MTP hidden-state tap):
+//   out[r, d] = bf16( sum_{s=0}^{S-1} bf16(sigmoid(read_logit[s])) * R[r, s, d] )
+sycl::event wide_read_raw(sycl::queue &q, int rows, int hidden, int streams,
+                          const bf16 *R, const float *read_logit, bf16 *out);
+
+// Single-stream residual add (for MTP layer):
+//   out[i] = bf16( float(x[i]) + float(a[i]) + (extra_f32 ? float(bf16(extra_f32[i])) : 0) )
+sycl::event residual_add_bf16(sycl::queue &q, size_t n, const bf16 *x, const bf16 *a, const float *extra_f32, bf16 *out);
+
+// Gather selected rows: dst[i, :] = src[src_rows[i], :] for i in 0..n_rows-1.
+sycl::event gather_rows_bf16(sycl::queue &q, int n_rows, int dim, const bf16 *src, const int32_t *src_rows, bf16 *dst);
+
 // Float32 -> BF16 cast
 sycl::event f32_to_bf16(sycl::queue &q, size_t n, const float *in, bf16 *out);
 
@@ -61,6 +73,12 @@ sycl::event gdp_conv1d_silu_decode(sycl::queue &q, int batch, int total_ch, int 
                                    const float *qkv_in, const bf16 *conv_w,
                                    bf16 *conv_state_all, bf16 *qkv_out);
 
+// Speculative verify Conv1D + SiLU: reads conv_state_all[seg_slots[s]] read-only, runs j=0..seg_rows-1,
+// writes qkv_out and saves per-row 3-tap post-state into conv_snap_all[row * 3 * total_ch].
+sycl::event gdp_conv1d_silu_verify(sycl::queue &q, int n_segs, int seg_rows, int total_ch, int in_stride,
+                                   const int32_t *seg_slots, const float *qkv_in, const bf16 *conv_w,
+                                   const bf16 *conv_state_all, bf16 *conv_snap_all, bf16 *qkv_out);
+
 // Householder-3 Gated DeltaProduct recurrence:
 // qkv_silu: [rows, q_ch + k_ch + v_ch] bf16 where
 //   q_ch = local_heads * 128, k_ch = local_heads * 3 * 128, v_ch = local_heads * 3 * 64.
@@ -77,6 +95,20 @@ sycl::event gdp_recurrence_decode(sycl::queue &q, int batch, int local_heads, in
                                   const int32_t *slot_ids, const bf16 *qkv_silu, const float *decay_beta,
                                   const float *a_log, const float *dt_bias,
                                   float *ssm_state_all, bf16 *out);
+
+// Speculative verify recurrence: reads ssm_state_all[seg_slots[s]] read-only, runs j=0..seg_rows-1,
+// writes out and saves per-row post-state into ssm_snap_all[row * state_elems].
+sycl::event gdp_recurrence_verify(sycl::queue &q, int n_segs, int seg_rows, int local_heads, int k_dim, int v_dim, int n_hh,
+                                  const int32_t *seg_slots, const bf16 *qkv_silu, const float *decay_beta,
+                                  const float *a_log, const float *dt_bias,
+                                  const float *ssm_state_all, float *ssm_snap_all, bf16 *out);
+
+// Commit accepted GDP states across all n_linear layers in 2 launches:
+// copies snap[s * seg_rows + seg_keep[s] - 1] -> state[seg_slots[s]].
+sycl::event gdp_commit_all(sycl::queue &q, int n_linear, int n_segs, int seg_rows, int total_ch, size_t state_elems,
+                           const int32_t *seg_slots, const int32_t *seg_keep,
+                           const bf16 *const *conv_snap_ptrs, bf16 *const *conv_state_ptrs,
+                           const float *const *ssm_snap_ptrs, float *const *ssm_state_ptrs);
 
 // Gated RMSNorm (norm_before_gate = false, group_size = 64):
 //   z = float(o) * silu(float(gate))

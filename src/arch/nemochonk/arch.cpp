@@ -94,6 +94,11 @@ Config Config::parse(const ModelConfig &mc) {
     c.latent_dim = as_int(ModelConfig::int_or(*moe, "expert_latent_dim", 768), "moe.expert_latent_dim");
     c.router_bias_score = ModelConfig::str_or(*moe, "router_bias_space", "score") == "score";
   }
+  if (const json::Value *mtp = r.get_object("mtp")) {
+    const int n_mtp = as_int(ModelConfig::int_or(*mtp, "n_layers", 0), "mtp.n_layers");
+    c.has_mtp = (n_mtp > 0);
+    c.mtp_depth = std::clamp(as_int(ModelConfig::int_or(*mtp, "depth", 3), "mtp.depth"), 1, 8);
+  }
 
   // Parse hybrid_layer_pattern into fused blocks:
   // Each 'M' (GDP) or '*' (DSA MQA) starts a new block.

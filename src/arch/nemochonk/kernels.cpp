@@ -448,6 +448,41 @@ sycl::event layernorm_f32_to_bf16(sycl::queue &q, int rows, int dim, const float
   });
 }
 
+sycl::event wide_read_raw(sycl::queue &q, int rows, int hidden, int streams,
+                          const bf16 *R, const float *read_logit, bf16 *out) {
+  const size_t total = static_cast<size_t>(rows) * hidden;
+  return q.parallel_for(sycl::range<1>(total), [=](sycl::id<1> idx) {
+    const size_t i = idx[0];
+    const int r = static_cast<int>(i / static_cast<size_t>(hidden));
+    const int d = static_cast<int>(i % static_cast<size_t>(hidden));
+    const bf16 *row_r = R + static_cast<size_t>(r) * streams * hidden + d;
+    float mix = 0.0f;
+    for (int s = 0; s < streams; ++s) {
+      const float f = static_cast<float>(static_cast<bf16>(1.0f / (1.0f + sycl::exp(-read_logit[s]))));
+      mix += f * static_cast<float>(row_r[static_cast<size_t>(s) * hidden]);
+    }
+    out[i] = static_cast<bf16>(mix);
+  });
+}
+
+sycl::event residual_add_bf16(sycl::queue &q, size_t n, const bf16 *x, const bf16 *a, const float *extra_f32, bf16 *out) {
+  return q.parallel_for(sycl::range<1>(n), [=](sycl::id<1> idx) {
+    const size_t i = idx[0];
+    float v = static_cast<float>(x[i]) + static_cast<float>(a[i]);
+    if (extra_f32) v += static_cast<float>(static_cast<bf16>(extra_f32[i]));
+    out[i] = static_cast<bf16>(v);
+  });
+}
+
+sycl::event gather_rows_bf16(sycl::queue &q, int n_rows, int dim, const bf16 *src, const int32_t *src_rows, bf16 *dst) {
+  return q.parallel_for(sycl::range<2>(static_cast<size_t>(n_rows), static_cast<size_t>(dim)), [=](sycl::id<2> idx) {
+    const int r = static_cast<int>(idx[0]);
+    const int d = static_cast<int>(idx[1]);
+    const int sr = src_rows[r];
+    dst[static_cast<size_t>(r) * dim + d] = src[static_cast<size_t>(sr) * dim + d];
+  });
+}
+
 sycl::event f32_to_bf16(sycl::queue &q, size_t n, const float *in, bf16 *out) {
   return q.parallel_for(sycl::range<1>(n), [=](sycl::id<1> idx) {
     out[idx[0]] = static_cast<bf16>(in[idx[0]]);
@@ -525,6 +560,39 @@ sycl::event gdp_conv1d_silu_decode(sycl::queue &q, int batch, int total_ch, int 
     st[ch] = static_cast<bf16>(s1);
     st[static_cast<size_t>(total_ch) + ch] = static_cast<bf16>(s2);
     st[static_cast<size_t>(2) * total_ch + ch] = static_cast<bf16>(xt);
+  });
+}
+
+sycl::event gdp_conv1d_silu_verify(sycl::queue &q, int n_segs, int seg_rows, int total_ch, int in_stride,
+                                   const int32_t *seg_slots, const float *qkv_in, const bf16 *conv_w,
+                                   const bf16 *conv_state_all, bf16 *conv_snap_all, bf16 *qkv_out) {
+  return q.parallel_for(sycl::range<2>(static_cast<size_t>(n_segs), static_cast<size_t>(total_ch)), [=](sycl::id<2> idx) {
+    const int seg = static_cast<int>(idx[0]);
+    const int ch = static_cast<int>(idx[1]);
+    const int slot = seg_slots[seg];
+    const bf16 *st = conv_state_all + static_cast<size_t>(slot) * 3 * total_ch;
+    const bf16 *wt = conv_w + static_cast<size_t>(ch) * 4;
+    const float w0 = static_cast<float>(wt[0]);
+    const float w1 = static_cast<float>(wt[1]);
+    const float w2 = static_cast<float>(wt[2]);
+    const float w3 = static_cast<float>(wt[3]);
+    float s0 = static_cast<float>(st[ch]);
+    float s1 = static_cast<float>(st[static_cast<size_t>(total_ch) + ch]);
+    float s2 = static_cast<float>(st[static_cast<size_t>(2) * total_ch + ch]);
+    const int base_row = seg * seg_rows;
+    for (int j = 0; j < seg_rows; ++j) {
+      const int row = base_row + j;
+      const float xt = static_cast<float>(static_cast<bf16>(qkv_in[static_cast<size_t>(row) * in_stride + ch]));
+      const float acc = w0 * s0 + w1 * s1 + w2 * s2 + w3 * xt;
+      qkv_out[static_cast<size_t>(row) * total_ch + ch] = static_cast<bf16>(silu_f32(acc));
+      s0 = s1;
+      s1 = s2;
+      s2 = xt;
+      bf16 *snap = conv_snap_all + static_cast<size_t>(row) * 3 * total_ch;
+      snap[ch] = static_cast<bf16>(s0);
+      snap[static_cast<size_t>(total_ch) + ch] = static_cast<bf16>(s1);
+      snap[static_cast<size_t>(2) * total_ch + ch] = static_cast<bf16>(s2);
+    }
   });
 }
 
@@ -849,6 +917,147 @@ sycl::event gdp_recurrence_decode(sycl::queue &q, int batch, int local_heads, in
                      for (int ki = 0; ki < k_dim; ++ki) s_glob[static_cast<size_t>(vi) * k_dim + ki] = s_row[ki];
                    });
   });
+}
+
+sycl::event gdp_recurrence_verify(sycl::queue &q, int n_segs, int seg_rows, int local_heads, int k_dim, int v_dim, int n_hh,
+                                  const int32_t *seg_slots, const bf16 *qkv_silu, const float *decay_beta,
+                                  const float *a_log, const float *dt_bias,
+                                  const float *ssm_state_all, float *ssm_snap_all, bf16 *out) {
+  const int q_ch = local_heads * k_dim;
+  const int k_ch = local_heads * n_hh * k_dim;
+  const int v_ch = local_heads * n_hh * v_dim;
+  const int total_ch = q_ch + k_ch + v_ch;
+  const int db_stride = local_heads * (1 + n_hh);
+  const float q_scale = 1.0f / std::sqrt(static_cast<float>(k_dim));
+  const size_t slot_state_elems = static_cast<size_t>(local_heads) * v_dim * k_dim;
+
+  // Register-resident fast path (k_dim == 128, v_dim % 8 == 0): reads ssm_state read-only, writes per-row snapshots!
+  if (k_dim == 128 && (v_dim % 8) == 0) {
+    constexpr int kVPerWg = 8;
+    constexpr int kSg = 16;
+    constexpr int kWg = kVPerWg * kSg;  // 128
+    const int v_blocks = v_dim / kVPerWg;
+    const size_t n_wgs = static_cast<size_t>(n_segs) * local_heads * v_blocks;
+
+    return q.submit([&](sycl::handler &h) {
+      h.parallel_for(sycl::nd_range<1>(n_wgs * kWg, kWg),
+                     [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kSg)]] {
+                       const int wg = static_cast<int>(it.get_group(0));
+                       const int seg = wg / (local_heads * v_blocks);
+                       const int rem = wg % (local_heads * v_blocks);
+                       const int hd = rem / v_blocks;
+                       const int vb = rem % v_blocks;
+                       const int lid = static_cast<int>(it.get_local_id(0));
+                       const int v_local = lid / kSg;
+                       const int lane = lid % kSg;
+                       const int vi = vb * kVPerWg + v_local;
+                       const int k_off = lane * 8;
+                       auto sg = it.get_sub_group();
+
+                       const int slot = seg_slots[seg];
+                       const size_t head_v_off = (static_cast<size_t>(hd) * v_dim + vi) * 128 + k_off;
+                       const float *s_ptr = ssm_state_all + static_cast<size_t>(slot) * slot_state_elems + head_v_off;
+                       const auto *s_in = reinterpret_cast<const sycl::float4 *>(s_ptr);
+                       sycl::float4 s0 = s_in[0];
+                       sycl::float4 s1 = s_in[1];
+
+                       const float neg_exp_a = -sycl::exp(a_log[hd]);
+                       const float dtb = dt_bias[hd];
+                       const int base_row = seg * seg_rows;
+
+                       for (int j = 0; j < seg_rows; ++j) {
+                         const int row = base_row + j;
+                         const bf16 *tok = qkv_silu + static_cast<size_t>(row) * total_ch;
+                         const float *db = decay_beta + static_cast<size_t>(row) * db_stride;
+
+                         const float dec_in = static_cast<float>(static_cast<bf16>(db[hd]));
+                         const float decay = sycl::exp(neg_exp_a * softplus_f32(dec_in + dtb));
+                         s0 *= decay;
+                         s1 *= decay;
+
+                         for (int p = 0; p < n_hh; ++p) {
+                           const bf16 *kp = tok + q_ch + (static_cast<size_t>(hd) * n_hh + p) * 128 + k_off;
+                           sycl::float4 k0(static_cast<float>(kp[0]), static_cast<float>(kp[1]),
+                                           static_cast<float>(kp[2]), static_cast<float>(kp[3]));
+                           sycl::float4 k1(static_cast<float>(kp[4]), static_cast<float>(kp[5]),
+                                           static_cast<float>(kp[6]), static_cast<float>(kp[7]));
+                           const float k2_loc = sycl::dot(k0, k0) + sycl::dot(k1, k1);
+                           const float k2 = sycl::reduce_over_group(sg, k2_loc, sycl::plus<float>());
+                           const float inv_k = sycl::rsqrt(k2 + 1e-6f);
+                           k0 *= inv_k;
+                           k1 *= inv_k;
+
+                           const float vp_loc = sycl::dot(s0, k0) + sycl::dot(s1, k1);
+                           const float v_pred = sycl::reduce_over_group(sg, vp_loc, sycl::plus<float>());
+                           const bf16 *vp = tok + q_ch + k_ch + (static_cast<size_t>(hd) * n_hh + p) * v_dim;
+                           const float beta_logit = static_cast<float>(static_cast<bf16>(db[local_heads + hd * n_hh + p]));
+                           const float beta = 1.0f / (1.0f + sycl::exp(-beta_logit));
+                           const float delta = beta * (static_cast<float>(vp[vi]) - v_pred);
+                           s0 += delta * k0;
+                           s1 += delta * k1;
+                         }
+
+                         const bf16 *qp = tok + static_cast<size_t>(hd) * 128 + k_off;
+                         sycl::float4 q0(static_cast<float>(qp[0]), static_cast<float>(qp[1]),
+                                         static_cast<float>(qp[2]), static_cast<float>(qp[3]));
+                         sycl::float4 q1(static_cast<float>(qp[4]), static_cast<float>(qp[5]),
+                                         static_cast<float>(qp[6]), static_cast<float>(qp[7]));
+                         const float q2_loc = sycl::dot(q0, q0) + sycl::dot(q1, q1);
+                         const float q2 = sycl::reduce_over_group(sg, q2_loc, sycl::plus<float>());
+                         const float inv_q = sycl::rsqrt(q2 + 1e-6f) * q_scale;
+                         const float o_loc = (sycl::dot(s0, q0) + sycl::dot(s1, q1)) * inv_q;
+                         const float o_val = sycl::reduce_over_group(sg, o_loc, sycl::plus<float>());
+                         if (lane == 0) {
+                           out[(static_cast<size_t>(row) * local_heads + hd) * v_dim + vi] = static_cast<bf16>(o_val);
+                         }
+
+                         auto *snap_out = reinterpret_cast<sycl::float4 *>(
+                             ssm_snap_all + static_cast<size_t>(row) * slot_state_elems + head_v_off);
+                         snap_out[0] = s0;
+                         snap_out[1] = s1;
+                       }
+                     });
+    });
+  }
+  throw std::runtime_error("nemochonk: gdp_recurrence_verify requires k_dim==128 and v_dim%8==0");
+}
+
+sycl::event gdp_commit_all(sycl::queue &q, int n_linear, int n_segs, int seg_rows, int total_ch, size_t state_elems,
+                           const int32_t *seg_slots, const int32_t *seg_keep,
+                           const bf16 *const *conv_snap_ptrs, bf16 *const *conv_state_ptrs,
+                           const float *const *ssm_snap_ptrs, float *const *ssm_state_ptrs) {
+  // Launch 1: commit all n_linear conv_state buffers (3 * total_ch bf16 each).
+  const size_t conv_elems = static_cast<size_t>(3) * total_ch;
+  q.parallel_for(
+      sycl::range<2>(static_cast<size_t>(n_linear) * static_cast<size_t>(n_segs), conv_elems),
+      [=](sycl::id<2> idx) {
+        const int ls = static_cast<int>(idx[0]);
+        const int layer = ls / n_segs;
+        const int seg = ls % n_segs;
+        const size_t elem = idx[1];
+        const int slot = seg_slots[seg];
+        const int row = seg * seg_rows + seg_keep[seg] - 1;
+        conv_state_ptrs[layer][static_cast<size_t>(slot) * conv_elems + elem] =
+            conv_snap_ptrs[layer][static_cast<size_t>(row) * conv_elems + elem];
+      });
+
+  // Launch 2: commit all n_linear ssm_state buffers via coalesced float4 copies!
+  const size_t ssm_v4 = state_elems / 4;
+  return q.parallel_for(
+      sycl::range<2>(static_cast<size_t>(n_linear) * static_cast<size_t>(n_segs), ssm_v4),
+      [=](sycl::id<2> idx) {
+        const int ls = static_cast<int>(idx[0]);
+        const int layer = ls / n_segs;
+        const int seg = ls % n_segs;
+        const size_t v = idx[1];
+        const int slot = seg_slots[seg];
+        const int row = seg * seg_rows + seg_keep[seg] - 1;
+        const auto *src = reinterpret_cast<const sycl::float4 *>(
+            ssm_snap_ptrs[layer] + static_cast<size_t>(row) * state_elems);
+        auto *dst = reinterpret_cast<sycl::float4 *>(
+            ssm_state_ptrs[layer] + static_cast<size_t>(slot) * state_elems);
+        dst[v] = src[v];
+      });
 }
 
 sycl::event gdp_rms_norm_gated(sycl::queue &q, int rows, int local_heads, int v_dim,
