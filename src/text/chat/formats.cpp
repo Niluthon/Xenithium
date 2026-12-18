@@ -152,6 +152,130 @@ class Qwen4Chat final : public text::ChatFormat {
   }
 };
 
+// Mistral Tekken v15 (NemoChonk): segmented prompt with [SYSTEM_PROMPT], [MODEL_SETTINGS], [INST]/[/INST],
+// and streaming [THINK]/[/THINK] reasoning parser.
+class MistralV15OutputParser final : public text::OutputParser {
+ public:
+  void feed(std::string_view text, std::vector<text::Delta> &out) override {
+    buf_.append(text);
+    drain(false, out);
+  }
+  void finish(std::vector<text::Delta> &out) override { drain(true, out); }
+  int tool_calls() const override { return 0; }
+
+ private:
+  void drain(bool final, std::vector<text::Delta> &out) {
+    static constexpr std::string_view kOpen = "[THINK]", kClose = "[/THINK]";
+    auto emit = [&](text::Delta::Kind k, std::string_view sv) {
+      if (sv.empty()) return;
+      if (!out.empty() && out.back().kind == k) out.back().text.append(sv);
+      else out.push_back({k, std::string(sv), 0});
+    };
+    while (!buf_.empty()) {
+      const std::string_view tag = in_think_ ? kClose : kOpen;
+      const size_t pos = buf_.find(tag);
+      if (pos != std::string::npos) {
+        if (pos > 0) emit(in_think_ ? text::Delta::reasoning : text::Delta::content, std::string_view(buf_).substr(0, pos));
+        buf_.erase(0, pos + tag.size());
+        in_think_ = !in_think_;
+        continue;
+      }
+      if (!final) {
+        // Hold back any suffix that could be a prefix of tag.
+        size_t keep = 0;
+        const size_t max_k = std::min(buf_.size(), tag.size() - 1);
+        for (size_t k = max_k; k > 0; --k) {
+          if (buf_.compare(buf_.size() - k, k, tag.data(), k) == 0) {
+            keep = k;
+            break;
+          }
+        }
+        if (buf_.size() > keep) {
+          emit(in_think_ ? text::Delta::reasoning : text::Delta::content, std::string_view(buf_).substr(0, buf_.size() - keep));
+          buf_.erase(0, buf_.size() - keep);
+        }
+        break;
+      }
+      emit(in_think_ ? text::Delta::reasoning : text::Delta::content, buf_);
+      buf_.clear();
+    }
+  }
+  std::string buf_;
+  bool in_think_ = false;
+};
+
+class MistralV15Chat final : public text::ChatFormat {
+ public:
+  bool segmented() const override { return true; }
+  bool render_segments(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::vector<text::PromptSegment> &out,
+                       std::string &err) const override {
+    std::vector<Message> msgs;
+    if (!normalise_messages(messages, msgs, err, {.keep_developer = false, .images = opt.images})) return false;
+    out.clear();
+    auto push_sp = [&](std::string s) { out.push_back({std::move(s), true}); };
+    auto push_data = [&](std::string s) {
+      if (!s.empty()) out.push_back({std::move(s), false});
+    };
+    push_sp("<s>");
+    std::string effort = "high";
+    if (opt.reasoning_effort && opt.reasoning_effort->is_string() && !opt.reasoning_effort->str.empty()) {
+      const std::string e = ascii_lower(opt.reasoning_effort->str);
+      if (e == "low" || e == "high" || e == "max") effort = e;
+      else if (e == "medium") effort = "high";
+    } else if (opt.enable_thinking == text::Flag::no) {
+      effort = "low";
+    }
+    bool first_user = true;
+    for (size_t i = 0; i < msgs.size(); ++i) {
+      const Message &m = msgs[i];
+      if (m.role == "system") {
+        push_sp("[SYSTEM_PROMPT]");
+        push_data(m.joined("\n"));
+        push_sp("[/SYSTEM_PROMPT]");
+      } else if (m.role == "user") {
+        if (first_user) {
+          if (tools && tools->is_array() && !tools->arr.empty()) {
+            push_sp("[AVAILABLE_TOOLS]");
+            push_data(json::dump(*tools));
+            push_sp("[/AVAILABLE_TOOLS]");
+          }
+          push_sp("[MODEL_SETTINGS]");
+          push_data("{\"reasoning_effort\": \"" + effort + "\"}");
+          push_sp("[/MODEL_SETTINGS]");
+          first_user = false;
+        }
+        push_sp("[INST]");
+        push_data(m.joined("\n"));
+        push_sp("[/INST]");
+      } else if (m.role == "assistant") {
+        if (m.reasoning && m.reasoning->is_string() && !m.reasoning->str.empty()) {
+          push_sp("[THINK]");
+          push_data(m.reasoning->str);
+          push_sp("[/THINK]");
+        }
+        push_data(m.joined("\n"));
+        push_sp("</s>");
+      } else if (m.role == "tool") {
+        push_sp("[TOOL_RESULTS]");
+        push_data(m.joined("\n"));
+        push_sp("[/TOOL_RESULTS]");
+      }
+    }
+    return true;
+  }
+  bool render(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::string &out, std::string &err) const override {
+    std::vector<text::PromptSegment> segs;
+    if (!render_segments(messages, tools, opt, segs, err)) return false;
+    out.clear();
+    for (const auto &s : segs) out += s.text;
+    return true;
+  }
+  bool thinking(const Value *) const override { return false; }  // model emits explicit [THINK] ... [/THINK]
+  std::unique_ptr<text::OutputParser> parser(bool, bool) const override { return std::make_unique<MistralV15OutputParser>(); }
+  std::unique_ptr<text::OutputParser> parser(bool, const Value *) const override { return std::make_unique<MistralV15OutputParser>(); }
+  std::unique_ptr<text::OutputParser> parser_no_tool_calls(bool) const override { return std::make_unique<MistralV15OutputParser>(); }
+};
+
 // The checkpoint's template through the Jinja interpreter, over the normalised conversation.
 class JinjaChat final : public text::ChatFormat {
  public:
@@ -252,6 +376,7 @@ std::unique_ptr<ChatFormat> make_jinja_chat_format(std::unique_ptr<ChatFormat> b
 std::unique_ptr<ChatFormat> make_chat_format(ChatTemplate t) {
   if (t == ChatTemplate::flint) return std::make_unique<Glm47Chat>();
   if (t == ChatTemplate::qwen4) return std::make_unique<Qwen4Chat>();
+  if (t == ChatTemplate::mistral_v15) return std::make_unique<MistralV15Chat>();
   return std::make_unique<Qwen3Chat>(t);
 }
 
