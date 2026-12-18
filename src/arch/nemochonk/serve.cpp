@@ -54,10 +54,14 @@ class NemoChonkBackend final : public serve::Backend {
  private:
   static ModelOptions make_opts(const serve::Options &o) {
     ModelOptions mo;
-    mo.slots = std::clamp(o.slots, 1, 8);
-    mo.context = o.context > 0 ? std::min<int64_t>(o.context, 131072) : 32768;
-    mo.prefill_chunk = o.prefill_chunk > 0 ? std::min(o.prefill_chunk, 512) : 256;
+    mo.slots = std::clamp(o.slots, 1, 16);
+    mo.context = o.context > 0 ? std::min<int64_t>(o.context, 262144) : 65536;
+    mo.prefill_chunk = o.prefill_chunk > 0 ? std::clamp(o.prefill_chunk, 16, 1024) : 512;
     mo.threads = o.threads > 0 ? o.threads : 16;
+    mo.dense_int8 = (o.gdn_w4 != "bf16");
+    mo.lm_head_int8 = (o.lm_head != "bf16");
+    mo.wire_bf16 = (o.wire != "fp32");
+    mo.graphs = o.graphs;
     return mo;
   }
 

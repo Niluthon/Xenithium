@@ -20,8 +20,12 @@ inline constexpr int kMaxCards = 2;
 struct ModelOptions {
   int64_t context = 32768;
   int slots = 2;
-  int prefill_chunk = 256;
+  int prefill_chunk = 512;
   int threads = 16;
+  bool dense_int8 = true;    // per-row INT8 quantization for dense trunk GEMMs (halves dense VRAM & BW)
+  bool lm_head_int8 = true;  // per-row INT8 quantization for LM head (halves LM head VRAM & BW)
+  bool wire_bf16 = true;     // BF16 two-card all-reduce wire (halves PCIe exchange bytes)
+  bool graphs = true;        // SYCL command_graph replay for decode steps
 };
 
 struct LoadStats {
@@ -65,7 +69,18 @@ class Model {
                   const int32_t *host_slot_ids, const int64_t *host_positions);
   void run_head(int rows, int last_row_only);
   void gemm_card(int c, int rows, const bf16 *x, const kernels::DenseWeights &w, float *y_f32, bf16 *y_b16 = nullptr);
-  void all_reduce(int rows, int n, float *const part[kMaxCards], bf16 *const out[kMaxCards]);
+  sycl::event gemm_card_ev(int c, int rows, const bf16 *x, const kernels::DenseWeights &w, float *y_f32, bf16 *y_b16 = nullptr);
+  sycl::event all_reduce(int rows, int n, float *const part[kMaxCards], bf16 *const out[kMaxCards]);
+
+  bool prof_ = false;
+  struct ProfBucket {
+    const char *name;
+    double ms = 0.0;
+    int calls = 0;
+  };
+  void prof_rec(int bucket, sycl::event ev);
+  void prof_flush(const char *tag, double wall_ms);
+  std::vector<std::pair<int, sycl::event>> prof_evs_;
 
   Fabric &fab_;
   Config cfg_;
@@ -78,6 +93,10 @@ class Model {
 
   // Host-pinned token embeddings [vocab][hidden] BF16 (read by embed_gather over PCIe: tiny per step)
   bf16 *embed_host_ = nullptr;
+  // Host-pinned step/prefill metadata (async H2D copy with zero host sync stall)
+  int32_t *h_tokens_ = nullptr;
+  int32_t *h_slots_ = nullptr;
+  int64_t *h_positions_ = nullptr;
 
   std::vector<int64_t> pos_;  // [slots]
   int last_rows_ = 0;
@@ -86,6 +105,13 @@ class Model {
   std::unique_ptr<CardMem> card_[kMaxCards];
   int wire_parity_ = 0;
   int rows_wire_parity_ = 0;
+
+  struct Graphs;
+  std::unique_ptr<Graphs> graphs_;
+  bool dense_int8_ = true;
+  bool lm_head_int8_ = true;
+  bool wire_bf16_ = true;
+  bool use_graphs_ = true;
 };
 
 }  // namespace xenithium::arch::nemochonk

@@ -16,6 +16,13 @@ sycl::event wide_read_rmsnorm(sycl::queue &q, int rows, int hidden, int streams,
                               const bf16 *R, const float *read_logit, const bf16 *weight, float eps,
                               bf16 *out);
 
+// Fused dual wide residual read + RMSNorm (reads R once for both mixer and shortcut MoE inputs).
+sycl::event wide_read_rmsnorm_pair(sycl::queue &q, int rows, int hidden, int streams,
+                                   const bf16 *R,
+                                   const float *read_logit_a, const bf16 *weight_a, bf16 *out_a,
+                                   const float *read_logit_b, const bf16 *weight_b, bf16 *out_b,
+                                   float eps);
+
 // Wide residual write (in-place update of R[rows][streams][hidden]):
 //   write_s = 2 * sigmoid(write_logit[s])
 //   ret_s   = 1 - max_forget * sigmoid(-retention_logit[s])
@@ -128,22 +135,38 @@ sycl::event moe_route_sigmoid(sycl::queue &q, int rows, int num_experts, int top
                               const float *logits, const float *bias,
                               int32_t *topk_ids, float *topk_weights);
 
+// Scratch buffers for grouped-expert prefill (allocated once per card, < 8 MiB).
+struct MoeTileScratch {
+  int32_t *num_tiles = nullptr;  // [1]
+  int32_t *tile_exp = nullptr;   // [max_tiles]
+  int32_t *tile_cnt = nullptr;   // [max_tiles]
+  int32_t *tile_r = nullptr;     // [max_tiles * 8]
+  int32_t *tile_k = nullptr;     // [max_tiles * 8]
+  float *z_exp = nullptr;        // [max_rows * topk * latent]
+};
+
+// Group (r, k) assignments by expert into <= 8-token tiles for weight-reusing prefill.
+sycl::event moe_build_tiles(sycl::queue &q, int rows, int topk, int num_experts,
+                            const int32_t *topk_ids, const MoeTileScratch &ts);
+
 // MXFP4 W1 + Clamped ReLU^2:
 //   For each (row r, slot k in 0..topk-1, out_row n in 0..inter_local-1):
 //     e = topk_ids[r, k]
 //     acc = dot(z_in[r, 0..latent-1], dequant_mxfp4(w1_data[e, n, :], w1_scale[e, n, :]))
 //     h_out[r, k, n] = bf16(clamped_relu2(acc, clamp_scale))
+// If ts != nullptr and rows > 8, runs grouped-expert ESIMD prefill (reads each expert weight once per <= 8 tokens).
 sycl::event moe_mxfp4_w1_act(sycl::queue &q, int rows, int topk, int inter_local, int latent, float clamp_scale,
                              const bf16 *z_in, const int32_t *topk_ids,
                              const uint8_t *w1_data, const uint8_t *w1_scale,
-                             bf16 *h_out);
+                             bf16 *h_out, const MoeTileScratch *ts = nullptr, int num_experts = 512);
 
 // MXFP4 W2 weighted accumulate:
 //   For each (row r, out_row d in 0..latent-1):
 //     z_part[r, d] = sum_{k=0}^{topk-1} topk_weights[r, k] * dot(h_in[r, k, :], dequant_mxfp4(w2_data[e, d, :], w2_scale[e, d, :]))
+// If ts != nullptr and rows > 8, runs grouped-expert ESIMD prefill + deterministic k-order reduction.
 sycl::event moe_mxfp4_w2_accum(sycl::queue &q, int rows, int topk, int inter_local, int latent,
                                const bf16 *h_in, const int32_t *topk_ids, const float *topk_weights,
                                const uint8_t *w2_data, const uint8_t *w2_scale,
-                               float *z_part);
+                               float *z_part, const MoeTileScratch *ts = nullptr, int num_experts = 512);
 
 }  // namespace xenithium::arch::nemochonk
