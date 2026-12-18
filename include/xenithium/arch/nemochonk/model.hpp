@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "xenithium/arch/common/head_cands.hpp"
 #include "xenithium/arch/nemochonk/arch.hpp"
 #include "xenithium/arch/nemochonk/kernels.hpp"
 #include "xenithium/kernels/comm/wire.hpp"
@@ -80,8 +81,11 @@ class Model {
   void step(const std::vector<int> &slots, const int32_t *tokens);
   void picks(int rows, int32_t *out);
   void logits(int rows, std::vector<float> &out);
+  int cand_tiles() const { return arch::HeadCands::max_tiles(); }
+  int logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals);
 
   // MTP speculative decoding API (active when has_mtp() == true).
+  void draft_sampling(int slot, uint64_t key, uint64_t pos, float inv_t);
   std::vector<int32_t> first_drafts(int slot, int32_t first, int depth);
   void verify_batch(const std::vector<VerifySeg> &segs);
   std::vector<std::vector<int32_t>> accept_batch(const std::vector<AcceptSeg> &acc);
@@ -100,7 +104,7 @@ class Model {
   void run_mtp_prefill_kv(int slot, int64_t pos0, int rows, const int32_t *next_tokens);
   void run_mtp_step(int rows, bool kv_only, int lm_rows, const int32_t *const d_lm_gather[kMaxCards],
                     const bf16 *const h_in[kMaxCards], const int32_t *const tok_in[kMaxCards],
-                    int out_buf, int64_t decode_grid_len);
+                    int out_buf, int64_t decode_grid_len, int draft_pass, int fixed_slot, bool use_noise);
   void gemm_card(int c, int rows, const bf16 *x, const kernels::DenseWeights &w, float *y_f32, bf16 *y_b16 = nullptr);
   sycl::event gemm_card_ev(int c, int rows, const bf16 *x, const kernels::DenseWeights &w, float *y_f32, bf16 *y_b16 = nullptr);
   sycl::event all_reduce(int rows, int n, float *const part[kMaxCards], bf16 *const out[kMaxCards]);
@@ -136,6 +140,11 @@ class Model {
   int32_t *h_lm_gather_ = nullptr;
   int32_t *h_slots_chain_ = nullptr;
   int64_t *h_positions_chain_ = nullptr;  // [8 * kMaxVerifyRows] (per chained MTP depth)
+  int32_t *h_seg_recs_ = nullptr;         // [kMaxVerifyRows * kSegRec] for coupled draft_gumbel
+  kernels::DraftNoiseRec *h_noise_ = nullptr;
+  float *h_logits_ = nullptr;             // pinned [kMaxVerifyRows * vocab] for fast full-row D2H copy
+  bool noise_any_ = false;
+  std::unique_ptr<arch::HeadCands> cands_;
 
   std::vector<int64_t> pos_;  // [slots]
   std::vector<int> verify_slots_;

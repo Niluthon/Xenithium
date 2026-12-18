@@ -16,6 +16,7 @@
 
 #include "xenithium/kernels/gemm/pf_dense.hpp"
 #include "xenithium/kernels/pack.hpp"
+#include "xenithium/kernels/rows.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/config.hpp"
 #include "xenithium/rt/l0.hpp"
@@ -232,6 +233,8 @@ struct Model::CardMem {
   int32_t *d_seg_slots = nullptr;   // [kMaxVerifyRows]
   int32_t *d_seg_keep = nullptr;    // [kMaxVerifyRows]
   int32_t *d_gather_rows = nullptr; // [kMaxVerifyRows]
+  int32_t *d_seg_recs = nullptr;    // [kMaxVerifyRows * kSegRec] for coupled draft_gumbel
+  k::DraftNoiseRec *d_noise = nullptr;  // [slots] coupled draft noise
 
   // Scratch buffers (sized for max_rows = max(chunk_, 64))
   int32_t *d_tokens = nullptr;
@@ -336,8 +339,8 @@ struct Model::Graphs {
   std::map<std::tuple<int, int, int>, Entry> map;
   // Keyed by (n_segs, seg_rows, start_parity, sparse_bucket) for speculative verify_batch.
   std::map<std::tuple<int, int, int, int>, Entry> verify_map;
-  // Keyed by (n_segs, total_kept, max_depth, start_parity, sparse_bucket) for accept_batch + chained MTP.
-  std::map<std::tuple<int, int, int, int, int>, Entry> accept_map;
+  // Keyed by (n_segs, total_kept, max_depth, start_parity, sparse_bucket, use_noise) for accept_batch + chained MTP.
+  std::map<std::tuple<int, int, int, int, int, int>, Entry> accept_map;
 };
 
 Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &model_dir, const ModelOptions &opt)
@@ -441,6 +444,11 @@ Model::~Model() {
   for (int c = 0; c < nc_; ++c) {
     if (card_[c]) {
       fab_.compute(static_cast<size_t>(c)).wait();
+    }
+  }
+  cands_.reset();
+  for (int c = 0; c < nc_; ++c) {
+    if (card_[c]) {
       card_[c]->release_all(fab_);
     }
   }
@@ -454,6 +462,9 @@ Model::~Model() {
   if (h_lm_gather_) fab_.release(h_lm_gather_);
   if (h_slots_chain_) fab_.release(h_slots_chain_);
   if (h_positions_chain_) fab_.release(h_positions_chain_);
+  if (h_seg_recs_) fab_.release(h_seg_recs_);
+  if (h_noise_) fab_.release(h_noise_);
+  if (h_logits_) fab_.release(h_logits_);
 }
 
 void Model::load_weights(const l0::Loader &loader, const std::string &model_dir) {
@@ -1215,6 +1226,9 @@ void Model::alloc_state_and_scratch() {
       cm.d_seg_slots = static_cast<int32_t *>(cm.alloc(fab_, c, static_cast<size_t>(kMaxVerifyRows) * sizeof(int32_t)));
       cm.d_seg_keep = static_cast<int32_t *>(cm.alloc(fab_, c, static_cast<size_t>(kMaxVerifyRows) * sizeof(int32_t)));
       cm.d_gather_rows = static_cast<int32_t *>(cm.alloc(fab_, c, static_cast<size_t>(kMaxVerifyRows) * sizeof(int32_t)));
+      cm.d_seg_recs = static_cast<int32_t *>(cm.alloc(fab_, c, static_cast<size_t>(kMaxVerifyRows) * k::kSegRec * sizeof(int32_t)));
+      cm.d_noise = static_cast<k::DraftNoiseRec *>(cm.alloc(fab_, c, static_cast<size_t>(slots_) * sizeof(k::DraftNoiseRec)));
+      q.memset(cm.d_noise, 0, static_cast<size_t>(slots_) * sizeof(k::DraftNoiseRec));
     }
 
     // Scratch buffers
@@ -1311,6 +1325,12 @@ void Model::alloc_state_and_scratch() {
   h_lm_gather_ = static_cast<int32_t *>(fab_.alloc_host(static_cast<size_t>(kMaxVerifyRows) * sizeof(int32_t)));
   h_slots_chain_ = static_cast<int32_t *>(fab_.alloc_host(static_cast<size_t>(kMaxVerifyRows) * sizeof(int32_t)));
   h_positions_chain_ = static_cast<int64_t *>(fab_.alloc_host(static_cast<size_t>(8) * kMaxVerifyRows * sizeof(int64_t)));
+  h_seg_recs_ = static_cast<int32_t *>(fab_.alloc_host(static_cast<size_t>(kMaxVerifyRows) * k::kSegRec * sizeof(int32_t)));
+  std::memset(h_seg_recs_, 0, static_cast<size_t>(kMaxVerifyRows) * k::kSegRec * sizeof(int32_t));
+  h_noise_ = static_cast<k::DraftNoiseRec *>(fab_.alloc_host(static_cast<size_t>(slots_) * sizeof(k::DraftNoiseRec)));
+  std::memset(h_noise_, 0, static_cast<size_t>(slots_) * sizeof(k::DraftNoiseRec));
+  h_logits_ = static_cast<float *>(fab_.alloc_host(static_cast<size_t>(max_dec_rows) * static_cast<size_t>(cfg_.vocab) * sizeof(float)));
+  cands_ = std::make_unique<arch::HeadCands>(fab_, card_[0]->vocab_local, max_dec_rows);
 
   // Link peer mailboxes across cards 0 and 1 (BF16 wire halves PCIe exchange bytes)
   for (int c = 0; c < nc_; ++c) {
@@ -1381,6 +1401,11 @@ sycl::event Model::all_reduce(int rows, int n, float *const part[kMaxCards], bf1
 void Model::begin_sequence(int slot) {
   if (slot < 0 || slot >= slots_) throw std::out_of_range("nemochonk: bad slot");
   pos_[static_cast<size_t>(slot)] = 0;
+  if (h_noise_) {
+    h_noise_[slot] = {};
+    noise_any_ = false;
+    for (int s = 0; s < slots_; ++s) noise_any_ |= (h_noise_[s].inv_t > 0.0f);
+  }
   const int local_gdp_heads = cfg_.gdp_qk_heads / nc_;
   const int qkv_ch_l = local_gdp_heads * (cfg_.gdp_qk_dim * (1 + cfg_.gdp_householder) + cfg_.gdp_v_dim * cfg_.gdp_householder);
   const size_t cb = static_cast<size_t>(3) * qkv_ch_l * sizeof(bf16);
@@ -1856,7 +1881,7 @@ void Model::run_mtp_prefill_kv(int slot, int64_t pos0, int rows, const int32_t *
 
 void Model::run_mtp_step(int rows, bool kv_only, int lm_rows, const int32_t *const d_lm_gather[kMaxCards],
                          const bf16 *const h_in[kMaxCards], const int32_t *const tok_in[kMaxCards],
-                         int out_buf, int64_t decode_grid_len) {
+                         int out_buf, int64_t decode_grid_len, int draft_pass, int fixed_slot, bool use_noise) {
   const int H = cfg_.hidden;
   const float eps = static_cast<float>(cfg_.norm_eps);
   const float clamp_scale = static_cast<float>(cfg_.clamp_scale);
@@ -2005,6 +2030,11 @@ void Model::run_mtp_step(int rows, bool kv_only, int lm_rows, const int32_t *con
     rmsnorm_bf16(q, lm_rows, H, src, mw.out_norm, eps, cm.x_attn);
     q.memcpy(cm.mtp_h_chain[out_buf], cm.x_attn, static_cast<size_t>(lm_rows) * H * sizeof(bf16));
     gemm_card(c, lm_rows, cm.x_attn, cm.lm_head, cm.logits_f32);
+    if (use_noise) {
+      k::draft_gumbel(q, cm.logits_f32, cm.vocab_local, lm_rows, cm.vocab_local, cm.vocab_base,
+                      0, 0, fixed_slot < 0 ? cm.d_seg_recs : nullptr, k::kSegRec, 1, fixed_slot,
+                      cm.d_noise, draft_pass);
+    }
     k::greedy_pick(q, cm.logits_f32, cm.vocab_local, lm_rows, cm.vocab_local, cm.vocab_base,
                    cm.pick_scratch, &cm.pick_wire, cm.mtp_tok[out_buf]);
   }
@@ -2051,13 +2081,19 @@ int32_t Model::prefill_pick() {
 }
 
 void Model::prefill_logits(std::vector<float> &row) {
-  row.resize(static_cast<size_t>(cfg_.vocab));
+  const size_t V = static_cast<size_t>(cfg_.vocab);
+  const size_t vpc = static_cast<size_t>(card_[0]->vocab_local);
+  const size_t max_dec_rows = static_cast<size_t>(std::max(slots_, kMaxVerifyRows));
+  row.resize(V);
   for (int c = 0; c < nc_; ++c) {
-    auto &cm = *card_[c];
     fab_.compute(static_cast<size_t>(c))
-        .memcpy(row.data() + cm.vocab_base, cm.logits_f32, static_cast<size_t>(cm.vocab_local) * sizeof(float));
+        .memcpy(h_logits_ + static_cast<size_t>(c) * max_dec_rows * vpc, card_[c]->logits_f32, vpc * sizeof(float));
   }
-  for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
+  for (int c = 0; c < nc_; ++c) {
+    fab_.compute(static_cast<size_t>(c)).wait();
+    k::bf16_round_floats(h_logits_ + static_cast<size_t>(c) * max_dec_rows * vpc,
+                         row.data() + card_[c]->vocab_base, vpc);
+  }
 }
 
 void Model::step(const std::vector<int> &slots, const int32_t *tokens) {
@@ -2165,17 +2201,38 @@ void Model::picks(int rows, int32_t *out) {
 }
 
 void Model::logits(int rows, std::vector<float> &out) {
-  out.resize(static_cast<size_t>(rows) * static_cast<size_t>(cfg_.vocab));
+  const size_t V = static_cast<size_t>(cfg_.vocab);
+  const size_t vpc = static_cast<size_t>(card_[0]->vocab_local);
+  const size_t max_dec_rows = static_cast<size_t>(std::max(slots_, kMaxVerifyRows));
+  if (rows < 1 || static_cast<size_t>(rows) > max_dec_rows)
+    throw std::invalid_argument("nemochonk: logits rows out of range");
+  out.resize(static_cast<size_t>(rows) * V);
   for (int c = 0; c < nc_; ++c) {
-    auto &cm = *card_[c];
-    auto &q = fab_.compute(static_cast<size_t>(c));
+    fab_.compute(static_cast<size_t>(c))
+        .memcpy(h_logits_ + static_cast<size_t>(c) * max_dec_rows * vpc, card_[c]->logits_f32,
+                static_cast<size_t>(rows) * vpc * sizeof(float));
+  }
+  for (int c = 0; c < nc_; ++c) {
+    fab_.compute(static_cast<size_t>(c)).wait();
+    const float *src = h_logits_ + static_cast<size_t>(c) * max_dec_rows * vpc;
+    const size_t base = static_cast<size_t>(card_[c]->vocab_base);
     for (int r = 0; r < rows; ++r) {
-      q.memcpy(out.data() + static_cast<size_t>(r) * static_cast<size_t>(cfg_.vocab) + cm.vocab_base,
-               cm.logits_f32 + static_cast<size_t>(r) * static_cast<size_t>(cm.vocab_local),
-               static_cast<size_t>(cm.vocab_local) * sizeof(float));
+      k::bf16_round_floats(src + static_cast<size_t>(r) * vpc,
+                           out.data() + static_cast<size_t>(r) * V + base, vpc);
     }
   }
-  for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
+}
+
+int Model::logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals) {
+  const std::vector<const float *> ptrs = {card_[0]->logits_f32, card_[1]->logits_f32};
+  return cands_->run(ptrs, rows, T, ids, vals);
+}
+
+void Model::draft_sampling(int slot, uint64_t key, uint64_t pos, float inv_t) {
+  if (!mtp_loaded_ || slot < 0 || slot >= slots_ || !h_noise_) return;
+  h_noise_[slot] = {key, pos, inv_t, {0.0f, 0.0f, 0.0f}};
+  noise_any_ = false;
+  for (int s = 0; s < slots_; ++s) noise_any_ |= (h_noise_[s].inv_t > 0.0f);
 }
 
 std::vector<int32_t> Model::first_drafts(int slot, int32_t first, int depth) {
@@ -2196,6 +2253,7 @@ std::vector<int32_t> Model::first_drafts(int slot, int32_t first, int depth) {
     return std::min<int64_t>(cap_, pos_val + 1);
   };
 
+  const bool use_noise = (max_d > 0 && h_noise_ != nullptr && h_noise_[slot].inv_t > 0.0f);
   // Pass 1: (last_h_slots[slot], first) at MTP KV pos = p_last
   h_tokens_[0] = first;
   h_slots_[0] = slot;
@@ -2207,10 +2265,11 @@ std::vector<int32_t> Model::first_drafts(int slot, int32_t first, int depth) {
     q.memcpy(card_[c]->d_tokens, h_tokens_, sizeof(int32_t));
     q.memcpy(card_[c]->d_slots, h_slots_, sizeof(int32_t));
     q.memcpy(card_[c]->d_positions, h_positions_, sizeof(int64_t));
+    if (use_noise) q.memcpy(card_[c]->d_noise, h_noise_, static_cast<size_t>(slots_) * sizeof(k::DraftNoiseRec));
     h_ptrs[c] = card_[c]->last_h_slots + static_cast<size_t>(slot) * H;
     t_ptrs[c] = card_[c]->d_tokens;
   }
-  run_mtp_step(1, /*kv_only=*/(max_d == 0), 1, nullptr, h_ptrs, t_ptrs, 0, calc_grid_len(p_last));
+  run_mtp_step(1, /*kv_only=*/(max_d == 0), 1, nullptr, h_ptrs, t_ptrs, 0, calc_grid_len(p_last), 0, slot, use_noise);
   if (max_d == 0) {
     for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
     return {};
@@ -2228,7 +2287,7 @@ std::vector<int32_t> Model::first_drafts(int slot, int32_t first, int depth) {
       h_ptrs[c] = card_[c]->mtp_h_chain[cur_buf];
       t_ptrs[c] = card_[c]->mtp_tok[cur_buf];
     }
-    run_mtp_step(1, false, 1, nullptr, h_ptrs, t_ptrs, nxt_buf, calc_grid_len(p_d));
+    run_mtp_step(1, false, 1, nullptr, h_ptrs, t_ptrs, nxt_buf, calc_grid_len(p_d), d, slot, use_noise);
     fab_.compute(0).memcpy(&out[static_cast<size_t>(d)], card_[0]->mtp_tok[nxt_buf], sizeof(int32_t));
     cur_buf = nxt_buf;
   }
@@ -2374,6 +2433,7 @@ std::vector<std::vector<int32_t>> Model::accept_batch(const std::vector<AcceptSe
     h_seg_slots_[s] = slot;
     h_seg_keep_[s] = keep;
     h_slots_chain_[s] = slot;
+    h_seg_recs_[static_cast<size_t>(s) * k::kSegRec + k::kSegSlot] = slot;
     pos_[static_cast<size_t>(slot)] = p0 + keep;
 
     for (int j = 0; j < keep; ++j) {
@@ -2415,12 +2475,17 @@ std::vector<std::vector<int32_t>> Model::accept_batch(const std::vector<AcceptSe
     }
   }
 
+  const bool use_noise = (noise_any_ && max_depth > 0);
   auto emit_accept_body = [&]() {
     for (int c = 0; c < nc_; ++c) {
       auto &q = fab_.compute(static_cast<size_t>(c));
       auto &cm = *card_[c];
       q.memcpy(cm.d_seg_slots, h_seg_slots_, static_cast<size_t>(n_segs) * sizeof(int32_t));
       q.memcpy(cm.d_seg_keep, h_seg_keep_, static_cast<size_t>(n_segs) * sizeof(int32_t));
+      if (use_noise) {
+        q.memcpy(cm.d_seg_recs, h_seg_recs_, static_cast<size_t>(n_segs) * k::kSegRec * sizeof(int32_t));
+        q.memcpy(cm.d_noise, h_noise_, static_cast<size_t>(slots_) * sizeof(k::DraftNoiseRec));
+      }
       gdp_commit_all(q, cfg_.n_linear, n_segs, verify_seg_rows_, qkv_ch_l, state_elems,
                      cm.d_seg_slots, cm.d_seg_keep,
                      cm.gdp_conv_snap_ptrs, cm.gdp_conv_state_ptrs,
@@ -2438,7 +2503,7 @@ std::vector<std::vector<int32_t>> Model::accept_batch(const std::vector<AcceptSe
     const int32_t *t_ptrs[kMaxCards] = {card_[0]->d_tokens, card_[1]->d_tokens};
     const int32_t *g_ptrs[kMaxCards] = {card_[0]->d_gather_rows, card_[1]->d_gather_rows};
     run_mtp_step(total_kept, /*kv_only=*/(max_depth == 0), n_segs, (total_kept == n_segs ? nullptr : g_ptrs),
-                 h_ptrs, t_ptrs, 0, decode_grid_len);
+                 h_ptrs, t_ptrs, 0, decode_grid_len, 0, -1, use_noise);
     if (max_depth == 0) return;
 
     fab_.compute(0).memcpy(card_[0]->d_draft_out, card_[0]->mtp_tok[0], static_cast<size_t>(n_segs) * sizeof(int32_t));
@@ -2453,7 +2518,7 @@ std::vector<std::vector<int32_t>> Model::accept_batch(const std::vector<AcceptSe
         h_ptrs[c] = card_[c]->mtp_h_chain[cur_buf];
         t_ptrs[c] = card_[c]->mtp_tok[cur_buf];
       }
-      run_mtp_step(n_segs, false, n_segs, nullptr, h_ptrs, t_ptrs, nxt_buf, decode_grid_len);
+      run_mtp_step(n_segs, false, n_segs, nullptr, h_ptrs, t_ptrs, nxt_buf, decode_grid_len, d, -1, use_noise);
       fab_.compute(0).memcpy(card_[0]->d_draft_out + static_cast<size_t>(d) * static_cast<size_t>(n_segs),
                              card_[0]->mtp_tok[nxt_buf], static_cast<size_t>(n_segs) * sizeof(int32_t));
       cur_buf = nxt_buf;
@@ -2464,7 +2529,7 @@ std::vector<std::vector<int32_t>> Model::accept_batch(const std::vector<AcceptSe
     namespace sx = sycl::ext::oneapi::experimental;
     if (!graphs_) graphs_ = std::make_unique<Graphs>();
     const int start_p = (wire_parity_ << 1) | rows_wire_parity_;
-    const auto key = std::make_tuple(n_segs, total_kept, max_depth, start_p, sparse_bucket);
+    const auto key = std::make_tuple(n_segs, total_kept, max_depth, start_p, sparse_bucket, use_noise ? 1 : 0);
     auto it = graphs_->accept_map.find(key);
     if (it == graphs_->accept_map.end()) {
       for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();

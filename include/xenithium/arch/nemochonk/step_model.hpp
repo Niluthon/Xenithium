@@ -24,6 +24,13 @@ class StepModelAdapter final : public core::StepModel {
   void step(const std::vector<int> &slots, const int32_t *tokens) override { m_.step(slots, tokens); }
   void picks(int rows, int32_t *out) override { m_.picks(rows, out); }
   void logits(int rows, std::vector<float> &out) override { m_.logits(rows, out); }
+  int cand_tiles() const override { return m_.cand_tiles(); }
+  int logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals) override {
+    return m_.logits_cands(rows, T, ids, vals);
+  }
+  void draft_sampling(int slot, uint64_t key, uint64_t pos, float inv_t) override {
+    m_.draft_sampling(slot, key, pos, inv_t);
+  }
 
   int draft_depth(int sequences) const override {
     if (!m_.has_mtp() || sequences <= 0) return 0;

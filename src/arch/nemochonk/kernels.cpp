@@ -1572,9 +1572,9 @@ sycl::event dsa_mqa_decode_impl(sycl::queue &q, int batch, int local_q_heads, in
                                 const KVElem *v_cache_all, const float *v_scale_all,
                                 const int32_t *topk_pos, int topk, bf16 *out) {
   const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
-  if (head_dim == 256 && topk_pos != nullptr) {
+  if (head_dim == 256) {
     // 16-split FlashDecoding WG (256 threads/head = 16 sub-groups of 16, 1 single SLM merge barrier).
-    // Splits 2048 sparse KV tokens into 128 tokens/sub-group to saturate all 32 Xe cores at BS=1!
+    // Saturates all 32 Xe cores for BOTH dense contexts (<= 2048) AND sparse top-2048 contexts (> 2048)!
     constexpr int kSg = 16;
     constexpr int kSplits = 16;
     constexpr int kWg = kSg * kSplits;  // 256
@@ -1607,7 +1607,7 @@ sycl::event dsa_mqa_decode_impl(sycl::queue &q, int batch, int local_q_heads, in
                          qd[m] = static_cast<float>(static_cast<bf16>(q_ptr[lane + m * kSg])) * scale;
                          acc[m] = 0.0f;
                        }
-                       const bool use_topk = seq_len > topk;
+                       const bool use_topk = (topk_pos != nullptr) && (seq_len > topk);
                        const int n_kv = use_topk ? topk : static_cast<int>(seq_len);
                        float m_val = -1e30f;
                        float l_val = 0.0f;
