@@ -1,0 +1,85 @@
+// Xenithium · serving backend for Mistral 5 NemoChonk-Nano-95B-A7B-Preview (TP=2 on 2x Arc Pro B70).
+#include "xenithium/arch/nemochonk/serve.hpp"
+
+#include <cstdio>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "xenithium/arch/nemochonk/arch.hpp"
+#include "xenithium/arch/nemochonk/model.hpp"
+#include "xenithium/arch/nemochonk/step_model.hpp"
+#include "xenithium/rt/fabric.hpp"
+#include "xenithium/rt/l0.hpp"
+
+namespace xenithium::arch::nemochonk {
+
+namespace {
+
+class NemoChonkBackend final : public serve::Backend {
+ public:
+  NemoChonkBackend(const serve::Options &o, const model::ModelConfig &cfg)
+      : loader_(l0::Loader::open()),
+        ranks_(serve::cards_for(loader_, o.tp == 1 ? 2 : o.tp, o.card, "nemochonk", false, false)),
+        fab_(loader_, ranks_, false),
+        model_(loader_, fab_, cfg.dir(), make_opts(o)),
+        adapter_(model_) {
+    const auto &st = model_.load_stats();
+    std::fprintf(stderr, "server: nemochonk loaded in %.1fs (dense %.1fs, experts %.1fs), ~%.2f GiB VRAM/card, TP=%d, slots=%d, ctx=%lld\n",
+                 st.total_s, st.dense_s, st.experts_s, st.vram_per_card_gib, model_.cards(), model_.slots(),
+                 static_cast<long long>(model_.capacity()));
+    if (const double free_gib = serve::vram_free_gib(loader_, fab_); free_gib >= 0)
+      std::fprintf(stderr, "server: free VRAM on tighter card after load: %.2f GiB\n", free_gib);
+  }
+
+  core::StepModel &step_model() override { return adapter_; }
+  int64_t vocab() const override { return model_.config().vocab; }
+  double prefill_part_ms() const override { return 0; }
+
+  void start(core::BatchEngine &engine, const text::Tokenizer &tok, bool warmup) override {
+    if (!warmup) return;
+    // Quick 1-token warmup to prime SYCL queues and caches without burning time on huge chunks.
+    std::vector<int32_t> prompt = {1, tok.token_id("[INST]") >= 0 ? tok.token_id("[INST]") : 3};
+    core::WarmRequest req;
+    req.prompt = prompt;
+    req.params.temperature = 0.0f;
+    req.params.max_tokens = 2;
+    engine.warm_up({{req}});
+    std::fprintf(stderr, "server: nemochonk warm-up done\n");
+  }
+
+  std::vector<server::Device> devices() const override { return serve::devices_of(loader_, fab_); }
+  std::string drafter() const override { return "none"; }
+
+ private:
+  static ModelOptions make_opts(const serve::Options &o) {
+    ModelOptions mo;
+    mo.slots = std::clamp(o.slots, 1, 8);
+    mo.context = o.context > 0 ? std::min<int64_t>(o.context, 131072) : 32768;
+    mo.prefill_chunk = o.prefill_chunk > 0 ? std::min(o.prefill_chunk, 512) : 256;
+    mo.threads = o.threads > 0 ? o.threads : 16;
+    return mo;
+  }
+
+  l0::Loader loader_;
+  std::vector<size_t> ranks_;
+  Fabric fab_;
+  Model model_;
+  StepModelAdapter adapter_;
+};
+
+}  // namespace
+
+serve::BackendEntry serve_entry() {
+  return {
+      .name = "nemochonk",
+      .archs = {"nemochonk"},
+      .open = [](const serve::Options &o, const model::ModelConfig &cfg, std::string_view) -> std::unique_ptr<serve::Backend> {
+        return std::make_unique<NemoChonkBackend>(o, cfg);
+      },
+      .demand = nullptr,
+      .lora_archs = {},
+  };
+}
+
+}  // namespace xenithium::arch::nemochonk

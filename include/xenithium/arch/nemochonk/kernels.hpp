@@ -1,0 +1,149 @@
+// Xenithium · SYCL kernels for Mistral 5 NemoChonk (Wide Residual, Clamped ReLU^2,
+// Householder-3 Gated DeltaProduct, DSA Sparse MQA, Latent Shortcut MXFP4 MoE).
+#pragma once
+
+#include <cstdint>
+#include <sycl/sycl.hpp>
+
+namespace xenithium::arch::nemochonk {
+
+using bf16 = sycl::ext::oneapi::bfloat16;
+
+// Wide residual read + RMSNorm:
+//   mix[r, d] = sum_{s=0}^{S-1} bf16(sigmoid(read_logit[s])) * R[r, s, d]
+//   out[r, d] = bf16( rmsnorm(bf16(mix[r, :]), eps) * weight[d] )
+sycl::event wide_read_rmsnorm(sycl::queue &q, int rows, int hidden, int streams,
+                              const bf16 *R, const float *read_logit, const bf16 *weight, float eps,
+                              bf16 *out);
+
+// Wide residual write (in-place update of R[rows][streams][hidden]):
+//   write_s = 2 * sigmoid(write_logit[s])
+//   ret_s   = 1 - max_forget * sigmoid(-retention_logit[s])
+//   R[r, s, d] = bf16( R[r, s, d] * ret_s + (update[r, d] + extra[r, d]) * write_s )
+// extra may be nullptr.
+sycl::event wide_write(sycl::queue &q, int rows, int hidden, int streams,
+                       bf16 *R, const bf16 *update, const bf16 *extra,
+                       const float *write_logit, const float *retention_logit, float max_forget);
+
+// Clamped squared ReLU: out[i] = bf16( relu(bf16(scale * tanh(x[i] / scale)))^2 )
+sycl::event clamped_relu2_f32_to_bf16(sycl::queue &q, size_t n, const float *in, bf16 *out, float clamp_scale);
+
+// Standard RMSNorm: out[r, d] = bf16( x[r, d] * rsqrt(mean(x^2) + eps) * w[d] )
+sycl::event rmsnorm_bf16(sycl::queue &q, int rows, int dim, const bf16 *x, const bf16 *w, float eps, bf16 *out);
+
+// Standard LayerNorm: out[r, d] = bf16( (x - mean) * rsqrt(var + eps) * w[d] + b[d] )
+sycl::event layernorm_bf16(sycl::queue &q, int rows, int dim, const bf16 *x, const bf16 *w, const bf16 *b, float eps, bf16 *out);
+sycl::event layernorm_f32_to_bf16(sycl::queue &q, int rows, int dim, const float *x, const bf16 *w, const bf16 *b, float eps, bf16 *out);
+
+// Float32 -> BF16 cast
+sycl::event f32_to_bf16(sycl::queue &q, size_t n, const float *in, bf16 *out);
+
+// ---- GDP Linear Attention (Gated DeltaProduct, H=3 Householder updates) ------------------------------
+
+// Causal Conv1D (kernel_size=4, no bias) + SiLU for a contiguous sequence of `rows` tokens on one slot,
+// OR for a batch of 1-row decode steps across `n_slots` slots (slot_ids != nullptr).
+// qkv_in: [rows, total_ch] fp32 (from dense_gemm / pf_dense), qkv_out: [rows, total_ch] bf16.
+// conv_w: [total_ch, 4] bf16 (oldest tap 0 .. newest tap 3).
+// conv_state: [max_slots, 3, total_ch] bf16 (slot_s, tap 0..2 = x[t-3], x[t-2], x[t-1]).
+sycl::event gdp_conv1d_silu_prefill(sycl::queue &q, int rows, int total_ch, int slot,
+                                    const float *qkv_in, const bf16 *conv_w,
+                                    bf16 *conv_state_slot, bf16 *qkv_out);
+
+sycl::event gdp_conv1d_silu_decode(sycl::queue &q, int batch, int total_ch, const int32_t *slot_ids,
+                                   const float *qkv_in, const bf16 *conv_w,
+                                   bf16 *conv_state_all, bf16 *qkv_out);
+
+// Householder-3 Gated DeltaProduct recurrence:
+// qkv_silu: [rows, q_ch + k_ch + v_ch] bf16 where
+//   q_ch = local_heads * 128, k_ch = local_heads * 3 * 128, v_ch = local_heads * 3 * 64.
+// decay_beta: [rows, local_heads + local_heads * 3] fp32 (decay[0..local_heads), beta[local_heads..)).
+// a_log, dt_bias: [local_heads] fp32.
+// ssm_state_slot: [local_heads, 64, 128] fp32 (updated in place).
+// out: [rows, local_heads * 64] bf16.
+sycl::event gdp_recurrence_prefill(sycl::queue &q, int rows, int local_heads, int k_dim, int v_dim, int n_hh,
+                                   const bf16 *qkv_silu, const float *decay_beta,
+                                   const float *a_log, const float *dt_bias,
+                                   float *ssm_state_slot, bf16 *out);
+
+sycl::event gdp_recurrence_decode(sycl::queue &q, int batch, int local_heads, int k_dim, int v_dim, int n_hh,
+                                  const int32_t *slot_ids, const bf16 *qkv_silu, const float *decay_beta,
+                                  const float *a_log, const float *dt_bias,
+                                  float *ssm_state_all, bf16 *out);
+
+// Gated RMSNorm (norm_before_gate = false, group_size = 64):
+//   z = float(o) * silu(float(gate))
+//   out = bf16( rmsnorm_group(z, 64, eps) * weight )
+sycl::event gdp_rms_norm_gated(sycl::queue &q, int rows, int local_heads, int v_dim,
+                               const bf16 *o, const float *gate_f32, const bf16 *weight, float eps,
+                               bf16 *out);
+
+// ---- DSA Sparse MQA Attention (NoPE, 1 KV head, head_dim=256) ----------------------------------------
+
+// Write K, V ([rows, 256] fp32) into slot's BF16 KV cache at positions [pos0, pos0 + rows) (prefill)
+// or per-slot positions pos[b] (decode).
+sycl::event dsa_kv_write_prefill(sycl::queue &q, int rows, int head_dim, int64_t pos0,
+                                 const float *k_f32, const float *v_f32,
+                                 bf16 *k_cache_slot, bf16 *v_cache_slot);
+
+sycl::event dsa_kv_write_decode(sycl::queue &q, int batch, int head_dim, int64_t cap,
+                                const int32_t *slot_ids, const int64_t *positions,
+                                const float *k_f32, const float *v_f32,
+                                bf16 *k_cache_all, bf16 *v_cache_all);
+
+// Write indexer K ([rows, 128] bf16 after LayerNorm) into slot's indexer K cache.
+sycl::event dsa_idx_k_write_prefill(sycl::queue &q, int rows, int idx_dim, int64_t pos0,
+                                    const bf16 *k_idx, bf16 *idx_k_cache_slot);
+
+sycl::event dsa_idx_k_write_decode(sycl::queue &q, int batch, int idx_dim, int64_t cap,
+                                   const int32_t *slot_ids, const int64_t *positions,
+                                   const bf16 *k_idx, bf16 *idx_k_cache_all);
+
+// Compute DSA indexer scores + select top-k positions for rows with seq_len > topk.
+// q_idx: [rows, 4, 128] fp32; w_idx: [rows, 16] fp32 (only first 4 used); idx_k_cache: [cap, 128] bf16.
+// Writes topk_pos [rows, topk] int32 (-1 padded if unused).
+sycl::event dsa_indexer_topk(sycl::queue &q, int rows, int idx_heads, int idx_dim, int topk,
+                             int64_t pos0, const float *q_idx, const float *w_idx, int w_stride,
+                             const bf16 *idx_k_cache_slot, float *scores_scratch, int32_t *topk_pos);
+
+// Causal MQA attention (NoPE, scale = 1/sqrt(head_dim)):
+// If topk_pos == nullptr (seq_len <= topk), attends densely over [0, pos_r].
+// Otherwise attends over topk_pos[r, 0..topk).
+// q_f32: [rows, local_q_heads, head_dim] fp32; out: [rows, local_q_heads * head_dim] bf16.
+sycl::event dsa_mqa_prefill(sycl::queue &q, int rows, int local_q_heads, int head_dim, int64_t pos0,
+                            const float *q_f32, const bf16 *k_cache_slot, const bf16 *v_cache_slot,
+                            const int32_t *topk_pos, int topk, bf16 *out);
+
+sycl::event dsa_mqa_decode(sycl::queue &q, int batch, int local_q_heads, int head_dim, int64_t cap,
+                           const int32_t *slot_ids, const int64_t *positions,
+                           const float *q_f32, const bf16 *k_cache_all, const bf16 *v_cache_all,
+                           const int32_t *topk_pos, int topk, bf16 *out);
+
+// ---- Latent Shortcut MoE (MXFP4 E2M1 + UE8M0 group-32) -----------------------------------------------
+
+// Sigmoid routing with score-space bias:
+//   scores[e] = sigmoid(logits[r, e])
+//   keys[e]   = scores[e] + bias[e]
+//   pick topk ids by keys, w[k] = scores[id[k]] / sum(scores[id]) * routed_scale
+sycl::event moe_route_sigmoid(sycl::queue &q, int rows, int num_experts, int topk, float routed_scale,
+                              const float *logits, const float *bias,
+                              int32_t *topk_ids, float *topk_weights);
+
+// MXFP4 W1 + Clamped ReLU^2:
+//   For each (row r, slot k in 0..topk-1, out_row n in 0..inter_local-1):
+//     e = topk_ids[r, k]
+//     acc = dot(z_in[r, 0..latent-1], dequant_mxfp4(w1_data[e, n, :], w1_scale[e, n, :]))
+//     h_out[r, k, n] = bf16(clamped_relu2(acc, clamp_scale))
+sycl::event moe_mxfp4_w1_act(sycl::queue &q, int rows, int topk, int inter_local, int latent, float clamp_scale,
+                             const bf16 *z_in, const int32_t *topk_ids,
+                             const uint8_t *w1_data, const uint8_t *w1_scale,
+                             bf16 *h_out);
+
+// MXFP4 W2 weighted accumulate:
+//   For each (row r, out_row d in 0..latent-1):
+//     z_part[r, d] = sum_{k=0}^{topk-1} topk_weights[r, k] * dot(h_in[r, k, :], dequant_mxfp4(w2_data[e, d, :], w2_scale[e, d, :]))
+sycl::event moe_mxfp4_w2_accum(sycl::queue &q, int rows, int topk, int inter_local, int latent,
+                               const bf16 *h_in, const int32_t *topk_ids, const float *topk_weights,
+                               const uint8_t *w2_data, const uint8_t *w2_scale,
+                               float *z_part);
+
+}  // namespace xenithium::arch::nemochonk
