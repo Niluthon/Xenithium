@@ -57,6 +57,21 @@ class StepModelAdapter final : public core::StepModel {
     return m_.accept_batch(v);
   }
 
+  // Prefix cache: recurrent GDP + MTP hidden snapshots in pinned host RAM; DSA KV in place or D2D-forked.
+  int snap_capacity() const override { return m_.snap_capacity(); }
+  std::optional<uint64_t> snap_host_bytes() const override {
+    if (m_.snap_capacity() <= 0) return std::nullopt;
+    return static_cast<uint64_t>(m_.cards()) * static_cast<uint64_t>(m_.snap_card_bytes());
+  }
+  int snap_save(int slot) override { return m_.snap_save(slot); }
+  void snap_restore(int slot, int id) override { m_.snap_restore(slot, id); }
+  void snap_fork(int dst, int src, int id) override { m_.snap_fork(dst, src, id); }
+  void snap_free(int id) override { m_.snap_free(id); }
+  bool snap_live(int slot) const override { return m_.snap_live(slot); }
+  void resume(int slot) override { m_.resume(slot); }
+  int snap_align() const override { return 1; }
+  bool prefix_strict() const override { return false; }
+
  private:
   Model &m_;
 };

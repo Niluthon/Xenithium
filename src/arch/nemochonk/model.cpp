@@ -352,6 +352,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &model_dir
       chunk_(std::clamp(opt.prefill_chunk, 16, 1024)),
       threads_(std::max(1, opt.threads)),
       pos_(static_cast<size_t>(slots_), 0),
+      mtp_needs_prev_(static_cast<size_t>(slots_), false),
+      snap_gib_(std::max(0.0, opt.snap_gib)),
       dense_int8_(opt.dense_int8),
       lm_head_int8_(opt.lm_head_int8),
       kv_int8_(opt.kv_int8),
@@ -469,6 +471,11 @@ Model::~Model() {
   if (h_seg_recs_) fab_.release(h_seg_recs_);
   if (h_noise_) fab_.release(h_noise_);
   if (h_logits_) fab_.release(h_logits_);
+  for (auto &sn : snaps_) {
+    for (int c = 0; c < nc_; ++c) {
+      if (sn.host_buf[c]) fab_.release(sn.host_buf[c]);
+    }
+  }
 }
 
 void Model::load_weights(const l0::Loader &loader, const std::string &model_dir) {
@@ -1363,6 +1370,18 @@ void Model::alloc_state_and_scratch() {
                           mtp_loaded_ ? card_[c]->mtp_x : card_[c]->y_attn};
     fab_.ready_for_peer_copies(static_cast<size_t>(c), peer_bufs);
   }
+
+  // Prefix-cache snapshot sizing (lazy pinned host allocation on first snap_save).
+  const size_t conv_bytes = static_cast<size_t>(cfg_.n_linear) * 3 * qkv_ch_l * sizeof(bf16);
+  const size_t ssm_bytes = static_cast<size_t>(cfg_.n_linear) * local_gdp_heads * cfg_.gdp_v_dim * cfg_.gdp_qk_dim * sizeof(float);
+  const size_t mtp_h_bytes = mtp_loaded_ ? (static_cast<size_t>(H) * sizeof(bf16)) : 0;
+  snap_card_bytes_ = conv_bytes + ssm_bytes + mtp_h_bytes;
+  if (snap_gib_ > 0.0 && snap_card_bytes_ > 0) {
+    const double total_one = static_cast<double>(nc_) * static_cast<double>(snap_card_bytes_);
+    const int cap = static_cast<int>(std::floor((snap_gib_ * 1073741824.0) / total_one));
+    snap_cap_ = std::clamp(cap, 0, 512);
+    snaps_.resize(static_cast<size_t>(snap_cap_));
+  }
 }
 
 sycl::event Model::gemm_card_ev(int c, int rows, const bf16 *x, const k::DenseWeights &w, float *y_f32, bf16 *y_b16) {
@@ -1414,6 +1433,7 @@ void Model::wait_meta_evs() {
 void Model::begin_sequence(int slot) {
   if (slot < 0 || slot >= slots_) throw std::out_of_range("nemochonk: bad slot");
   pos_[static_cast<size_t>(slot)] = 0;
+  mtp_needs_prev_[static_cast<size_t>(slot)] = false;
   if (h_noise_) {
     wait_meta_evs();
     h_noise_[slot] = {};
@@ -1836,7 +1856,7 @@ void Model::run_head(int rows, int last_row_only, bool save_prefill_h, int save_
   last_pick_row_ = 0;
 }
 
-void Model::run_mtp_prefill_kv(int slot, int64_t pos0, int rows, const int32_t *next_tokens) {
+void Model::run_mtp_prefill_kv(int slot, int64_t pos0, int rows, const int32_t *next_tokens, bool from_last_h) {
   if (!mtp_loaded_ || rows <= 0) return;
   const int H = cfg_.hidden;
   const float eps = static_cast<float>(cfg_.norm_eps);
@@ -1859,7 +1879,8 @@ void Model::run_mtp_prefill_kv(int slot, int64_t pos0, int rows, const int32_t *
       k::embed_gather(q, embed_host_, cm.d_tokens, rows, H, 1, cm.mtp_e);
       rmsnorm_bf16(q, rows, H, cm.mtp_e, cm.mtp.norm_e, eps, cm.x_attn);
     } else {
-      rmsnorm_bf16(q, rows, H, cm.prefill_h, cm.mtp.norm_h, eps, cm.x_attn);
+      const bf16 *h_src = from_last_h ? (cm.last_h_slots + static_cast<size_t>(slot) * H) : cm.prefill_h;
+      rmsnorm_bf16(q, rows, H, h_src, cm.mtp.norm_h, eps, cm.x_attn);
     }
     gemm_card(c, rows, cm.x_attn, cm.mtp.linear_half, cm.part_hidden);
   }
@@ -2065,6 +2086,10 @@ void Model::prefill(int slot, const int32_t *tokens, int n, int32_t next_tok) {
   if (pos0 + n > cap_) throw std::runtime_error("nemochonk: context capacity exceeded");
 
   const auto t0 = Clock::now();
+  if (mtp_loaded_ && mtp_needs_prev_[static_cast<size_t>(slot)]) {
+    mtp_needs_prev_[static_cast<size_t>(slot)] = false;
+    if (pos0 > 0) run_mtp_prefill_kv(slot, pos0 - 1, 1, tokens, /*from_last_h=*/true);
+  }
   const int pp = prefill_tok_parity_;
   prefill_tok_parity_ ^= 1;
   for (auto &ev : h_prefill_tok_evs_[pp]) ev.wait();
@@ -2077,7 +2102,7 @@ void Model::prefill(int slot, const int32_t *tokens, int n, int32_t next_tok) {
     if (c == 0) prof_rec(kProfEmbed, ee);
   }
   run_blocks(n, true, slot, pos0, 0);
-  run_head(n, 1, /*save_prefill_h=*/mtp_loaded_, /*save_last_slot=*/(mtp_loaded_ && next_tok < 0) ? slot : -1, false);
+  run_head(n, 1, /*save_prefill_h=*/mtp_loaded_, /*save_last_slot=*/mtp_loaded_ ? slot : -1, false);
   if (mtp_loaded_) {
     const int kv_rows = (next_tok >= 0) ? n : (n - 1);
     if (kv_rows > 0) {
@@ -2613,6 +2638,17 @@ std::vector<std::vector<int32_t>> Model::accept_batch(const std::vector<AcceptSe
 
   std::vector<std::vector<int32_t>> out(static_cast<size_t>(n_segs));
   if (max_depth == 0) {
+    // Save last hidden state for finishing segments so live prefix resume has exact last_h_slots.
+    for (int s = 0; s < n_segs; ++s) {
+      const int slot = verify_slots_[static_cast<size_t>(s)];
+      const int row = h_lm_gather_[s];
+      for (int c = 0; c < nc_; ++c) {
+        fab_.compute(static_cast<size_t>(c))
+            .memcpy(card_[c]->last_h_slots + static_cast<size_t>(slot) * H,
+                    card_[c]->mtp_h_in + static_cast<size_t>(row) * H,
+                    static_cast<size_t>(H) * sizeof(bf16));
+      }
+    }
     for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
     return out;
   }
@@ -2620,6 +2656,25 @@ std::vector<std::vector<int32_t>> Model::accept_batch(const std::vector<AcceptSe
   std::vector<int32_t> draft_grid(static_cast<size_t>(max_depth) * static_cast<size_t>(n_segs));
   fab_.compute(0).memcpy(draft_grid.data(), card_[0]->d_draft_out, draft_grid.size() * sizeof(int32_t)).wait();
   fab_.compute(1).wait();
+
+  // Save last hidden state for any individual finishing segment in a mixed batch.
+  bool saved_any_last_h = false;
+  for (int s = 0; s < n_segs; ++s) {
+    if (acc[static_cast<size_t>(s)].depth == 0) {
+      const int slot = verify_slots_[static_cast<size_t>(s)];
+      const int row = h_lm_gather_[s];
+      for (int c = 0; c < nc_; ++c) {
+        fab_.compute(static_cast<size_t>(c))
+            .memcpy(card_[c]->last_h_slots + static_cast<size_t>(slot) * H,
+                    card_[c]->mtp_h_in + static_cast<size_t>(row) * H,
+                    static_cast<size_t>(H) * sizeof(bf16));
+      }
+      saved_any_last_h = true;
+    }
+  }
+  if (saved_any_last_h) {
+    for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
+  }
 
   for (int s = 0; s < n_segs; ++s) {
     const int d = seg_max_d[static_cast<size_t>(s)];
@@ -2630,6 +2685,155 @@ std::vector<std::vector<int32_t>> Model::accept_batch(const std::vector<AcceptSe
     }
   }
   return out;
+}
+
+int Model::snap_save(int slot) {
+  if (snap_cap_ <= 0 || slot < 0 || slot >= slots_ || pos_[static_cast<size_t>(slot)] <= 0) return -1;
+  int id = -1;
+  for (int i = 0; i < snap_cap_; ++i) {
+    if (!snaps_[static_cast<size_t>(i)].used) {
+      id = i;
+      break;
+    }
+  }
+  if (id < 0) return -1;
+
+  auto &sn = snaps_[static_cast<size_t>(id)];
+  for (int c = 0; c < nc_; ++c) {
+    if (!sn.host_buf[c]) sn.host_buf[c] = static_cast<uint8_t *>(fab_.alloc_host(snap_card_bytes_));
+  }
+
+  const int H = cfg_.hidden;
+  const int local_gdp_heads = cfg_.gdp_qk_heads / nc_;
+  const int qkv_ch_l = local_gdp_heads * (cfg_.gdp_qk_dim * (1 + cfg_.gdp_householder) + cfg_.gdp_v_dim * cfg_.gdp_householder);
+  const size_t conv_elems = static_cast<size_t>(3) * qkv_ch_l;
+  const size_t ssm_elems = static_cast<size_t>(local_gdp_heads) * cfg_.gdp_v_dim * cfg_.gdp_qk_dim;
+  const size_t cb = conv_elems * sizeof(bf16);
+  const size_t sb = ssm_elems * sizeof(float);
+
+  for (int c = 0; c < nc_; ++c) {
+    auto &q = fab_.compute(static_cast<size_t>(c));
+    auto &cm = *card_[c];
+    uint8_t *dst = sn.host_buf[c];
+    for (int i = 0; i < cfg_.n_linear; ++i) {
+      q.memcpy(dst, cm.gdp_conv_state[static_cast<size_t>(i)] + static_cast<size_t>(slot) * conv_elems, cb);
+      dst += cb;
+      q.memcpy(dst, cm.gdp_ssm_state[static_cast<size_t>(i)] + static_cast<size_t>(slot) * ssm_elems, sb);
+      dst += sb;
+    }
+    if (mtp_loaded_) {
+      q.memcpy(dst, cm.last_h_slots + static_cast<size_t>(slot) * H, static_cast<size_t>(H) * sizeof(bf16));
+    }
+  }
+  for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
+  sn.used = true;
+  sn.pos = pos_[static_cast<size_t>(slot)];
+  return id;
+}
+
+void Model::snap_restore(int slot, int id) {
+  if (slot < 0 || slot >= slots_ || id < 0 || id >= snap_cap_ || !snaps_[static_cast<size_t>(id)].used)
+    throw std::out_of_range("nemochonk: bad snap_restore slot/id");
+  wait_meta_evs();
+  const auto &sn = snaps_[static_cast<size_t>(id)];
+  const int H = cfg_.hidden;
+  const int local_gdp_heads = cfg_.gdp_qk_heads / nc_;
+  const int qkv_ch_l = local_gdp_heads * (cfg_.gdp_qk_dim * (1 + cfg_.gdp_householder) + cfg_.gdp_v_dim * cfg_.gdp_householder);
+  const size_t conv_elems = static_cast<size_t>(3) * qkv_ch_l;
+  const size_t ssm_elems = static_cast<size_t>(local_gdp_heads) * cfg_.gdp_v_dim * cfg_.gdp_qk_dim;
+  const size_t cb = conv_elems * sizeof(bf16);
+  const size_t sb = ssm_elems * sizeof(float);
+
+  for (int c = 0; c < nc_; ++c) {
+    auto &q = fab_.compute(static_cast<size_t>(c));
+    auto &cm = *card_[c];
+    const uint8_t *src = sn.host_buf[c];
+    for (int i = 0; i < cfg_.n_linear; ++i) {
+      q.memcpy(cm.gdp_conv_state[static_cast<size_t>(i)] + static_cast<size_t>(slot) * conv_elems, src, cb);
+      src += cb;
+      q.memcpy(cm.gdp_ssm_state[static_cast<size_t>(i)] + static_cast<size_t>(slot) * ssm_elems, src, sb);
+      src += sb;
+    }
+    if (mtp_loaded_) {
+      q.memcpy(cm.last_h_slots + static_cast<size_t>(slot) * H, src, static_cast<size_t>(H) * sizeof(bf16));
+    }
+  }
+  for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
+  pos_[static_cast<size_t>(slot)] = sn.pos;
+  mtp_needs_prev_[static_cast<size_t>(slot)] = mtp_loaded_;
+}
+
+void Model::snap_fork(int dst, int src, int id) {
+  if (dst < 0 || dst >= slots_ || src < 0 || src >= slots_ || id < 0 || id >= snap_cap_ || !snaps_[static_cast<size_t>(id)].used)
+    throw std::out_of_range("nemochonk: bad snap_fork slot/id");
+  snap_restore(dst, id);
+  if (dst == src) return;
+
+  const size_t n_toks = static_cast<size_t>(snaps_[static_cast<size_t>(id)].pos);
+  const size_t m_toks = n_toks > 1 ? (n_toks - 1) : 0;
+  const size_t dst_off = static_cast<size_t>(dst) * static_cast<size_t>(cap_);
+  const size_t src_off = static_cast<size_t>(src) * static_cast<size_t>(cap_);
+  const size_t hd = static_cast<size_t>(cfg_.head_dim);
+  const size_t idxd = static_cast<size_t>(cfg_.dsa_idx_dim);
+
+  for (int c = 0; c < nc_; ++c) {
+    auto &q = fab_.compute(static_cast<size_t>(c));
+    auto &cm = *card_[c];
+    if (kv_int8_) {
+      for (int i = 0; i < cfg_.n_attn; ++i) {
+        q.memcpy(cm.dsa_k_cache_i8[static_cast<size_t>(i)] + dst_off * hd,
+                 cm.dsa_k_cache_i8[static_cast<size_t>(i)] + src_off * hd, n_toks * hd);
+        q.memcpy(cm.dsa_k_scale[static_cast<size_t>(i)] + dst_off,
+                 cm.dsa_k_scale[static_cast<size_t>(i)] + src_off, n_toks * sizeof(float));
+        q.memcpy(cm.dsa_v_cache_i8[static_cast<size_t>(i)] + dst_off * hd,
+                 cm.dsa_v_cache_i8[static_cast<size_t>(i)] + src_off * hd, n_toks * hd);
+        q.memcpy(cm.dsa_v_scale[static_cast<size_t>(i)] + dst_off,
+                 cm.dsa_v_scale[static_cast<size_t>(i)] + src_off, n_toks * sizeof(float));
+        q.memcpy(cm.dsa_idx_k_cache_i8[static_cast<size_t>(i)] + dst_off * idxd,
+                 cm.dsa_idx_k_cache_i8[static_cast<size_t>(i)] + src_off * idxd, n_toks * idxd);
+        q.memcpy(cm.dsa_idx_k_scale[static_cast<size_t>(i)] + dst_off,
+                 cm.dsa_idx_k_scale[static_cast<size_t>(i)] + src_off, n_toks * sizeof(float));
+      }
+      if (mtp_loaded_ && m_toks > 0) {
+        q.memcpy(cm.mtp_k_cache_i8 + dst_off * hd, cm.mtp_k_cache_i8 + src_off * hd, m_toks * hd);
+        q.memcpy(cm.mtp_k_scale + dst_off, cm.mtp_k_scale + src_off, m_toks * sizeof(float));
+        q.memcpy(cm.mtp_v_cache_i8 + dst_off * hd, cm.mtp_v_cache_i8 + src_off * hd, m_toks * hd);
+        q.memcpy(cm.mtp_v_scale + dst_off, cm.mtp_v_scale + src_off, m_toks * sizeof(float));
+        q.memcpy(cm.mtp_idx_k_cache_i8 + dst_off * idxd, cm.mtp_idx_k_cache_i8 + src_off * idxd, m_toks * idxd);
+        q.memcpy(cm.mtp_idx_k_scale + dst_off, cm.mtp_idx_k_scale + src_off, m_toks * sizeof(float));
+      }
+    } else {
+      for (int i = 0; i < cfg_.n_attn; ++i) {
+        q.memcpy(cm.dsa_k_cache[static_cast<size_t>(i)] + dst_off * hd,
+                 cm.dsa_k_cache[static_cast<size_t>(i)] + src_off * hd, n_toks * hd * sizeof(bf16));
+        q.memcpy(cm.dsa_v_cache[static_cast<size_t>(i)] + dst_off * hd,
+                 cm.dsa_v_cache[static_cast<size_t>(i)] + src_off * hd, n_toks * hd * sizeof(bf16));
+        q.memcpy(cm.dsa_idx_k_cache[static_cast<size_t>(i)] + dst_off * idxd,
+                 cm.dsa_idx_k_cache[static_cast<size_t>(i)] + src_off * idxd, n_toks * idxd * sizeof(bf16));
+      }
+      if (mtp_loaded_ && m_toks > 0) {
+        q.memcpy(cm.mtp_k_cache + dst_off * hd, cm.mtp_k_cache + src_off * hd, m_toks * hd * sizeof(bf16));
+        q.memcpy(cm.mtp_v_cache + dst_off * hd, cm.mtp_v_cache + src_off * hd, m_toks * hd * sizeof(bf16));
+        q.memcpy(cm.mtp_idx_k_cache + dst_off * idxd, cm.mtp_idx_k_cache + src_off * idxd, m_toks * idxd * sizeof(bf16));
+      }
+    }
+  }
+  for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
+}
+
+void Model::snap_free(int id) {
+  if (id < 0 || id >= snap_cap_) return;
+  snaps_[static_cast<size_t>(id)].used = false;
+  snaps_[static_cast<size_t>(id)].pos = 0;
+}
+
+bool Model::snap_live(int slot) const {
+  return slot >= 0 && slot < slots_ && pos_[static_cast<size_t>(slot)] > 0;
+}
+
+void Model::resume(int slot) {
+  if (slot < 0 || slot >= slots_) throw std::out_of_range("nemochonk: bad resume slot");
+  mtp_needs_prev_[static_cast<size_t>(slot)] = mtp_loaded_;
 }
 
 }  // namespace xenithium::arch::nemochonk

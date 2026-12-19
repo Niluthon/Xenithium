@@ -32,6 +32,7 @@ struct ModelOptions {
   int mtp_depth = 3;         // speculative draft depth (1..3)
   int64_t hot_experts = 0;   // total routed experts in VRAM across all MoE layers (0 = auto: fit as many as possible)
   double reserve_gib = 0.75; // per-card VRAM headroom kept free when auto-sizing hot experts
+  double snap_gib = 0.0;     // host RAM budget for prefix-cache recurrent-state snapshots (0 = off)
 };
 
 struct LoadStats {
@@ -90,6 +91,16 @@ class Model {
   void verify_batch(const std::vector<VerifySeg> &segs);
   std::vector<std::vector<int32_t>> accept_batch(const std::vector<AcceptSeg> &acc);
 
+  // Prefix cache API (snapshots of GDP recurrent state + MTP last_h; DSA KV stays in-place or D2D-forked).
+  int snap_capacity() const { return snap_cap_; }
+  size_t snap_card_bytes() const { return snap_card_bytes_; }
+  int snap_save(int slot);
+  void snap_restore(int slot, int id);
+  void snap_fork(int dst, int src, int id);
+  void snap_free(int id);
+  bool snap_live(int slot) const;
+  void resume(int slot);
+
  private:
   struct CardMem;
   struct LayerWeights;
@@ -101,7 +112,7 @@ class Model {
   void run_blocks(int rows, bool is_prefill, int prefill_slot, int64_t pos0,
                   int64_t decode_grid_len, int verify_n_segs = 0, int verify_seg_rows = 0);
   void run_head(int rows, int last_row_only, bool save_prefill_h = false, int save_last_slot = -1, bool save_verify_h = false);
-  void run_mtp_prefill_kv(int slot, int64_t pos0, int rows, const int32_t *next_tokens);
+  void run_mtp_prefill_kv(int slot, int64_t pos0, int rows, const int32_t *next_tokens, bool from_last_h = false);
   void run_mtp_step(int rows, bool kv_only, int lm_rows, const int32_t *const d_lm_gather[kMaxCards],
                     const bf16 *const h_in[kMaxCards], const int32_t *const tok_in[kMaxCards],
                     int out_buf, int64_t decode_grid_len, int draft_pass, int fixed_slot, bool use_noise);
@@ -155,6 +166,16 @@ class Model {
   std::unique_ptr<arch::HeadCands> cands_;
 
   std::vector<int64_t> pos_;  // [slots]
+  std::vector<bool> mtp_needs_prev_;  // [slots] refresh MTP KV row (pos-1) on next prefill after cache resume/restore
+  struct SnapEntry {
+    bool used = false;
+    int64_t pos = 0;
+    uint8_t *host_buf[kMaxCards] = {};
+  };
+  std::vector<SnapEntry> snaps_;
+  int snap_cap_ = 0;
+  size_t snap_card_bytes_ = 0;
+  double snap_gib_ = 0.0;
   std::vector<int> verify_slots_;
   std::vector<int64_t> verify_pos0_;
   int verify_seg_rows_ = 0;

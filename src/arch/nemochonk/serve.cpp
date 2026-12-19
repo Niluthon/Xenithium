@@ -36,6 +36,8 @@ class NemoChonkBackend final : public serve::Backend {
     }
     if (const double free_gib = serve::vram_free_gib(loader_, fab_); free_gib >= 0)
       std::fprintf(stderr, "server: free VRAM on tighter card after load: %.2f GiB\n", free_gib);
+    serve::log_prefix_cache(model_.snap_capacity(), static_cast<double>(model_.snap_card_bytes()),
+                            static_cast<double>(model_.snap_card_bytes()), o, /*first_use=*/true);
   }
 
   core::StepModel &step_model() override { return adapter_; }
@@ -73,6 +75,7 @@ class NemoChonkBackend final : public serve::Backend {
     mo.mtp_depth = o.mtp_depth > 0 ? std::clamp(o.mtp_depth, 1, 3) : 3;
     mo.hot_experts = o.hot;
     mo.reserve_gib = o.reserve_gib > 0.0 ? std::max(o.reserve_gib, 0.5) : 0.75;
+    mo.snap_gib = o.prefix_cache ? o.prefix_cache_gib : 0.0;
     return mo;
   }
 
