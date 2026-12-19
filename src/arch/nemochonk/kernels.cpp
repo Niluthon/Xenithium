@@ -1367,12 +1367,11 @@ sycl::event dsa_indexer_topk_impl(sycl::queue &q, int rows, int idx_heads, int i
         });
   });
 
-  // Stage 2: 7-pass 16-bin histogram threshold search (4x fewer passes) + 256-thread parallel atomic gather.
+  // Stage 2: 7-pass 16-bin histogram threshold search (4x fewer passes) + deterministic ascending-order compaction.
   return q.submit([&](sycl::handler &h) {
     constexpr int kWg2 = 256;
     sycl::local_accessor<int32_t, 1> hist(16, h);
     sycl::local_accessor<int32_t, 1> above_cnt(1, h);
-    sycl::local_accessor<int32_t, 1> written(1, h);
     sycl::local_accessor<float, 1> bounds(2, h);
     h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(rows) * kWg2, kWg2), [=](sycl::nd_item<1> it) {
       const int r = static_cast<int>(it.get_group(0));
@@ -1441,32 +1440,37 @@ sycl::event dsa_indexer_topk_impl(sycl::queue &q, int rows, int idx_heads, int i
         hi = bounds[1];
       }
 
-      if (lid == 0) written[0] = 0;
-      sycl::group_barrier(g);
-
-      // Parallel Pass 1: strictly above hi (guaranteed < topk).
+      // Deterministic compaction in ascending token-index order (lowest index breaks ties in [lo, hi]).
+      int32_t l_above_final = 0;
       for (int j = lid; j < len; j += kWg2) {
-        if (sc[j] > hi) {
-          const int pos = LocalAtomic(written[0]).fetch_add(1);
-          if (pos < topk) out[pos] = j;
-        }
+        if (sc[j] > hi) ++l_above_final;
       }
-      sycl::group_barrier(g);
+      const int32_t n_above = sycl::reduce_over_group(g, l_above_final, sycl::plus<int32_t>());
+      const int32_t ties_needed = (n_above < topk) ? (topk - n_above) : 0;
 
-      // Parallel Pass 2: tie band [lo, hi] up to topk.
-      if (written[0] < topk) {
-        for (int j = lid; j < len; j += kWg2) {
-          const float v = sc[j];
-          if (v <= hi && v >= lo) {
-            const int pos = LocalAtomic(written[0]).fetch_add(1);
-            if (pos < topk) out[pos] = j;
-          }
-        }
+      int32_t total_written = 0;
+      int32_t ties_written = 0;
+      for (int base = 0; base < len && total_written < topk; base += kWg2) {
+        const int j = base + lid;
+        const bool in_range = (j < len);
+        const float v = in_range ? sc[j] : -1e30f;
+        const bool is_above = in_range && (v > hi);
+        const bool is_tie = in_range && (v <= hi && v >= lo);
+        const int32_t tie_flag = is_tie ? 1 : 0;
+        const int32_t tie_rank = sycl::exclusive_scan_over_group(g, tie_flag, sycl::plus<int32_t>());
+        const bool take = is_above || (is_tie && (ties_written + tie_rank < ties_needed));
+        const int32_t take_flag = take ? 1 : 0;
+        const int32_t out_rank = sycl::exclusive_scan_over_group(g, take_flag, sycl::plus<int32_t>());
+        const int32_t out_pos = total_written + out_rank;
+        if (take && out_pos < topk) out[out_pos] = j;
+        const int32_t block_taken = sycl::group_broadcast(g, out_rank + take_flag, sycl::id<1>(kWg2 - 1));
+        const int32_t block_ties = sycl::group_broadcast(g, tie_rank + tie_flag, sycl::id<1>(kWg2 - 1));
+        total_written += block_taken;
+        ties_written += block_ties;
       }
-      sycl::group_barrier(g);
-
-      const int w = written[0];
-      for (int i = w + lid; i < topk; i += kWg2) out[i] = -1;
+      if (total_written < topk) {
+        for (int i = total_written + lid; i < topk; i += kWg2) out[i] = -1;
+      }
     });
   });
 }
@@ -1831,7 +1835,6 @@ sycl::event dsa_indexer_topk_decode_impl(sycl::queue &q, int batch, int idx_head
     constexpr int kWg2 = 256;
     sycl::local_accessor<int32_t, 1> hist(16, h);
     sycl::local_accessor<int32_t, 1> above_cnt(1, h);
-    sycl::local_accessor<int32_t, 1> written(1, h);
     sycl::local_accessor<float, 1> bounds(2, h);
     h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(batch) * kWg2, kWg2), [=](sycl::nd_item<1> it) {
       const int b = static_cast<int>(it.get_group(0));
@@ -1896,27 +1899,37 @@ sycl::event dsa_indexer_topk_decode_impl(sycl::queue &q, int batch, int idx_head
         hi = bounds[1];
       }
 
-      if (lid == 0) written[0] = 0;
-      sycl::group_barrier(g);
+      // Deterministic compaction in ascending token-index order (lowest index breaks ties in [lo, hi]).
+      int32_t l_above_final = 0;
       for (int j = lid; j < len; j += kWg2) {
-        if (sc[j] > hi) {
-          const int pos = LocalAtomic(written[0]).fetch_add(1);
-          if (pos < topk) out[pos] = j;
-        }
+        if (sc[j] > hi) ++l_above_final;
       }
-      sycl::group_barrier(g);
-      if (written[0] < topk) {
-        for (int j = lid; j < len; j += kWg2) {
-          const float v = sc[j];
-          if (v <= hi && v >= lo) {
-            const int pos = LocalAtomic(written[0]).fetch_add(1);
-            if (pos < topk) out[pos] = j;
-          }
-        }
+      const int32_t n_above = sycl::reduce_over_group(g, l_above_final, sycl::plus<int32_t>());
+      const int32_t ties_needed = (n_above < topk) ? (topk - n_above) : 0;
+
+      int32_t total_written = 0;
+      int32_t ties_written = 0;
+      for (int base = 0; base < len && total_written < topk; base += kWg2) {
+        const int j = base + lid;
+        const bool in_range = (j < len);
+        const float v = in_range ? sc[j] : -1e30f;
+        const bool is_above = in_range && (v > hi);
+        const bool is_tie = in_range && (v <= hi && v >= lo);
+        const int32_t tie_flag = is_tie ? 1 : 0;
+        const int32_t tie_rank = sycl::exclusive_scan_over_group(g, tie_flag, sycl::plus<int32_t>());
+        const bool take = is_above || (is_tie && (ties_written + tie_rank < ties_needed));
+        const int32_t take_flag = take ? 1 : 0;
+        const int32_t out_rank = sycl::exclusive_scan_over_group(g, take_flag, sycl::plus<int32_t>());
+        const int32_t out_pos = total_written + out_rank;
+        if (take && out_pos < topk) out[out_pos] = j;
+        const int32_t block_taken = sycl::group_broadcast(g, out_rank + take_flag, sycl::id<1>(kWg2 - 1));
+        const int32_t block_ties = sycl::group_broadcast(g, tie_rank + tie_flag, sycl::id<1>(kWg2 - 1));
+        total_written += block_taken;
+        ties_written += block_ties;
       }
-      sycl::group_barrier(g);
-      const int w = written[0];
-      for (int i = w + lid; i < topk; i += kWg2) out[i] = -1;
+      if (total_written < topk) {
+        for (int i = total_written + lid; i < topk; i += kWg2) out[i] = -1;
+      }
     });
   });
 }

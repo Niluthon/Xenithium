@@ -453,6 +453,10 @@ Model::~Model() {
     }
   }
   if (embed_host_) fab_.release(embed_host_);
+  for (int i = 0; i < 2; ++i) {
+    if (h_prefill_tokens_[i]) fab_.release(h_prefill_tokens_[i]);
+    if (h_mtp_tokens_[i]) fab_.release(h_mtp_tokens_[i]);
+  }
   if (h_tokens_) fab_.release(h_tokens_);
   if (h_slots_) fab_.release(h_slots_);
   if (h_positions_) fab_.release(h_positions_);
@@ -1315,7 +1319,11 @@ void Model::alloc_state_and_scratch() {
     cm.pf_a8.row = true;
   }
 
-  // Host-pinned step/prefill metadata
+  // Host-pinned step/prefill metadata (ping-pong buffers + event tracking so async H2D copies never race)
+  for (int i = 0; i < 2; ++i) {
+    h_prefill_tokens_[i] = static_cast<int32_t *>(fab_.alloc_host(static_cast<size_t>(max_rows) * sizeof(int32_t)));
+    h_mtp_tokens_[i] = static_cast<int32_t *>(fab_.alloc_host(static_cast<size_t>(max_rows) * sizeof(int32_t)));
+  }
   h_tokens_ = static_cast<int32_t *>(fab_.alloc_host(static_cast<size_t>(max_rows) * sizeof(int32_t)));
   h_slots_ = static_cast<int32_t *>(fab_.alloc_host(static_cast<size_t>(max_rows) * sizeof(int32_t)));
   h_positions_ = static_cast<int64_t *>(fab_.alloc_host(static_cast<size_t>(max_rows) * sizeof(int64_t)));
@@ -1398,10 +1406,16 @@ sycl::event Model::all_reduce(int rows, int n, float *const part[kMaxCards], bf1
   return ev0;
 }
 
+void Model::wait_meta_evs() {
+  for (auto &ev : h_meta_evs_) ev.wait();
+  h_meta_evs_.clear();
+}
+
 void Model::begin_sequence(int slot) {
   if (slot < 0 || slot >= slots_) throw std::out_of_range("nemochonk: bad slot");
   pos_[static_cast<size_t>(slot)] = 0;
   if (h_noise_) {
+    wait_meta_evs();
     h_noise_[slot] = {};
     noise_any_ = false;
     for (int s = 0; s < slots_; ++s) noise_any_ |= (h_noise_[s].inv_t > 0.0f);
@@ -1832,12 +1846,16 @@ void Model::run_mtp_prefill_kv(int slot, int64_t pos0, int rows, const int32_t *
   const size_t slot_tok_off = static_cast<size_t>(slot) * static_cast<size_t>(cap_);
 
   // Card 0 holds mtp_linear[:, 0:H] (embedding half), Card 1 holds mtp_linear[:, H:2H] (hidden half).
-  std::memcpy(h_tokens_, next_tokens, static_cast<size_t>(rows) * sizeof(int32_t));
+  const int mp = mtp_prefill_tok_parity_;
+  mtp_prefill_tok_parity_ ^= 1;
+  for (auto &ev : h_mtp_tok_evs_[mp]) ev.wait();
+  h_mtp_tok_evs_[mp].clear();
+  std::memcpy(h_mtp_tokens_[mp], next_tokens, static_cast<size_t>(rows) * sizeof(int32_t));
   for (int c = 0; c < nc_; ++c) {
     auto &q = fab_.compute(static_cast<size_t>(c));
     auto &cm = *card_[c];
     if (c == 0) {
-      q.memcpy(cm.d_tokens, h_tokens_, static_cast<size_t>(rows) * sizeof(int32_t));
+      h_mtp_tok_evs_[mp].push_back(q.memcpy(cm.d_tokens, h_mtp_tokens_[mp], static_cast<size_t>(rows) * sizeof(int32_t)));
       k::embed_gather(q, embed_host_, cm.d_tokens, rows, H, 1, cm.mtp_e);
       rmsnorm_bf16(q, rows, H, cm.mtp_e, cm.mtp.norm_e, eps, cm.x_attn);
     } else {
@@ -2047,10 +2065,14 @@ void Model::prefill(int slot, const int32_t *tokens, int n, int32_t next_tok) {
   if (pos0 + n > cap_) throw std::runtime_error("nemochonk: context capacity exceeded");
 
   const auto t0 = Clock::now();
-  std::memcpy(h_tokens_, tokens, static_cast<size_t>(n) * sizeof(int32_t));
+  const int pp = prefill_tok_parity_;
+  prefill_tok_parity_ ^= 1;
+  for (auto &ev : h_prefill_tok_evs_[pp]) ev.wait();
+  h_prefill_tok_evs_[pp].clear();
+  std::memcpy(h_prefill_tokens_[pp], tokens, static_cast<size_t>(n) * sizeof(int32_t));
   for (int c = 0; c < nc_; ++c) {
     auto &q = fab_.compute(static_cast<size_t>(c));
-    q.memcpy(card_[c]->d_tokens, h_tokens_, static_cast<size_t>(n) * sizeof(int32_t));
+    h_prefill_tok_evs_[pp].push_back(q.memcpy(card_[c]->d_tokens, h_prefill_tokens_[pp], static_cast<size_t>(n) * sizeof(int32_t)));
     auto ee = k::embed_gather(q, embed_host_, card_[c]->d_tokens, n, cfg_.hidden, cfg_.num_residuals, card_[c]->R);
     if (c == 0) prof_rec(kProfEmbed, ee);
   }
@@ -2077,6 +2099,11 @@ int32_t Model::prefill_pick() {
   auto &q = fab_.compute(0);
   q.memcpy(&tok, card_[0]->d_picks, sizeof(int32_t)).wait();
   fab_.compute(1).wait();
+  for (int i = 0; i < 2; ++i) {
+    h_prefill_tok_evs_[i].clear();
+    h_mtp_tok_evs_[i].clear();
+  }
+  h_meta_evs_.clear();
   return tok;
 }
 
@@ -2094,11 +2121,17 @@ void Model::prefill_logits(std::vector<float> &row) {
     k::bf16_round_floats(h_logits_ + static_cast<size_t>(c) * max_dec_rows * vpc,
                          row.data() + card_[c]->vocab_base, vpc);
   }
+  for (int i = 0; i < 2; ++i) {
+    h_prefill_tok_evs_[i].clear();
+    h_mtp_tok_evs_[i].clear();
+  }
+  h_meta_evs_.clear();
 }
 
 void Model::step(const std::vector<int> &slots, const int32_t *tokens) {
   const int batch = static_cast<int>(slots.size());
   if (batch <= 0 || batch > slots_) throw std::invalid_argument("nemochonk: step batch out of range");
+  wait_meta_evs();
   int64_t max_len = 0;
   for (int b = 0; b < batch; ++b) {
     const int s = slots[static_cast<size_t>(b)];
@@ -2167,7 +2200,8 @@ void Model::step(const std::vector<int> &slots, const int32_t *tokens) {
       for (int c = 0; c < nc_; ++c) ent.exec.push_back(g[static_cast<size_t>(c)].finalize());
       it = graphs_->map.emplace(key, std::move(ent)).first;
     }
-    for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).ext_oneapi_graph(it->second.exec[static_cast<size_t>(c)]);
+    for (int c = 0; c < nc_; ++c)
+      h_meta_evs_.push_back(fab_.compute(static_cast<size_t>(c)).ext_oneapi_graph(it->second.exec[static_cast<size_t>(c)]));
     wire_parity_ = it->second.end_wire_parity;
     rows_wire_parity_ = it->second.end_rows_wire_parity;
     last_rows_ = batch;
@@ -2179,9 +2213,9 @@ void Model::step(const std::vector<int> &slots, const int32_t *tokens) {
   const auto t0 = Clock::now();
   for (int c = 0; c < nc_; ++c) {
     auto &q = fab_.compute(static_cast<size_t>(c));
-    q.memcpy(card_[c]->d_tokens, h_tokens_, static_cast<size_t>(batch) * sizeof(int32_t));
-    q.memcpy(card_[c]->d_slots, h_slots_, static_cast<size_t>(batch) * sizeof(int32_t));
-    q.memcpy(card_[c]->d_positions, h_positions_, static_cast<size_t>(batch) * sizeof(int64_t));
+    h_meta_evs_.push_back(q.memcpy(card_[c]->d_tokens, h_tokens_, static_cast<size_t>(batch) * sizeof(int32_t)));
+    h_meta_evs_.push_back(q.memcpy(card_[c]->d_slots, h_slots_, static_cast<size_t>(batch) * sizeof(int32_t)));
+    h_meta_evs_.push_back(q.memcpy(card_[c]->d_positions, h_positions_, static_cast<size_t>(batch) * sizeof(int64_t)));
     auto ee = k::embed_gather(q, embed_host_, card_[c]->d_tokens, batch, cfg_.hidden, cfg_.num_residuals, card_[c]->R);
     if (c == 0) prof_rec(kProfEmbed, ee);
   }
@@ -2198,6 +2232,7 @@ void Model::picks(int rows, int32_t *out) {
   auto &q = fab_.compute(0);
   q.memcpy(out, card_[0]->d_picks, static_cast<size_t>(rows) * sizeof(int32_t)).wait();
   fab_.compute(1).wait();
+  h_meta_evs_.clear();
 }
 
 void Model::logits(int rows, std::vector<float> &out) {
@@ -2221,15 +2256,19 @@ void Model::logits(int rows, std::vector<float> &out) {
                            out.data() + static_cast<size_t>(r) * V + base, vpc);
     }
   }
+  h_meta_evs_.clear();
 }
 
 int Model::logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals) {
   const std::vector<const float *> ptrs = {card_[0]->logits_f32, card_[1]->logits_f32};
-  return cands_->run(ptrs, rows, T, ids, vals);
+  const int n = cands_->run(ptrs, rows, T, ids, vals);
+  h_meta_evs_.clear();
+  return n;
 }
 
 void Model::draft_sampling(int slot, uint64_t key, uint64_t pos, float inv_t) {
   if (!mtp_loaded_ || slot < 0 || slot >= slots_ || !h_noise_) return;
+  wait_meta_evs();
   h_noise_[slot] = {key, pos, inv_t, {0.0f, 0.0f, 0.0f}};
   noise_any_ = false;
   for (int s = 0; s < slots_; ++s) noise_any_ |= (h_noise_[s].inv_t > 0.0f);
@@ -2253,18 +2292,20 @@ std::vector<int32_t> Model::first_drafts(int slot, int32_t first, int depth) {
     return std::min<int64_t>(cap_, pos_val + 1);
   };
 
+  wait_meta_evs();
   const bool use_noise = (max_d > 0 && h_noise_ != nullptr && h_noise_[slot].inv_t > 0.0f);
-  // Pass 1: (last_h_slots[slot], first) at MTP KV pos = p_last
+  // Pass 1: (last_h_slots[slot], first) at MTP KV pos = p_last (distinct chain slot per depth avoids H2D overwrite race)
   h_tokens_[0] = first;
   h_slots_[0] = slot;
-  h_positions_[0] = p_last;
+  h_positions_chain_[0] = p_last;
+  for (int d = 1; d < max_d; ++d) h_positions_chain_[d] = p_last + d;
   const bf16 *h_ptrs[kMaxCards];
   const int32_t *t_ptrs[kMaxCards];
   for (int c = 0; c < nc_; ++c) {
     auto &q = fab_.compute(static_cast<size_t>(c));
     q.memcpy(card_[c]->d_tokens, h_tokens_, sizeof(int32_t));
     q.memcpy(card_[c]->d_slots, h_slots_, sizeof(int32_t));
-    q.memcpy(card_[c]->d_positions, h_positions_, sizeof(int64_t));
+    q.memcpy(card_[c]->d_positions, h_positions_chain_, sizeof(int64_t));
     if (use_noise) q.memcpy(card_[c]->d_noise, h_noise_, static_cast<size_t>(slots_) * sizeof(k::DraftNoiseRec));
     h_ptrs[c] = card_[c]->last_h_slots + static_cast<size_t>(slot) * H;
     t_ptrs[c] = card_[c]->d_tokens;
@@ -2281,9 +2322,8 @@ std::vector<int32_t> Model::first_drafts(int slot, int32_t first, int depth) {
   for (int d = 1; d < max_d; ++d) {
     const int nxt_buf = cur_buf ^ 1;
     const int64_t p_d = p_last + d;
-    h_positions_[0] = p_d;
     for (int c = 0; c < nc_; ++c) {
-      fab_.compute(static_cast<size_t>(c)).memcpy(card_[c]->d_positions, h_positions_, sizeof(int64_t));
+      fab_.compute(static_cast<size_t>(c)).memcpy(card_[c]->d_positions, h_positions_chain_ + d, sizeof(int64_t));
       h_ptrs[c] = card_[c]->mtp_h_chain[cur_buf];
       t_ptrs[c] = card_[c]->mtp_tok[cur_buf];
     }
@@ -2303,6 +2343,8 @@ void Model::verify_batch(const std::vector<VerifySeg> &segs) {
   const int total_rows = n_segs * seg_rows;
   if (seg_rows <= 0 || total_rows > kMaxVerifyRows)
     throw std::invalid_argument("nemochonk: verify_batch total_rows exceeds kMaxVerifyRows");
+
+  wait_meta_evs();
 
   verify_slots_.resize(static_cast<size_t>(n_segs));
   verify_pos0_.resize(static_cast<size_t>(n_segs));
@@ -2389,7 +2431,8 @@ void Model::verify_batch(const std::vector<VerifySeg> &segs) {
       for (int c = 0; c < nc_; ++c) ent.exec.push_back(g[static_cast<size_t>(c)].finalize());
       it = graphs_->verify_map.emplace(key, std::move(ent)).first;
     }
-    for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).ext_oneapi_graph(it->second.exec[static_cast<size_t>(c)]);
+    for (int c = 0; c < nc_; ++c)
+      h_meta_evs_.push_back(fab_.compute(static_cast<size_t>(c)).ext_oneapi_graph(it->second.exec[static_cast<size_t>(c)]));
     wire_parity_ = it->second.end_wire_parity;
     rows_wire_parity_ = it->second.end_rows_wire_parity;
     last_rows_ = total_rows;
@@ -2399,10 +2442,10 @@ void Model::verify_batch(const std::vector<VerifySeg> &segs) {
 
   for (int c = 0; c < nc_; ++c) {
     auto &q = fab_.compute(static_cast<size_t>(c));
-    q.memcpy(card_[c]->d_tokens, h_tokens_, static_cast<size_t>(total_rows) * sizeof(int32_t));
-    q.memcpy(card_[c]->d_slots, h_slots_, static_cast<size_t>(total_rows) * sizeof(int32_t));
-    q.memcpy(card_[c]->d_positions, h_positions_, static_cast<size_t>(total_rows) * sizeof(int64_t));
-    q.memcpy(card_[c]->d_seg_slots, h_seg_slots_, static_cast<size_t>(n_segs) * sizeof(int32_t));
+    h_meta_evs_.push_back(q.memcpy(card_[c]->d_tokens, h_tokens_, static_cast<size_t>(total_rows) * sizeof(int32_t)));
+    h_meta_evs_.push_back(q.memcpy(card_[c]->d_slots, h_slots_, static_cast<size_t>(total_rows) * sizeof(int32_t)));
+    h_meta_evs_.push_back(q.memcpy(card_[c]->d_positions, h_positions_, static_cast<size_t>(total_rows) * sizeof(int64_t)));
+    h_meta_evs_.push_back(q.memcpy(card_[c]->d_seg_slots, h_seg_slots_, static_cast<size_t>(n_segs) * sizeof(int32_t)));
     k::embed_gather(q, embed_host_, card_[c]->d_tokens, total_rows, cfg_.hidden, cfg_.num_residuals, card_[c]->R);
   }
   run_blocks(total_rows, false, -1, 0, decode_grid_len, n_segs, seg_rows);
@@ -2415,6 +2458,7 @@ std::vector<std::vector<int32_t>> Model::accept_batch(const std::vector<AcceptSe
   const int n_segs = static_cast<int>(verify_slots_.size());
   if (static_cast<int>(acc.size()) != n_segs)
     throw std::invalid_argument("nemochonk: accept_batch size mismatch");
+  wait_meta_evs();
 
   const int H = cfg_.hidden;
   const int local_gdp_heads = cfg_.gdp_qk_heads / nc_;

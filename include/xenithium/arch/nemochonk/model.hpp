@@ -108,6 +108,7 @@ class Model {
   void gemm_card(int c, int rows, const bf16 *x, const kernels::DenseWeights &w, float *y_f32, bf16 *y_b16 = nullptr);
   sycl::event gemm_card_ev(int c, int rows, const bf16 *x, const kernels::DenseWeights &w, float *y_f32, bf16 *y_b16 = nullptr);
   sycl::event all_reduce(int rows, int n, float *const part[kMaxCards], bf16 *const out[kMaxCards]);
+  void wait_meta_evs();
 
   bool prof_ = false;
   struct ProfBucket {
@@ -130,7 +131,14 @@ class Model {
 
   // Host-pinned token embeddings [vocab][hidden] BF16 (read by embed_gather over PCIe: tiny per step)
   bf16 *embed_host_ = nullptr;
-  // Host-pinned step/prefill metadata (async H2D copy with zero host sync stall)
+  // Host-pinned step/prefill metadata (event-tracked so host never overwrites in-flight H2D copies)
+  int32_t *h_prefill_tokens_[2] = {};
+  int32_t *h_mtp_tokens_[2] = {};
+  int prefill_tok_parity_ = 0;
+  int mtp_prefill_tok_parity_ = 0;
+  std::vector<sycl::event> h_prefill_tok_evs_[2];
+  std::vector<sycl::event> h_mtp_tok_evs_[2];
+  std::vector<sycl::event> h_meta_evs_;
   int32_t *h_tokens_ = nullptr;
   int32_t *h_slots_ = nullptr;
   int64_t *h_positions_ = nullptr;
