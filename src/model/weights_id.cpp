@@ -55,12 +55,38 @@ std::optional<std::string> weights_id(const std::string &model_dir, std::string 
     feed_name_and_size(h, config, size);
     h.update(text);
   }
-  std::vector<fs::path> shards;
-  for (const fs::directory_entry &e : fs::directory_iterator(dir, ec))
-    if (e.is_regular_file() && e.path().filename().string().ends_with(kSafetensors)) shards.push_back(e.path());
+  std::vector<fs::path> shards, fitq_files;
+  for (const fs::directory_entry &e : fs::directory_iterator(dir, ec)) {
+    if (!e.is_regular_file()) continue;
+    const std::string name = e.path().filename().string();
+    if (name.ends_with(kSafetensors)) shards.push_back(e.path());
+    else if (name.ends_with(".fitq")) fitq_files.push_back(e.path());
+  }
   if (ec) {
     err = model_dir + ": cannot list the folder (" + ec.message() + ")";
     return std::nullopt;
+  }
+  if (!fitq_files.empty()) {
+    std::sort(fitq_files.begin(), fitq_files.end(), [](const fs::path &a, const fs::path &b) { return a.filename() < b.filename(); });
+    for (const fs::path &p : fitq_files) {
+      const uint64_t size = fs::file_size(p, ec);
+      std::ifstream f(p, std::ios::binary);
+      std::string prefix, header;
+      if (ec || !f || !read_bytes(f, prefix, 16) || prefix.compare(0, 4, "FITQ") != 0) {
+        err = p.string() + ": cannot read its FITQ prefix";
+        return std::nullopt;
+      }
+      uint64_t length = 0;
+      for (size_t i = 0; i < 8; ++i) length |= static_cast<uint64_t>(static_cast<unsigned char>(prefix[8 + i])) << (8 * i);
+      if ((16 + length) % 64 != 0 || length > size - 16 || !read_bytes(f, header, length)) {
+        err = p.string() + ": its FITQ header length " + std::to_string(length) + " runs past the file's " + std::to_string(size) + " bytes";
+        return std::nullopt;
+      }
+      feed_name_and_size(h, p, size);
+      h.update(prefix);
+      h.update(header);
+    }
+    return util::hex(h.finish());
   }
   std::sort(shards.begin(), shards.end(), [](const fs::path &a, const fs::path &b) { return a.filename() < b.filename(); });
   for (const fs::path &p : shards) {

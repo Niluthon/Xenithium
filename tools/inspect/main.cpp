@@ -11,9 +11,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <filesystem>
+#include <map>
 #include <string>
 #include <vector>
 
+#ifdef XENITHIUM_EXPERIMENTAL_FITQ
+#include "xenithium/fitq/container.hpp"
+#endif
 #include "xenithium/model/arch.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/config.hpp"
@@ -89,6 +94,30 @@ int main(int argc, char **argv) {
   try {
     const auto t0 = std::chrono::steady_clock::now();
     const m::ModelConfig cfg = m::ModelConfig::load(dir);
+#ifdef XENITHIUM_EXPERIMENTAL_FITQ
+    if (std::filesystem::exists(std::filesystem::path(dir) / "model.fitq")) {
+      const xenithium::fitq::Index idx((std::filesystem::path(dir) / "model.fitq").string());
+      const double open_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      uint64_t payload = 0;
+      std::map<std::string, std::pair<size_t, uint64_t>> kinds;
+      for (const auto &kv : idx.tensors()) {
+        const auto &t = kv.second;
+        uint64_t bytes = 0;
+        for (const auto &p : t.parts) bytes += p.second.bytes;
+        payload += bytes;
+        auto &e = kinds[t.kind];
+        e.first++;
+        e.second += bytes;
+      }
+      std::printf("model   %s\n", idx.path().c_str());
+      std::printf("fitq    %zu tensors, %.2f GiB payload (header read in %.0f ms; payload not loaded)\n\n", idx.size(),
+                  gib(static_cast<double>(payload)), open_ms);
+      std::printf("%-18s %9s %10s\n", "kind", "tensors", "GiB");
+      for (const auto &[kind, e] : kinds)
+        std::printf("%-18s %9zu %10.3f\n", kind.c_str(), e.first, gib(static_cast<double>(e.second)));
+      return 0;
+    }
+#endif
     const auto arch = m::open_arch(cfg);
     const m::Checkpoint ck = m::Checkpoint::open(dir);
     const double open_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();

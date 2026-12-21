@@ -13,6 +13,12 @@ add_test(NAME settings-check-unknown-key COMMAND xenithium-settings check tests/
 set_tests_properties(settings-check-unknown-key PROPERTIES LABELS host TIMEOUT 60
                      PASS_REGULAR_EXPRESSION "settings_unknown_key.env:2: XEN_NOT_A_SETTING is not a setting of this build")
 xenithium_test(model LIBS xenithium_model)  # checkpoint parsing (synthetic shards + the real model when present)
+if(XENITHIUM_EXPERIMENTAL_FITQ)
+  xenithium_test(fitq LIBS xenithium_fitq)  # experimental FITQ container + host decode
+  target_compile_definitions(xenithium-test-fitq PRIVATE
+    XENITHIUM_FITQ_VECTORS="${PROJECT_SOURCE_DIR}/tests/data/fitq/vectors"
+    XENITHIUM_FITQ_CASE="${PROJECT_SOURCE_DIR}/tests/data/fitq/case")
+endif()
 xenithium_test(adapter LIBS xenithium_model)  # a PEFT LoRA directory: refusals by name, the qwen35 placement on one and two cards
 xenithium_test(qsa-host LIBS xenithium_pack)
 xenithium_test(ple-host LIBS xenithium_model)
@@ -65,6 +71,12 @@ target_compile_definitions(xenithium-test-vision-host PRIVATE XENITHIUM_SOURCE_D
 
 # ---- gpu ---------------------------------------------------------------------------------------------------------------
 xenithium_test(l0 GPU TIMEOUT 120 LIBS xenithium_rt)
+if(XENITHIUM_EXPERIMENTAL_FITQ)
+  xenithium_test(fitq-gpu GPU TIMEOUT 120 LIBS xenithium_fitq xenithium_kernels)
+  target_compile_definitions(xenithium-test-fitq-gpu PRIVATE
+    XENITHIUM_FITQ_VECTORS="${PROJECT_SOURCE_DIR}/tests/data/fitq/vectors"
+    XENITHIUM_FITQ_CASE="${PROJECT_SOURCE_DIR}/tests/data/fitq/case")
+endif()
 xenithium_test(kernels GPU LIBS xenithium_kernels)
 xenithium_test(w4kn GPU LIBS xenithium_kernels)  # onednn-refactor: the kn-layout decode GEMM vs w4a16_gemm_rows
 xenithium_test(head GPU LIBS xenithium_kernels)
