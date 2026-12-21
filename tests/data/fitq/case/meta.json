@@ -1,0 +1,15 @@
+{
+  "file": "/home/mikean501/fitq-official/vectors/ends.fitq",
+  "tensor": "lm_head.weight",
+  "code": "t2",
+  "N": 64,
+  "K": 256,
+  "rot_in": 256,
+  "rot_out": 1,
+  "unit": 0.01878814958035946,
+  "c256": 32347,
+  "amax": 0.831628680229187,
+  "sum_a": -1318,
+  "words_per_tile": 16,
+  "srow_bytes": 128
+}

@@ -15,6 +15,10 @@ add_dependencies(xenithium-server xenithium-build-rev)
 
 # Checkpoint catalog, arch validation and the byte budget.
 xenithium_tool(xenithium-inspect HOST SOURCES inspect/main.cpp LIBS xenithium_model)
+if(XENITHIUM_EXPERIMENTAL_FITQ)
+  target_link_libraries(xenithium-inspect PRIVATE xenithium_fitq)
+  target_compile_definitions(xenithium-inspect PRIVATE XENITHIUM_EXPERIMENTAL_FITQ=1)
+endif()
 
 # The settings catalog's generators and gates (docs tables, the snapshot, the preset lint; docs/server-env.md).
 xenithium_tool(xenithium-settings HOST SOURCES settings/main.cpp LIBS xenithium_model)

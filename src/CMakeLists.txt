@@ -16,6 +16,8 @@
 #
 # Archs contribute their sources through src/arch/<id>/sources.cmake (cmake/Xenithium.cmake: xenithium_arch_sources).
 
+option(XENITHIUM_EXPERIMENTAL_FITQ "Build the experimental FITQ container/decoder backend" OFF)
+
 set(XENITHIUM_ARCHS common qwen38 qwen35 llama flint CACHE INTERNAL "arch modules under src/arch/")
 foreach(arch IN LISTS XENITHIUM_ARCHS)
   include(arch/${arch}/sources.cmake)
@@ -55,6 +57,12 @@ target_link_libraries(xenithium_serve PUBLIC xenithium_text Threads::Threads)
 add_library(xenithium_eval STATIC eval/logprobs.cpp eval/reference.cpp)
 xenithium_host(xenithium_eval)
 target_link_libraries(xenithium_eval PUBLIC xenithium_util)
+
+if(XENITHIUM_EXPERIMENTAL_FITQ)
+  add_library(xenithium_fitq STATIC fitq/container.cpp fitq/decode.cpp)
+  xenithium_host(xenithium_fitq)
+  target_link_libraries(xenithium_fitq PUBLIC xenithium_util)
+endif()
 
 add_library(xenithium_model STATIC
   model/checkpoint.cpp model/adapter.cpp model/bulk_read.cpp model/row_reader.cpp model/route_counts.cpp model/route_record.cpp model/placement.cpp model/expert_cache.cpp model/config.cpp model/registry.cpp model/arch_settings.cpp model/vision.cpp
