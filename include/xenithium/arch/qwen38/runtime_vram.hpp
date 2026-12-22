@@ -186,6 +186,7 @@ struct PrefillBytes {
   size_t sel_flags{};
   size_t qsa_y{}, qsa_yi{}, qsa_attn{}, qsa_partial{}, qsa_q{}, qsa_iq{}, qsa_nblk{}, qsa_sel{}, qsa_sel_n{};
   size_t qsa_score{};  // the batch's score grid (scales with the capacity: state_bytes)
+  size_t qsa_pmax{};  // its 16-block page maxima (qsa_score_kt), a sixteenth plus 8 words a row
   int qsa_part_rows{};  // the prefill attention's batch rows
   size_t qsa_part{}, qsa_xmx_qcodes{};
   int qsa_pair_rows{};  // the KV split by tokens (0: off)

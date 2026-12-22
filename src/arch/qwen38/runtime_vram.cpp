@@ -348,6 +348,7 @@ PrefillBytes prefill_bytes(const Config &cfg, const ModelOptions &opt, const Mod
   z.qsa_sel = rr * k::kQsaTopBlocks * 4;
   z.qsa_sel_n = rr * 4;
   z.qsa_score = k::qsa_score_words(static_cast<int>(d.capacity)) / k::kQsaRows * B * 4;
+  z.qsa_pmax = (z.qsa_score / 4 / k::kQsaPageBlocks + rr * 8) * 4;
   // the prefill attention's batch (ModelOptions::qsa_prefill_rows, at most the chunk's rows): simd, its partials at the
   // 8-tile tiling (5 slots a row and kv head: ~43.5 KB a row per kv head); xmx ends a row in its work-group (no
   // partials at that tiling), q's codes for the batch instead; both, 64 rows' at the decode's tiling
@@ -369,7 +370,7 @@ PrefillBytes prefill_bytes(const Config &cfg, const ModelOptions &opt, const Mod
   return z;
 }
 
-size_t PrefillBytes::state_bytes() const { return buf(qsa_score); }
+size_t PrefillBytes::state_bytes() const { return buf(qsa_score) + buf(qsa_pmax); }
 
 size_t PrefillBytes::scratch_bytes() const {
   size_t sum = kStateBuffers * (buf(res) + buf(lora)) + kActBuffers * buf(act) + buf(ids) + buf(calib_tmp) + buf(words) + buf(lane_words);

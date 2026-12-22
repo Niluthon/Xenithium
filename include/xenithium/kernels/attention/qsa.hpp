@@ -351,6 +351,8 @@ struct QsaRowsScratch {
   // the words score holds (0 = unknown: 64-row batches). The prefill scores and selects as many 64-row batches at once
   // as fit at the call's stride (score rows are spaced by the call's blocks). Same bits.
   size_t score_words = 0;
+  uint32_t *pmax = nullptr;  // the score's page maxima for the select (qsa_score_kt), pmax_words of them
+  size_t pmax_words = 0;
   float *part = nullptr;         // >= qsa_part_floats_tiles(s, part_rows, kQsaPfTiles) and qsa_part_floats(s, kQsaRowsBatch)
   // The rows `part` holds (a multiple of kQsaRowsBatch; server --qsa-prefill-rows): the prefill attention's batch at the
   // 8-tile tiling without the split (score / select stay per kQsaRowsBatch rows). A launch of 64 rows fills about one
@@ -415,5 +417,8 @@ int qsa_select_chunk(int bound);
 // one launch of a work-group per row at any bound: a provable floor of each row's 512th largest key from its items'
 // maxima, the keys at or above it compacted to SLM, the exact top-k on those (topk_wg.hpp, topk_long_wg).
 sycl::event qsa_select_rows(sycl::queue &q, int rows, const uint32_t *score, int stride, const int32_t *nblk, int bound, const QsaScratch &sc);
+// The same selection, reading the score's 16-block page maxima (pmax, rows pst apart) to skip pages
+sycl::event qsa_select_rows_pm(sycl::queue &q, int rows, const uint32_t *score, int stride, const uint32_t *pmax, int pst, const int32_t *nblk,
+                               int bound, const QsaScratch &sc);
 
 }  // namespace xenithium::kernels

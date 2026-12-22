@@ -248,6 +248,7 @@ constexpr Setting kEntries[] = {
          "`gdn-scan-stage=slm64`  64 KB, two work-groups an Xe core\n"
          "`qsa-score=group`  qwen38's prompt QSA score: a work-group per 4-row group\n"
          "`qsa-score=quad`  a work-group per four 4-row groups from one load of each key block\n"
+         "`qsa-score=pages`  a thread per 8 rows and 128 blocks, whole key pages as the matrix operand; the select then skips pages by their maxima\n"
          "`gdn-core16=wide`  one sequence's 9-16-row verify step on the 16-row GDN core, one work-group an Xe core\n"
          "`gdn-core16=rows8x2`  the same step as two calls of the 8-row GDN core, two work-groups an Xe core\n"
          "`gdn-tree8-save=slm`  an 8-row draft tree's only saved GDN state in shared memory, one work-group an Xe core\n"
