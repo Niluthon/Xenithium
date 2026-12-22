@@ -246,4 +246,63 @@ void topk_long_wg(sycl::nd_item<1> it, const SelSlm &m, const SelCand &c, int N,
   topk_wg(it, m, nc, every, [&](int j) { return c.key[j]; }, [&](int j) { return id(c.idx[j]); }, K, out, out_n);
 }
 
+// topk_long_wg with the row's 16-key page maxima at hand (pmax(p) = the largest of keys 16 p .. 16 p + 15,
+// for the full pages p < N / 16). The floor from the items' maxima over strided pages (and the tail's keys) instead of
+// every key, and the count and the compaction read only the keys of pages whose maximum reaches the floor (a page is one
+// 64-byte line): the same candidates in the same order, so the same output. Rows of fewer than 16 L keys take topk_long_wg.
+template <class Key, class Id, class PMax>
+void topk_long_pm_wg(sycl::nd_item<1> it, const SelSlm &m, const SelCand &c, int N, Key key, Id id, PMax pmax, int K, int32_t *out,
+                     int32_t *out_n) {
+  const int li = static_cast<int>(it.get_local_id(0)), L = kSelItems;
+  if (N < 16 * L) {
+    topk_long_wg(it, m, c, N, key, id, K, out, out_n);
+    return;
+  }
+  const int full = N / 16, tail0 = full * 16;
+  uint32_t vmax = 0;
+  for (int p = li; p < full; p += L) {
+    const uint32_t k = pmax(p);
+    vmax = k > vmax ? k : vmax;
+  }
+  if (tail0 + li < N) {
+    const uint32_t k = key(tail0 + li);
+    vmax = k > vmax ? k : vmax;
+  }
+  const uint32_t kfloor = kth_floor(it, m, vmax, K);
+  const auto grp = it.get_group();
+  const auto sg = it.get_sub_group();
+  const int nsg = static_cast<int>(sg.get_group_linear_range()), sgs = static_cast<int>(sg.get_local_linear_range());
+  const int ln = static_cast<int>(sg.get_local_linear_id());
+  // whole pages a sub-group (its segment starts on a page)
+  const int seg = ((N + nsg - 1) / nsg + 15) / 16 * 16, s0 = std::min(N, static_cast<int>(sg.get_group_linear_id()) * seg), s1 = std::min(N, s0 + seg);
+  auto need = [&](int i) { return i < s1 && (i >= tail0 || pmax(i >> 4) >= kfloor); };
+  int cnt = 0;
+  for (int i = s0 + ln; i < s1; i += sgs)
+    if (need(i)) cnt += key(i) >= kfloor;
+  cnt = sycl::reduce_over_group(sg, cnt, sycl::plus<int>());
+  const int lead = ln == 0 ? cnt : 0;
+  int at = sycl::group_broadcast(sg, sycl::exclusive_scan_over_group(grp, lead, sycl::plus<int>()), 0);
+  const int nc = sycl::reduce_over_group(grp, lead, sycl::plus<int>());
+  if (nc > c.cap) {
+    topk_wg<true>(it, m, N, [&](int i) { return key(i) >= kfloor; }, key, id, K, out, out_n);
+    return;
+  }
+  for (int b = s0; b < s1; b += sgs) {
+    const int i = b + ln;
+    const bool nd = need(i);
+    if (sycl::none_of_group(sg, nd)) continue;
+    const uint32_t k = nd ? key(i) : 0u;
+    const int take = nd && k >= kfloor ? 1 : 0;
+    const int o = at + sycl::exclusive_scan_over_group(sg, take, sycl::plus<int>());
+    if (take) {
+      c.key[o] = k;
+      c.idx[o] = i;
+    }
+    at += sycl::reduce_over_group(sg, take, sycl::plus<int>());
+  }
+  sycl::group_barrier(grp);
+  auto every = [](int) { return true; };
+  topk_wg(it, m, nc, every, [&](int j) { return c.key[j]; }, [&](int j) { return id(c.idx[j]); }, K, out, out_n);
+}
+
 }  // namespace xenithium::kernels::topk

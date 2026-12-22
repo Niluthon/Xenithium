@@ -18,6 +18,7 @@
 #include "xenithium/kernels/attention/qsa_score_form.hpp"
 #include "xenithium/kernels/attention/vrot.hpp"
 #include "attention/qsa_pf_xmx.hpp"
+#include "attention/qsa_score_kt.hpp"
 #include "attention/topk_wg.hpp"
 #include "comm/mailbox_esimd.hpp"
 #include "xenithium/rt/card.hpp"
@@ -270,7 +271,7 @@ sycl::event prep(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights &
 template <bool TREE>
 class QsaScoreK;
 // The score launch of `rows` rows in layout `sw` over blocks [0, blk_bound): segments, 4-row groups a segment, work-groups
-// along the blocks. Both score forms launch from it, and qsa_score_form picks between them by it.
+// along the blocks. The per-group and quad forms launch from it, and qsa_score_form picks the form by it.
 QsaScoreCall score_call(int rows, const SegW &sw, int blk_bound) {
   const int bpi = score_blocks_per_item(blk_bound);
   return {.segments = seg_count(rows, sw.seg_rows),
@@ -484,6 +485,7 @@ sycl::event score_quad(sycl::queue &q, int rows, const QsaCache &c, const SegW &
 using topk::SelCand;
 using topk::SelSlm;
 using topk::topk_long_wg;
+using topk::topk_long_pm_wg;
 
 // the select's candidates per row (or chunk) in SLM (topk_long_wg): the keys at or above the floor; recorded prefill
 // and decode rows hold ~500-1,700 of them a work-group, more (heavy ties) take the slower exact fallback
@@ -507,6 +509,7 @@ static_assert(kQsaMinChunk >= kQsaTopBlocks && kQsaMaxBlocks <= kSelLists * kQsa
 class QsaSelChunkK;
 class QsaSelMergeK;
 class QsaSelRowsK;
+class QsaSelRowsPmK;
 class QsaSelNK;
 }  // namespace
 
@@ -720,6 +723,27 @@ sycl::event qsa_select_rows(sycl::queue &q, int rows, const uint32_t *score, int
       topk_long_wg(
           it, loc.slm(), loc.cand(), sycl::clamp(nblk[r], 0, bound), [=](int i) { return keys[i]; }, [](int i) { return i; }, K, sel + r * K,
           sel_n + r);
+    });
+  });
+}
+
+// qsa_select_rows reading the score kernel's page maxima (qsa_score_kt's pmax, rows pst apart): the same
+// selection (topk_long_pm_wg).
+sycl::event qsa_select_rows_pm(sycl::queue &q, int rows, const uint32_t *score, int stride, const uint32_t *pmax, int pst, const int32_t *nblk,
+                               int bound, const QsaScratch &sc) {
+  if (rows < 1 || bound < 1 || bound > kQsaMaxBlocks || stride < bound || !score || !pmax || !nblk || !sc.sel || !sc.sel_n)
+    throw std::invalid_argument("qsa_select_rows_pm: invalid rows, score bounds or output buffers");
+  int32_t *sel = sc.sel, *sel_n = sc.sel_n;
+  constexpr int K = kQsaTopBlocks;
+  return q.submit([&](sycl::handler &h) {
+    const SelLocal loc(h);
+    h.parallel_for<QsaSelRowsPmK>(sycl::nd_range<1>(static_cast<size_t>(rows) * kSelItems, kSelItems), [=](sycl::nd_item<1> it) {
+      const int r = static_cast<int>(it.get_group(0));
+      const uint32_t *keys = score + static_cast<size_t>(r) * stride;
+      const uint32_t *pm = pmax + static_cast<size_t>(r) * pst;
+      topk_long_pm_wg(
+          it, loc.slm(), loc.cand(), sycl::clamp(nblk[r], 0, bound), [=](int i) { return keys[i]; }, [](int i) { return i; },
+          [=](int p) { return pm[p]; }, K, sel + r * K, sel_n + r);
     });
   });
 }
@@ -1743,10 +1767,24 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
     const QsaScratch u = batch_of(b);
     const int blk_bound = static_cast<int>((bound ? *bound : pos0 + b + rows) / kQsaCompress);  // >= the batch's largest nblk
     if (blk_bound <= kQsaTopBlocks) return false;
-    const bool quads = qsa_score_form(profile, score_call(rows, pos, blk_bound)) == QsaScoreForm::quad;
-    e.score = traced(QsaStage::score, quads ? score_quad(q, rows, c, pos, blk_bound, u, stride) : score<false>(q, rows, c, pos, blk_bound, u, stride));
+    const QsaScoreForm form = qsa_score_form(profile, score_call(rows, pos, blk_bound));
+    // the pages form also writes the page maxima the select skips pages by, where the scratch holds them and a row has a
+    // page for every select item
+    const int pst = qsa_score_kt_pstride(stride);
+    const bool pm = form == QsaScoreForm::pages && rs.pmax && static_cast<size_t>(rows) * static_cast<size_t>(pst) <= rs.pmax_words &&
+                    blk_bound >= kQsaPageBlocks * kSelItems;
+    const auto launch_score = [&] {
+      switch (form) {
+        case QsaScoreForm::pages: return qsa_score_kt(q, rows, c, pos.rec, pos.stride, u.iq, u.score, stride, blk_bound, pm ? rs.pmax : nullptr);
+        case QsaScoreForm::quad: return score_quad(q, rows, c, pos, blk_bound, u, stride);
+        case QsaScoreForm::per_group: break;
+      }
+      return score<false>(q, rows, c, pos, blk_bound, u, stride);
+    };
+    e.score = traced(QsaStage::score, launch_score());
     // one select launch at any depth, a work-group per row (an exact top-k: the same bits as qsa_select)
-    e.select = traced(QsaStage::select, qsa_select_rows(q, rows, u.score, stride, u.nblk, blk_bound, u));
+    e.select = traced(QsaStage::select, pm ? qsa_select_rows_pm(q, rows, u.score, stride, rs.pmax, pst, u.nblk, blk_bound, u)
+                                           : qsa_select_rows(q, rows, u.score, stride, u.nblk, blk_bound, u));
     e.merge_sel = e.select;
     return true;
   };

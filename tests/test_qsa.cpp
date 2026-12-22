@@ -146,6 +146,8 @@ void test_select(xenithium::Fabric &f) {
   sc.sel = static_cast<int32_t *>(f.alloc(0, 4ull * 512 * 4));
   sc.sel_n = static_cast<int32_t *>(f.alloc(0, 4096));
   int32_t *nb = static_cast<int32_t *>(f.alloc(0, 4096));
+  const int pst = cap / k::kQsaPageBlocks;
+  auto *pmax = static_cast<uint32_t *>(f.alloc(0, 4ull * pst * 4));
   std::mt19937 rng(9);
   struct Case {
     int n[4];
@@ -200,10 +202,21 @@ void test_select(xenithium::Fabric &f) {
     q.memset(sc.sel, 0xA5, 4ull * 512 * 4).wait();
     k::qsa_select_rows(q, 4, sc.score, cap, nb, bound, sc).wait_and_throw();
     check("qsa_select_rows", 0);
+    // from the page maxima (as qsa_score_kt leaves them: entries past a row's blocks hold any value)
+    std::vector<uint32_t> pm(4ull * pst, 0xFFFFFFFFu);
+    for (int r = 0; r < 4; ++r)
+      for (int p = 0; p < cs.n[r] / k::kQsaPageBlocks; ++p) {
+        const uint32_t *page = &keys[static_cast<size_t>(r) * cap + static_cast<size_t>(p) * k::kQsaPageBlocks];
+        pm[static_cast<size_t>(r) * pst + p] = *std::max_element(page, page + k::kQsaPageBlocks);
+      }
+    q.memcpy(pmax, pm.data(), pm.size() * 4).wait();
+    q.memset(sc.sel, 0xA5, 4ull * 512 * 4).wait();
+    k::qsa_select_rows_pm(q, 4, sc.score, cap, pmax, pst, nb, bound, sc).wait_and_throw();
+    check("qsa_select_rows_pm", 0);
   }
   expect(ok, "select: top-512 == reference (ties to the lowest block, ascending) for 1 .. 262,144 blocks: random, 7 values, all equal, one binade, "
-             "mostly zero, relu-like; one launch, chunked + merge, and the prefill's work-group per row");
-  for (void *p : {(void *)sc.score, (void *)sc.cand_key, (void *)sc.cand_id, (void *)sc.cand_n, (void *)sc.sel, (void *)sc.sel_n, (void *)nb})
+             "mostly zero, relu-like; one launch, chunked + merge, and the prefill's work-group per row, with and without the page maxima");
+  for (void *p : {(void *)sc.score, (void *)sc.cand_key, (void *)sc.cand_id, (void *)sc.cand_n, (void *)sc.sel, (void *)sc.sel_n, (void *)nb, (void *)pmax})
     f.release(p);
 }
 
@@ -1045,6 +1058,8 @@ void test_rows(xenithium::Fabric &f, const Model &m, k::QsaKv kv, int p0, int M,
   rs.sel = static_cast<int32_t *>(dev(static_cast<size_t>(R4) * 512 * 4));
   rs.sel_n = static_cast<int32_t *>(dev(static_cast<size_t>(R4) * 4));
   rs.score = static_cast<uint32_t *>(dev(k::qsa_score_words(kCap) / 4 * B * 4));
+  rs.pmax_words = k::qsa_score_words(kCap) / 4 / k::kQsaPageBlocks * B + 8 * B;  // the pages form's maxima
+  rs.pmax = static_cast<uint32_t *>(dev(rs.pmax_words * 4));
   rs.part = static_cast<float *>(dev(k::qsa_part_floats(s) / 4 * B * 4));
   auto *xc = static_cast<bf16 *>(dev(static_cast<size_t>(R4) * H * 2));
   auto *out = static_cast<bf16 *>(dev(static_cast<size_t>(R4) * H * 2));

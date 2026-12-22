@@ -33,7 +33,7 @@ struct LaunchRuleInfo {
 };
 
 inline constexpr std::string_view kGdnScanStageFormNames[] = {"slm80", "slm64"};
-inline constexpr std::string_view kQsaScoreFormNames[] = {"group", "quad"};
+inline constexpr std::string_view kQsaScoreFormNames[] = {"group", "quad", "pages"};
 inline constexpr std::string_view kGdnCore16FormNames[] = {"wide", "rows8x2"};
 inline constexpr std::string_view kGdnTree8SaveFormNames[] = {"slm", "tree-s"};
 inline constexpr std::string_view kPairRowsFormNames[] = {"even", "by-card"};

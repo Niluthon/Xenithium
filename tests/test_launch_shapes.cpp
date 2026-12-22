@@ -242,14 +242,17 @@ void check_qsa_score_form() {
   CHECK(k::qsa_score_form(profile("b70"), early) == F::quad && k::qsa_score_form(profile("b70"), late) == F::per_group,
         "B70: quads where per group takes 4 waves (512 groups of 16 threads), per group at 80 groups (under one wave)");
   constexpr k::QsaScoreCall b65_only{.segments = 1, .row_groups = 16, .block_groups = 6};  // 96 groups
-  CHECK(k::qsa_score_form(profile("b65"), b65_only) == F::quad && k::qsa_score_form(profile("b70"), b65_only) == F::per_group,
-        "96 per-group work-groups: two waves on 20 cores (80 a wave) take the quads, one on 32 cores (128) does not");
-  CHECK(k::qsa_score_form(profile("b65"), late) == F::per_group && k::qsa_score_form(profile("b50"), late) == F::quad,
-        "80 per-group work-groups: one wave on 20 cores, two on 16 cores (64 a wave)");
+  CHECK(k::qsa_score_form(profile("b70"), b65_only) == F::per_group, "96 per-group work-groups: one wave on 32 cores (128 a wave)");
+  for (const char *card : {"b65", "b60", "b50"})
+    CHECK(k::qsa_score_form(profile(card), early) == F::pages && k::qsa_score_form(profile(card), late) == F::pages,
+          "up to 20 cores: the pages form at any launch");
   rt::LaunchProfile forced = profile("b65");
   forced.forced = rt::parse_launch_forms("qsa-score=group,gdn-scan-stage=slm80");
   CHECK(k::qsa_score_form(forced, early) == F::per_group && k::gdn_scan_stage(forced, 32) == k::GdnScanStage::slm80,
         "XEN_LAUNCH_FORMS forces per group and, in the same text, the 80 KB staging");
+  forced = profile("b70");
+  forced.forced = rt::parse_launch_forms("qsa-score=pages");
+  CHECK(k::qsa_score_form(forced, late) == F::pages, "and the pages form on a B70");
 }
 
 void check_gdn_core16_form() {
