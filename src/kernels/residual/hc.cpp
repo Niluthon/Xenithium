@@ -195,7 +195,8 @@ HcEvents hc_mixer_rows_part(sycl::queue &q, const HcShape &s, int r0, int r1, co
   e.down = hc_sum_silu(q, s, m, dn, ks, sc.part, w.down.kind == DenseKind::i8 ? w.down.scale : nullptr, lora, sc.s);
   // The up GEMM + gate mix in one launch (same bits; the gate never goes through memory).
   if (!sc.split_up_mix && !sc.a8.on() && m > kHcUpMixRowsMin) {
-    e.up = hc_up_mix_rows(q, s, m, w.up, sc.s, sc.xn, out + static_cast<size_t>(r0) * H);
+    hc_bf16 *o = out + static_cast<size_t>(r0) * H;
+    e.up = hc_up_mix_wide_takes(s, w.up) ? hc_up_mix_wide(q, s, m, w.up, sc.s, sc.xn, o) : hc_up_mix_rows(q, s, m, w.up, sc.s, sc.xn, o);
     return e;
   }
   // The gate in bf16 (the mix rounds it to bf16 first: bit-identical), half its bytes both ways.
@@ -213,10 +214,12 @@ void hc_mixer_rows_flip(HcState &st, const HcWeights &w) {
 HcEvents hc_mixer_rows_passes(sycl::queue &q, const HcShape &s, int r0, int r1, const HcState &st, const hc_bf16 *block, const HcWeights &w,
                               const HcRowsScratch &sc, hc_bf16 *out, std::vector<HcEvents> *ev) {
   if (r0 < 0 || r1 <= r0) throw std::invalid_argument("hc_mixer_rows_passes: row range");
+  const bool wide = hc_up_mix_wide_takes(s, w.up) && !sc.a8.on() && !sc.split_up_mix;
   const int rows = r1 - r0, passes = (rows + kHcRowsPass - 1) / kHcRowsPass, per_pass = (rows + passes - 1) / passes;
   HcEvents e;
-  for (int p0 = r0; p0 < r1; p0 += per_pass) {
-    e = hc_mixer_rows_part(q, s, p0, std::min(r1, p0 + per_pass), st, block, w, sc, out);
+  for (int p0 = r0, p1; p0 < r1; p0 = p1) {
+    p1 = wide ? (r1 - p0 <= kHcRowsPass ? r1 : p0 + kHcRowsPassWide) : std::min(r1, p0 + per_pass);
+    e = hc_mixer_rows_part(q, s, p0, p1, st, block, w, sc, out);
     if (ev) ev->push_back(e);
   }
   return e;

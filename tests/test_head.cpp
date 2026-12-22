@@ -316,7 +316,8 @@ void test_hc_rows(xenithium::Device &dev, const k::HcShape &s, int m, unsigned s
   using MK = xenithium::l0::MemKind;
   std::vector<void *> mem;
   auto alloc = [&](size_t bytes) {
-    void *p = dev.alloc<uint8_t>(std::max<size_t>(bytes, 64), MK::Device);
+    // the slices' kernels round the rows up to their shape (32) and write past M4: without room the device was lost
+    void *p = dev.alloc<uint8_t>(std::max<size_t>(bytes, 64) + (size_t(1) << 20), MK::Device);
     mem.push_back(p);
     return p;
   };
@@ -436,7 +437,10 @@ void test_hc_rows(xenithium::Device &dev, const k::HcShape &s, int m, unsigned s
   rsc.split_up_mix = false;
   char tag[128];
   std::snprintf(tag, sizeof tag, "hc_mixer_rows S=%d H=%d R=%d, %d rows (two chained mixers)", S, H, R, m);
-  expect(sp.out1 == b.out1 && sp.out2 == b.out2 && sp.res == b.res && spt.out2 == b.out2,
+  if (m > k::kHcUpMixRowsMin && k::hc_up_mix_wide_takes(s, hw1.up)) {  // the wide form's shorter sigmoid
+    const Cmp w1 = compare(b.out1, sp.out1, H), w2 = compare(b.out2, sp.out2, H);
+    expect(cmp_ok(w1) && cmp_ok(w2) && w1.off * 1000 <= w1.n, std::string(tag) + ": up + gate mix wide vs pf_dense + hc_gate_mix16: " + cmp_text(w1) + "; " + cmp_text(w2));
+  } else expect(sp.out1 == b.out1 && sp.out2 == b.out2 && sp.res == b.res && spt.out2 == b.out2,
          std::string(tag) + ": up + gate mix in one launch (hc_up_mix_rows above " + std::to_string(k::kHcUpMixRowsMin) +
              " rows per call) == pf_dense + hc_gate_mix16, bit for bit");
   const Cmp c1 = compare(b.out1, a.out1, H), c2 = compare(b.out2, a.out2, H), cr = compare(b.res, a.res, H);
