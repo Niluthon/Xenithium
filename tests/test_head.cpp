@@ -316,7 +316,8 @@ void test_hc_rows(xenithium::Device &dev, const k::HcShape &s, int m, unsigned s
   using MK = xenithium::l0::MemKind;
   std::vector<void *> mem;
   auto alloc = [&](size_t bytes) {
-    void *p = dev.alloc<uint8_t>(std::max<size_t>(bytes, 64), MK::Device);
+    // the slices' kernels round the rows up to their shape (32) and write past M4: without room the device was lost
+    void *p = dev.alloc<uint8_t>(std::max<size_t>(bytes, 64) + (size_t(1) << 20), MK::Device);
     mem.push_back(p);
     return p;
   };
