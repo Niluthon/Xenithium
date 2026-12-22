@@ -1782,7 +1782,10 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
     const size_t rows_fit = std::min<size_t>(rs.score_words / static_cast<size_t>(stride), static_cast<size_t>(ba));
     sel_batch = static_cast<int>(std::max<size_t>(kQsaRowsBatch, rows_fit / kQsaRowsBatch * kQsaRowsBatch));
   }
-  for (int b = 0; b < m; b += ba) {
+  const int alo = rs.attn_lo;
+  if (alo && (alo < 0 || alo % kQsaRowsBatch || alo >= m || wire || owner || whole || split))
+    throw std::invalid_argument("qsa_rows: attn_lo is a 64-row multiple below the call's rows, one card, no split");
+  for (int b = alo; b < m; b += ba) {
     const int rows = std::min(ba, m - b);
     const SegW pos{words + static_cast<size_t>(b / kM) * word_stride, rec_stride, 0};  // == pos0 + b
     if (!owner)
@@ -1826,9 +1829,14 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
     e.send = traced(QsaStage::out, pair_split_send(q, wire->send->side, s.card, m, H, rs.partial, *wire->send->sp, wire->send->seq));
     if (hi > lo) e.o = o_rows(lo, hi - lo);
   } else {
-    e.o = traced(QsaStage::out, pf_dense(q, m, w.o, rs.attn, s.o_k(), PfOut{rs.partial, nullptr, s.hidden}, rs.a8.on()));
+    const size_t lo = static_cast<size_t>(alo), H = static_cast<size_t>(s.hidden);
+    e.o = traced(QsaStage::out, pf_dense(q, m - alo, w.o, rs.attn + lo * static_cast<size_t>(s.o_k()), s.o_k(),
+                                         PfOut{rs.partial + lo * H, nullptr, s.hidden}, rs.a8.on()));
   }
-  if (!wire || !wire->split) e.reduce = traced(QsaStage::out, pair_reduce_rows(q, m, s.hidden, rs.partial, wire, wire_parity, out));
+  if (!wire || !wire->split) {
+    const size_t at = static_cast<size_t>(alo) * static_cast<size_t>(s.hidden);
+    e.reduce = traced(QsaStage::out, pair_reduce_rows(q, m - alo, s.hidden, rs.partial + at, wire, wire_parity, out + at));
+  }
   return e;
 }
 

@@ -434,15 +434,16 @@ void Model::pf_split_wait() {
   R.pend_rec = -1;
 }
 
-void Model::pf_mix_rows(int c, const bf16 *block, const k::HcWeights &w, bf16 *out) {
+void Model::pf_mix_rows(int c, const bf16 *block, const k::HcWeights &w, bf16 *out, int row0) {
   PfRun &R = *pf_run_;
   auto &q = fab_.compute(c);
   Card &K = *cards_[static_cast<size_t>(c)];
   k::HcState &st = R.cs[static_cast<size_t>(c)];
   // the event profiles keep cards 0 and 1's mixer launches (pf_finish prints their kernel ms)
   std::vector<k::HcEvents> *hev = (pf_eprof() && fab_.profiling() && c < 2) ? &R.hc_ev[c] : nullptr;
+  if (row0 && (R.pend_seq && block)) throw std::logic_error("qwen38 model: a mixer from row lo only without a split sum");
   if (!R.pend_seq || !block) {
-    k::hc_mixer_rows_passes(q, hs_.shape, 0, R.m, st, block, w, K.pf.hc, out, hev);
+    k::hc_mixer_rows_passes(q, hs_.shape, row0, R.m, st, block, w, K.pf.hc, out, hev);
     k::hc_mixer_rows_flip(st, w);
     return;
   }
@@ -1087,6 +1088,13 @@ void Model::pf_fetch_some(size_t bytes, int must, int last) {
   }
 }
 
+bool Model::pf_skip_last_ok() const {
+  static const bool on = util::env_unless_zero("XEN_PF_SKIP_LAST");
+  const PfRun &R = *pf_run_;
+  return on && nc_ == 1 && R.lanes.empty() && R.m >= kPfGraphMaxRows && !pf_lp_ && !mtp_ && !R.on_rows && !calib_cap_ && !calib_hook_ &&
+         !pf_trace_ && ms_.shape.tp && !R.fetch && cfg_.full_attention[static_cast<size_t>(cfg_.layers - 1)];
+}
+
 void Model::pf_layers(int count) {
   PfRun &R = *pf_run_;
   if (!R.lanes.empty()) {
@@ -1116,6 +1124,11 @@ void Model::pf_layers(int count) {
   }
   for (; R.l < l_end; ++R.l) {
     const int l = R.l;
+    // The call's last layer only for the 64-row batch that holds its last slice (the head's rows): every row still stores
+    // its K / V / index keys; the other rows' attention, MLP mixer and MoE output is never read (the drafter's
+    // features come from earlier mixers). Calls a graph could record (< kPfGraphMaxRows), prompt logprobs, the MTP
+    // drafter, per-row callbacks, calibration and traces keep every row. XEN_PF_SKIP_LAST=0: off.
+    const int lo_last = l == L - 1 && pf_skip_last_ok() ? (m - 1) / k::kQsaRowsBatch * k::kQsaRowsBatch : 0;
     const int fetch_last = std::min(l_end - 1, l + pf_bufs_ - 1);  // the fetch runs up to pf_bufs_ - 1 layers ahead
     // attention mixer over the chunk (PLE first on its layer: the pending combine, then the block per slice)
     if (l == ps_.layer) pf_ple_rows();
@@ -1202,6 +1215,7 @@ void Model::pf_layers(int count) {
         qrs.pair_parity = pf_kv_parity_;
         qrs.v_sum = v_calib_sum(c, l);
         if (R.mr_rows) qrs.rope_rows = K.pf.mrope_rows + static_cast<size_t>(kMrLead) * k::kQsaRopeRow;
+        qrs.attn_lo = lo_last;
         sent[c] = k::qsa_rows(fab_.compute(c), qs_.shape_of(c), m, K.pf.xa, qs_.w[c][l], K.qc[static_cast<size_t>(l)], K.rope, K.pf.words, k::kSegRec, pos0, K.qsc,
                     qrs, wire_of(pw), pf_pair_parity_, K.pf.ya, R.qsa_bound).send;
       }
@@ -1215,7 +1229,7 @@ void Model::pf_layers(int count) {
     // MLP mixer over the chunk, then the MoE per 4-row slice (decode kernels)
     for (int c = 0; c < nc_; ++c) {
       Card &K = *cards_[static_cast<size_t>(c)];
-      pf_mix_rows(c, K.pf.ya, hs_.mlp[c][l], K.pf.xm);
+      pf_mix_rows(c, K.pf.ya, hs_.mlp[c][l], K.pf.xm, lo_last);
     }
     pf_mark(0);
     if (pf_trace_) {
@@ -1247,7 +1261,9 @@ void Model::pf_layers(int count) {
           send[c] = {&*K.pf.side, &msp, k::pair_split_next_seq(pf_split_seq_)};
           mw.send = &send[c];
         }
-        const auto me = k::moe_rows(fab_.compute(c), ms_.shape_of(c), m, K.pf.xm, w, K.pf.moe, wire_of(mw), pf_moe_parity_, K.pf.ym, opt_.prefill_moe_a8);
+        const size_t lo_at = static_cast<size_t>(lo_last) * H;
+        const auto me = k::moe_rows(fab_.compute(c), ms_.shape_of(c), m - lo_last, K.pf.xm + lo_at, w, K.pf.moe, wire_of(mw), pf_moe_parity_, K.pf.ym + lo_at,
+                                    opt_.prefill_moe_a8);
         if (R.fetch && nc_ == 1) pf_freed_[c][l % pf_bufs_] = fab_.compute(c).ext_oneapi_submit_barrier();  // the buffer's reads end here
         if (prof || pf_dprof()) (c == 0 ? R.moe_ev : R.moe_ev1).push_back(me);
         sent[c] = me.send;
