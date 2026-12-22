@@ -1143,7 +1143,8 @@ class Model {
   void pf_split_wait();  // the pending split sum's peer rows (both cards), if any
   // the chunk's mixer on card c; when `block` is the pending split sum's output, the card's
   // own rows first, then the wait, then the peer's (bit-identical to one call)
-  void pf_mix_rows(int c, const sycl::ext::oneapi::bfloat16 *block, const kernels::HcWeights &w, sycl::ext::oneapi::bfloat16 *out);
+  void pf_mix_rows(int c, const sycl::ext::oneapi::bfloat16 *block, const kernels::HcWeights &w, sycl::ext::oneapi::bfloat16 *out, int row0 = 0);
+  [[nodiscard]] bool pf_skip_last_ok() const;  // the last layer for the head's rows only
   void pf_finish();           // the head (+ drafter), then the slot's state advances
   void pf_mark(int phase);
   void pf_tr(const std::string &name, const sycl::ext::oneapi::bfloat16 *dev, int width);

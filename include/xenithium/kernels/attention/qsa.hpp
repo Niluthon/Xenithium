@@ -337,6 +337,9 @@ QsaEvents qsa_store(sycl::queue &q, const QsaShape &s, int rows, const qsa_bf16 
 // takes a row of <= 512 complete blocks whole without reading a selection.
 inline constexpr int kQsaRowsBatch = 64;  // rows per score / select / attn batch (a multiple of 4)
 struct QsaRowsScratch {
+  // Rows below attn_lo (a multiple of kQsaRowsBatch, one card only) get their K / V / index keys but no attention, o_proj
+  // or out: a prompt call's last layer, whose output only its last rows' head reads.
+  int attn_lo = 0;
   float *y = nullptr;        // [rows_max + 4][qkv.n]
   float *yi = nullptr;       // [rows_max + 4][idx.n]
   qsa_bf16 *attn = nullptr;  // [rows_max + 4][o_k]

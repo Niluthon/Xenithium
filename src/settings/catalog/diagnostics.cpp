@@ -68,6 +68,13 @@ constexpr Setting kEntries[] = {
          "steps.\n"
          "\n"
          "Takes: - decode speed. Never use it to measure speed."},
+    {.key = "XEN_PF_SKIP_LAST", .label = "Last layer for the head's rows only", .group = Group::diagnostics, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true, .default_text = "1",
+     .brief = "qwen38 on one card: a long prompt call runs its last layer's attention, MLP mixer and experts only for the rows the head reads. "
+         "Every row still stores its keys and values. `0` computes every row.\n"
+         "\n"
+         "Output: identical."},
     {.key = "XEN_MOE_DEC_KS", .label = "Decode MoE k splits", .group = Group::diagnostics, .kind = Kind::text, .bounds = {.empty_ok = true},
      .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
      .brief = "qwen38 tuning switch: the generation step's MoE k splits as `gate_up,down` (0 = the kernel's own: 8 and 2), each 0, 1, 2, 4, 8 "

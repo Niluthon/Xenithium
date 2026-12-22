@@ -1145,6 +1145,11 @@ void test_rows(xenithium::Fabric &f, const Model &m, k::QsaKv kv, int p0, int M,
     rs.prefill_attn = k::QsaPrefillAttn::simd;
   }
   rs.part_rows = B;
+  Got lo;  // attention for the rows from the last 64-row batch on only (QsaRowsScratch::attn_lo)
+  rs.attn_lo = (M - 1) / B * B;
+  if (rs.attn_lo) lo = path(true);
+  const size_t lo_attn = static_cast<size_t>(rs.attn_lo) * s.o_k(), lo_out = static_cast<size_t>(rs.attn_lo) * H;
+  rs.attn_lo = 0;
   if (pf_env) setenv("XEN_QSA_PF_TILES", pf_keep.c_str(), 1);
   if (d.w.v_mean) {  // the calibration sink: the V rows' bf16 values summed per (kv head, dim), rows in order
     const size_t n = static_cast<size_t>(s.hkv()) * 256;
@@ -1214,6 +1219,14 @@ void test_rows(xenithium::Fabric &f, const Model &m, k::QsaKv kv, int p0, int M,
     std::snprintf(what, sizeof what, "%s qsa_rows %d rows at %d, prompt score form %s forced: bit-identical to the rule's picks", tag, M, p0,
                   rt::kQsaScoreFormNames[i].data());
     expect(g.attn == b8.attn && g.out == b8.out && g.next == b8.next, what);
+  }
+  if (lo_out) {
+    std::snprintf(what, sizeof what, "%s qsa_rows %d rows at %d, attention from the last 64-row batch on: its rows, every row's K / V / keys and the next "
+                  "decode step bit-identical", tag, M, p0);
+    expect(std::equal(b8.attn.begin() + lo_attn, b8.attn.end(), lo.attn.begin() + lo_attn) &&
+               std::equal(b8.out.begin() + lo_out, b8.out.end(), lo.out.begin() + lo_out) && lo.k == b8.k && lo.v == b8.v && lo.kc == b8.kc &&
+               lo.ring == b8.ring && lo.next == b8.next,
+           what);
   }
   if (xmx) {
     BoundCmp acx, ocx;
