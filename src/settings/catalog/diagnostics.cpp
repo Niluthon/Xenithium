@@ -68,6 +68,13 @@ constexpr Setting kEntries[] = {
          "steps.\n"
          "\n"
          "Takes: - decode speed. Never use it to measure speed."},
+    {.key = "XEN_HC_PF_WIDE", .label = "Wide prompt HC mixer", .group = Group::diagnostics, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .output = Output::numerics, .hidden = true, .default_text = "1",
+     .brief = "qwen38: the prompt's HC up GEMM and gate mix on 256-GRF threads that take all four streams at once (int8 mixer weights, a low rank "
+         "that is a multiple of 128: Qwen4-35B-A3B). `0` keeps one thread a stream.\n"
+         "\n"
+         "Output: about 1 in 100,000 mixer values differs in its last bit."},
     {.key = "XEN_MOE_DEC_KS", .label = "Decode MoE k splits", .group = Group::diagnostics, .kind = Kind::text, .bounds = {.empty_ok = true},
      .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
      .brief = "qwen38 tuning switch: the generation step's MoE k splits as `gate_up,down` (0 = the kernel's own: 8 and 2), each 0, 1, 2, 4, 8 "

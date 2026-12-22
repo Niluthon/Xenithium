@@ -138,6 +138,12 @@ inline constexpr int kHcUpMixRowsMin = 16;
 // s bf16 [m][lowrank], xn [m][S * hidden] -> out [m][hidden]. 4 streams, bf16 or int8 weights.
 sycl::event hc_up_mix_rows(sycl::queue &q, const HcShape &s, int m, const DenseWeights &up, const hc_bf16 *sv, const hc_bf16 *xn,
                            hc_bf16 *out);
+// The same launch on 256-GRF threads, one per (32 rows, 16 hidden columns) with all four streams: about half the time of
+// hc_up_mix_rows on a B65. The GEMM is bit-identical, the sigmoid a shorter form (about 1 in 100,000 outputs differs by the
+// last bf16 bit). int8 weights, 4 streams, lowrank a multiple of 128; XEN_HC_PF_WIDE=0 turns it off.
+bool hc_up_mix_wide_takes(const HcShape &s, const DenseWeights &up);
+sycl::event hc_up_mix_wide(sycl::queue &q, const HcShape &s, int m, const DenseWeights &up, const hc_bf16 *sv, const hc_bf16 *xn,
+                           hc_bf16 *out);
 // down GEMM k split of the many-row mixer (n = 336 alone gives 6 column blocks).
 inline constexpr int kHcDownKs = 4;
 HcEvents hc_mixer_rows(sycl::queue &q, const HcShape &s, int m, HcState &st, const hc_bf16 *block, const HcWeights &w, const HcRowsScratch &sc,
@@ -157,6 +163,10 @@ void hc_mixer_rows_flip(HcState &st, const HcWeights &w);
 // as up + mix finds the residual rows the combine just wrote. In one pass a 4,096-row chunk's xn (67 MB) would go to
 // DRAM and back.
 inline constexpr int kHcRowsPass = 512;
+// With hc_up_mix_wide: 480 rows are 15 row blocks x 128 column blocks at hidden 2,048, three full waves of a B65's 640
+// 256-GRF threads. Up + mix and down on it, ms per 8K chunk: 480 rows 54 + 54, 512 66 + 53, 640 54 + 75 (the down GEMM's
+// tiling steps at 512). Passes of exactly this many rows, the last one up to kHcRowsPass.
+inline constexpr int kHcRowsPassWide = 480;
 // hc_mixer_rows_part over rows [r0, r1) in passes of at most kHcRowsPass rows, of equal size (a short tail pass would
 // run the GEMMs' small-row forms). The same bits as one part (rows are independent, the down split is fixed by shape).
 // Each pass's events are appended to `ev` when it is set; returns the last pass's. Leaves st as it is.

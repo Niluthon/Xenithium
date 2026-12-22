@@ -22,7 +22,8 @@ xenithium_kernel_family(moe
   XL      moe_rows_gu.cpp moe_aff_rows.cpp moe_rows_fp8_blk.cpp
   REF     moe_cpu.cpp fp8_experts.cpp tp_blob.cpp)
 xenithium_kernel_family(residual
-  SOURCES rmsnorm.cpp hc.cpp hc_fused.cpp hc_steer.cpp hc_steer_ref.cpp)
+  SOURCES rmsnorm.cpp hc.cpp hc_fused.cpp hc_steer.cpp hc_steer_ref.cpp
+  XL      hc_up_wide.cpp)
 xenithium_kernel_family(embed
   SOURCES embed_aff.cpp ple.cpp
   REF     ple_ref.cpp)
