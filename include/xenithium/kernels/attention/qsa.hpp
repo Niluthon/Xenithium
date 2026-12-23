@@ -207,19 +207,23 @@ sycl::event qsa_pair_init(sycl::queue &q, uint32_t *inbox, int rows_max, int hq)
 //   simd  K and V codes widened to bf16 before the multiplies: every KV format and head group
 //   xmx   integer XMX (src/kernels/attention/qsa_pf_xmx.cpp): q and P as 24-bit codes against the stored int8 K and
 //         int8 / int4 V codes on s8 x s8 and u8 x s8 / u8 x s4 DPAS. int8 or int8-v4 KV at 6, 8 or 12 q heads per kv
-//         head without the split by tokens (qsa_pf_xmx_fits); another rounding path than simd, not the same bits.
+//         head, and at 8 or 12 with the split by tokens (qsa_pf_xmx_fits); another rounding path than simd, not the same bits.
 enum class QsaPrefillAttn : uint8_t { simd, xmx };
+// The attention kernels are built for this shape's q heads per card and kv head (decode and prefill refuse the others).
+[[nodiscard]] bool qsa_heads_built(const QsaShape &s);
 // The q heads per kv head on a card the xmx kernel has instances for: Qwen4-35B-A3B's 8 (one or two cards), Flash-Next's
 // 12 (one or two cards) and 6 (a kv head's q heads over two cards with the heads split).
 inline constexpr std::array<int, 3> kQsaPfXmxGroups{6, 8, 12};
-// The group of its instance for the KV split by tokens (Flash-Next on four cards: one kv head per card, its 12 q heads
-// in the work-group over the card's half of the tokens).
+// The group of its two-launch form for the KV split by tokens (Flash-Next on four cards: one kv head per card, its 12 q
+// heads in the work-group over the card's half of the tokens).
 inline constexpr int kQsaPfXmxSplitGroup = 12;
+// ... and the one-launch form's (qsa_attn_pf_xmx_whole): Qwen4-35B-A3B's 8 beside Flash-Next's 12.
+inline constexpr std::array<int, 2> kQsaPfXmxSplitGroups{8, 12};
 // q's codes per (row, kv head) the xmx kernel reads (QsaRowsScratch::xmx_qcodes) at `group` q heads per kv head: three
 // int8 digits of 256 dims per head, then the heads' fp32 scales in a 64-byte slot (6,208 bytes at 8 heads).
 constexpr int qsa_pf_xmx_qcode_row_bytes(int group) { return 3 * kQsaDim * group + 64; }
 // The xmx kernel serves this card's shape: int8 or int8-v4 KV, and the heads split (a group of kQsaPfXmxGroups) or
-// the split by tokens at kQsaPfXmxSplitGroup.
+// the split by tokens at a group of kQsaPfXmxSplitGroups.
 bool qsa_pf_xmx_fits(const QsaShape &s);
 // Bytes of xmx_qcodes for `rows` rows on this card (the attention's group: QsaShape::attn_grp()).
 size_t qsa_pf_xmx_qcode_bytes(const QsaShape &s, int rows);
@@ -363,6 +367,11 @@ struct QsaRowsScratch {
   uint8_t *xmx_qcodes = nullptr;
   PfA8 a8;                       // set = the qkv and o GEMMs run W8A8 (pf_dense.hpp; idx stays bf16)
   QsaTrace *trace = nullptr;     // prefill profiling: every launch's event by stage (stage_trace.hpp); null = none
+  // A snapshot inside the call (the prefix cache): the raw-key ring a call ending after the call's first snap_row rows
+  // leaves also goes to snap_ring ([kQsaRing][kQsaIdxDim], the sequence ring's layout: position % kQsaRing). snap_row in
+  // [kQsaRing, m], at a position that is a multiple of kQsaRing.
+  int snap_row = -1;
+  qsa_bf16 *snap_ring = nullptr;
   // The indexer by owner rows. With `between` set and sel_hi > sel_lo,
   // score + select run for the call's rows [sel_lo, sel_hi) only (sel_lo a multiple of kQsaRows; every row's selection is
   // the same bits whichever rows share its batch: the select is an exact top-k), then `between` (the caller sends this
@@ -380,6 +389,9 @@ struct QsaRowsScratch {
   float *pend = nullptr;  // [rows_max][hq][kQsaPairWords]
   QsaPairMail pair{};
   int pair_parity = 0;
+  // the rows' K / V, compressed keys and indexer ring only (projections + prep): no score, select, attention, output or
+  // sum (the wire is not touched). A later call over rows after these reads them as any call's.
+  bool kv_only = false;
   // Calibration of QsaWeights::v_mean: set = fp32 [hkv][256] += the call's V rows as prep reads them (bf16 values),
   // rows in order (one launch after the projections); null = nothing launched.
   float *v_sum = nullptr;

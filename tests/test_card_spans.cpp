@@ -61,7 +61,7 @@ bool refused(int size, int piece, int minimum, std::span<const uint32_t> weights
 
 int main() {
   {
-    // equal weights: the equal split of every size, for one to four cards
+    // equal weights: the equal split of every size, for one to five cards
     int wrong = 0;
     for (int cards = 1; cards <= u::kCardSpansMax; ++cards) {
       const std::vector<uint32_t> weights(static_cast<size_t>(cards), 48000u);
@@ -99,13 +99,13 @@ int main() {
   }
   {
     const uint32_t nine_to_one[] = {9, 1}, with_zero[] = {3, 0};
-    const std::vector<uint32_t> five(5, 1u);
+    const std::vector<uint32_t> six(6, 1u);
     int short_of_minimum = 0;
     for (int size = 64; size <= kRowsSwept; ++size) short_of_minimum += !well_formed(u::card_spans(size, 1, size / 4, nine_to_one), size, 1, size / 4);
     CHECK(short_of_minimum == 0, "a minimum holds against the weights at every size (%d short)", short_of_minimum);
-    CHECK(refused(100, 64, 0, nine_to_one) && refused(63, 1, 32, nine_to_one) && refused(64, 1, 0, with_zero) && refused(64, 1, 0, five) &&
+    CHECK(refused(100, 64, 0, nine_to_one) && refused(63, 1, 32, nine_to_one) && refused(64, 1, 0, with_zero) && refused(64, 1, 0, six) &&
               refused(64, 1, 0, std::span<const uint32_t>{}) && refused(-1, 1, 0, nine_to_one),
-          "refused: a size that is not whole pieces, a size under the cards' minimum, a weight of 0, five cards, no card, a negative size");
+          "refused: a size that is not whole pieces, a size under the cards' minimum, a weight of 0, six cards, no card, a negative size");
   }
   {
     // a pair's split of 640 columns in 64-column pieces, no card under 128 (the routed experts' rule): every weight

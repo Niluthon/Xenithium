@@ -15,7 +15,8 @@ constexpr Choice kEmuCardChoices[] = {{"off", "off (the real cards)"}, {"b70", "
     {"b60", "Arc Pro B60 (20 cores, 24 GB)"}, {"b50", "Arc Pro B50 (16 cores, 16 GB)"}};
 constexpr Choice kLaunchProfileChoices[] = {{"auto", "auto (from the card)"}, {"b70", "Arc Pro B70 (32 cores)"}, {"b65", "Arc Pro B65 (20 cores)"},
     {"b60", "Arc Pro B60 (20 cores)"}, {"b50", "Arc Pro B50 (16 cores)"}};
-constexpr Choice kQ38TpChoices[] = {{"2", "TP2 (cards 0 and 1)"}, {"4", "TP4 (cards 0-3)"}, {"1", "TP1 (one card)"}};
+constexpr Choice kQ38TpChoices[] = {
+    {"2", "TP2 (cards 0 and 1)"}, {"4", "TP4 (cards 0-3)"}, {"5", "TP5 (cards 0-4: attention on 0-3, experts / mixers / head on all five)"}, {"1", "TP1 (one card)"}};
 constexpr Choice kQ38CardChoices[] = {{"0"}, {"1"}};
 constexpr Choice kKvPoolTokensChoices[] = {{"auto", "auto (sized for the model)"}};
 constexpr std::string_view kKvPoolTokensWords[] = {"auto"};
@@ -120,16 +121,21 @@ constexpr Setting kEntries[] = {
          "Unlike `XEN_EMU_CARD` it hides no memory, so a model that needs a B70's memory runs with a smaller card's shapes. A card with more "
          "cores than the card runs with is refused. The load log's `profile:` line names what was chosen."},
     {.key = "XEN_Q38_TP", .flag = "--tp", .label = "Cards (tensor parallel)", .group = Group::capacity, .kind = Kind::choice,
-     .bounds = {.choices = kQ38TpChoices}, .bind = bind<&serve::Options::tp>(), .value_hint = "1|2|4", .needs = {Capability::moe_runtime_cards},
+     .bounds = {.choices = kQ38TpChoices}, .bind = bind<&serve::Options::tp>(), .value_hint = "1|2|4|5", .needs = {Capability::moe_runtime_cards},
      .moves_memory = true, .file = FileScope::model,
      .brief = "qwen38: how many cards it runs on (kept apart from qwen35's setting).\n"
          "\n"
          "`2`  cards 0 and 1\n"
          "`4`  cards 0-3, every matrix and expert in quarters\n"
+         "`5`  cards 0-4: attention on cards 0-3 as with 4; experts, mixers and heads in fifths on all five\n"
          "`1`  one card (`XEN_Q38_CARD`), every expert whole on it\n"
          "\n"
          "Gives (4): + decode speed, + prompt reading speed, + KV pool: every expert fits in VRAM.\n"
          "Takes (4): - all four cards. No CPU expert path (nothing is cold).\n"
+         "Gives (5): + decode speed, + prompt reading speed and + KV pool over 4 (the fifth card takes a fifth of every expert off the four "
+         "that hold the KV); docs/qwen38-flash-next/five-cards.md has the measurements.\n"
+         "Takes (5): - all five cards. No CPU expert path, no steering, no calibration; the KV split by tokens; the block drafter (DFlash) runs "
+         "on the four attention cards with a draft vocabulary.\n"
          "Gives (1): + a free card for a second server.\n"
          "Takes (1): - decode and prompt reading speed (far fewer experts fit in VRAM), - KV pool.\n"
          "Note: each card count keeps its own settings in `models/<id>.tp<N>.env`. Changing this loads that file; `s` saves into it."},
@@ -185,22 +191,22 @@ constexpr Setting kEntries[] = {
          "Gives: + accuracy of the int8-v4 KV, at the same memory and the same speed.\n"
          "Takes: - a numerics change; the start reads one short prompt more.\n"
          "Needs: XEN_KV int8-v4 on qwen38; not used with another KV."},
-    {.key = "XEN_KV_SPLIT", .flag = "--kv-split", .label = "KV split on four cards", .group = Group::capacity, .kind = Kind::choice,
+    {.key = "XEN_KV_SPLIT", .flag = "--kv-split", .label = "KV split on four / five cards", .group = Group::capacity, .kind = Kind::choice,
      .bounds = {.choices = kKvSplitChoices}, .bind = bind<&serve::Options::kv_split>(), .value_hint = "heads|tokens",
      .needs = {Capability::moe_runtime_cards}, .unsupported = Unsupported::refused, .output = Output::numerics, .moves_memory = true,
-     .brief = "qwen38 on four cards: how the two cards that share a KV head store its KV cache.\n"
+     .brief = "qwen38 on four or five cards: how the two cards that share a KV head store its KV cache.\n"
          "\n"
          "`heads`  both cards hold every token of the head (each card stores half of the model's KV)\n"
          "`tokens`  each card holds every other token (each card stores a quarter)\n"
          "\n"
          "Gives (tokens): + KV pool: about 1.75x the tokens per GiB, so longer or more conversations fit.\n"
          "Takes (tokens): - a little decode speed (one more exchange between the two cards per attention layer), - a small numerics change.\n"
-         "Needs: four cards (XEN_Q38_TP 4).",
-     .docs = "qwen38 on four cards (`XEN_Q38_TP` 4): how the two cards that share a KV head store its KV cache.<br><br>`heads`  both cards hold every "
+         "Needs: four or five cards (XEN_Q38_TP 4 or 5); five cards run with `tokens` only.",
+     .docs = "qwen38 on four or five cards (`XEN_Q38_TP` 4 or 5): how the two cards that share a KV head store its KV cache.<br><br>`heads`  both cards hold every "
         "token of the head (each card stores half of the model's KV)<br>`tokens`  each card holds every other token (each card stores a "
         "quarter)<br><br>Gives (tokens): + KV pool: about 1.75x the tokens per GiB, so longer or more conversations fit.<br>Takes (tokens): - a "
-        "little decode speed (one more exchange between the two cards per attention layer), - a small numerics change.<br>Needs: four cards; "
-        "other card counts and models refuse `tokens`."},
+        "little decode speed (one more exchange between the two cards per attention layer), - a small numerics change.<br>Needs: four or five "
+        "cards (five run with `tokens` only); other card counts and models refuse `tokens`."},
     {.key = "XEN_HOT", .flag = "--hot", .label = "Hot experts in VRAM", .group = Group::capacity, .kind = Kind::integer,
      .bounds = {.lo = 0, .empty_ok = true}, .names = kHotNames, .bind = bind<&serve::Options::hot>(), .value_hint = "N",
      .needs = {Capability::expert_tiering}, .moves_memory = true, .default_text = "",

@@ -54,7 +54,7 @@ int Model::calibrate_v_means(std::span<const int32_t> tokens) {
     throw std::logic_error("qwen38 model: calibrate_v_means before any graph is recorded (" + std::to_string(graphs_recorded()) +
                            " are: they keep the uncentred kernels)");
   const size_t sum_bytes = qs_.layers.size() * static_cast<size_t>(qs_.shape_of(0).hkv()) * k::kQsaDim * sizeof(float);
-  for (int c = 0; c < nc_; ++c) fab_.compute(c).memset(cards_[static_cast<size_t>(c)]->v_sum, 0, sum_bytes).wait();
+  for (int c = 0; c < na_; ++c) fab_.compute(c).memset(cards_[static_cast<size_t>(c)]->v_sum, 0, sum_bytes).wait();  // (TP5: the attention cards)
   const int keep_slot = slot_;
   {
     const GraphsOff off(*this, opt_.graphs, opt_.prefill_graphs);
@@ -63,7 +63,7 @@ int Model::calibrate_v_means(std::span<const int32_t> tokens) {
     v_calibrating_ = true;
     try {
       prefill(tokens.data(), static_cast<int>(tokens.size()));
-      for (int c = 0; c < nc_; ++c) fab_.compute(c).wait_and_throw();
+      for (int c = 0; c < nc_; ++c) fab_.compute(c).wait_and_throw();  // (every card ran the prompt)
     } catch (...) {
       v_calibrating_ = false;
       throw;
@@ -79,16 +79,16 @@ int Model::calibrate_v_means(std::span<const int32_t> tokens) {
 
 void Model::set_v_means(int rows) {
   const size_t layers = qs_.layers.size();
-  // the sums of every card: a kv head's means come from the lowest card that holds it (the pair of the heads' split
-  // holds the same bits that way, whatever their sums)
-  std::vector<std::vector<float>> sums(static_cast<size_t>(nc_));
-  for (int c = 0; c < nc_; ++c) {
+  // the sums of every attention card (na_: TP5's fifth card holds no QSA layer): a kv head's means come from the lowest
+  // card that holds it (the pair of the heads' split holds the same bits that way, whatever their sums)
+  std::vector<std::vector<float>> sums(static_cast<size_t>(na_));
+  for (int c = 0; c < na_; ++c) {
     const size_t n = layers * static_cast<size_t>(qs_.shape_of(c).hkv()) * k::kQsaDim;
     sums[static_cast<size_t>(c)].resize(n);
     fab_.compute(c).memcpy(sums[static_cast<size_t>(c)].data(), cards_[static_cast<size_t>(c)]->v_sum, n * sizeof(float)).wait();
   }
   auto sum_of = [&](int kv_head, size_t layer, int d) {
-    for (int c = 0; c < nc_; ++c) {
+    for (int c = 0; c < na_; ++c) {
       const k::QsaShape s = qs_.shape_of(c);
       if (kv_head >= s.kv0() && kv_head < s.kv0() + s.hkv())
         return sums[static_cast<size_t>(c)][(layer * static_cast<size_t>(s.hkv()) + static_cast<size_t>(kv_head - s.kv0())) * k::kQsaDim +
@@ -96,7 +96,7 @@ void Model::set_v_means(int rows) {
     }
     throw std::logic_error("qwen38 model: no card holds kv head " + std::to_string(kv_head));
   };
-  for (int c = 0; c < nc_; ++c) {
+  for (int c = 0; c < na_; ++c) {
     const k::QsaShape s = qs_.shape_of(c);
     const int hkv = s.hkv();
     std::vector<float> mean(layers * static_cast<size_t>(hkv) * k::kQsaDim);

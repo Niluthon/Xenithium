@@ -19,7 +19,7 @@
 
 namespace xenithium::util {
 
-inline constexpr int kCardSpansMax = 4;  // the most cards a setup runs on
+inline constexpr int kCardSpansMax = 5;  // the most cards a setup runs on (qwen38 TP5: the routed experts on five)
 
 struct CardSpan {
   int start = 0, len = 0;
@@ -64,7 +64,7 @@ namespace card_spans_detail {
 [[nodiscard]] constexpr CardSpans card_spans(int size, int piece, int minimum, std::span<const uint32_t> weights) {
   namespace d = card_spans_detail;
   const int cards = static_cast<int>(weights.size());
-  if (cards < 1 || cards > kCardSpansMax) throw std::invalid_argument("card_spans: 1 to 4 cards");
+  if (cards < 1 || cards > kCardSpansMax) throw std::invalid_argument("card_spans: 1 to 5 cards");
   if (size < 0 || piece < 1 || size % piece != 0 || minimum < 0) throw std::invalid_argument("card_spans: a size of whole pieces, a minimum of 0 or more");
   const int64_t units = size / piece, least = (int64_t{minimum} + piece - 1) / piece;
   if (least * cards > units) throw std::invalid_argument("card_spans: the size does not hold every card's minimum");
@@ -100,8 +100,8 @@ namespace card_spans_detail {
 
 // The equal split of `size` over `cards` cards in pieces of `piece`: card_spans with every weight alike.
 [[nodiscard]] constexpr CardSpans even_card_spans(int size, int piece, int cards) {
-  if (cards < 1 || cards > kCardSpansMax) throw std::invalid_argument("even_card_spans: 1 to 4 cards");
-  constexpr std::array<uint32_t, kCardSpansMax> alike{1, 1, 1, 1};
+  if (cards < 1 || cards > kCardSpansMax) throw std::invalid_argument("even_card_spans: 1 to 5 cards");
+  constexpr std::array<uint32_t, kCardSpansMax> alike{1, 1, 1, 1, 1};
   return card_spans(size, piece, 0, std::span<const uint32_t>(alike.data(), static_cast<size_t>(cards)));
 }
 
@@ -157,6 +157,8 @@ inline constexpr uint32_t kThreeToFive[] = {3, 5};
 static_assert(card_spans(7, 1, 0, kEqualPair) == CardSpans{.of = {{{0, 3}, {3, 4}}}, .cards = 2});
 static_assert(card_spans(5, 1, 0, kEqualFour) == CardSpans{.of = {{{0, 1}, {1, 1}, {2, 1}, {3, 2}}}, .cards = 4});
 static_assert(card_spans(640, 64, 0, kEqualPair) == CardSpans{.of = {{{0, 320}, {320, 320}}}, .cards = 2});
+// Five cards (qwen38 TP5): Flash-Next's 640 expert columns in 16-column tiles, 128 per card.
+static_assert(even_card_spans(640, 16, 5) == CardSpans{.of = {{{0, 128}, {128, 128}, {256, 128}, {384, 128}, {512, 128}}}, .cards = 5});
 // Unequal weights: the nearest whole pieces (640 columns in 64-column pieces at 3 : 2 are 384 : 256).
 static_assert(card_spans(640, 64, 0, kThreeToTwo) == CardSpans{.of = {{{0, 384}, {384, 256}}}, .cards = 2});
 static_assert(card_spans(10, 1, 0, kThreeToTwo) == CardSpans{.of = {{{0, 6}, {6, 4}}}, .cards = 2});

@@ -2519,7 +2519,7 @@ int Model::logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<
 void Model::draft_sampling(int slot, uint64_t key, uint64_t pos, float inv_t) {
   if (!mtp_loaded_ || slot < 0 || slot >= slots_ || !h_noise_) return;
   wait_meta_evs();
-  h_noise_[slot] = {key, pos, inv_t, {0.0f, 0.0f, 0.0f}};
+  h_noise_[slot] = {key, pos, inv_t};
   noise_any_ = false;
   for (int s = 0; s < slots_; ++s) noise_any_ |= (h_noise_[s].inv_t > 0.0f);
 }

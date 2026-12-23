@@ -51,6 +51,9 @@ constexpr Choice kQsaPrefillChoices[] = {{"auto", "auto (xmx where it is built)"
 constexpr Choice kQsaPrefillRowsChoices[] = {{"auto", "auto (256 on xmx, 64 on simd)"}, {"64"}, {"256"}, {"1024"}, {"4096"}};
 constexpr std::string_view kQsaPrefillRowsWords[] = {"auto"};
 
+constexpr Choice kPfWire16Choices[] = {{"", "auto (half on five cards, bf16 below)"}, {"half", "half (IEEE half, 11 significant bits)"},
+                                           {"bf16", "bf16 (8 significant bits)"}};
+constexpr Choice kPfMoeBf16Choices[] = {{"", "auto (16 bits with the 16-bit prompt wire on five cards)"}, {"1", "16 bits"}, {"0", "fp32"}};
 constexpr Setting kEntries[] = {
     {.key = "XEN_PREFILL_MOE", .flag = "--prefill-moe", .label = "Prefill experts", .group = Group::numerics, .kind = Kind::choice,
      .bounds = {.choices = kPrefillMoeChoices}, .bind = bind<&serve::Options::prefill_moe>(), .value_hint = "auto|w4a8|w4a16|w4a16-fast",
@@ -498,8 +501,8 @@ constexpr Setting kEntries[] = {
          "`auto`  `xmx` where it is built for the card's shape, else `simd`\n"
          "`simd`  widens the stored KV to bf16 and multiplies in bf16\n"
          "`xmx`  multiplies the stored int8 / int4 KV codes on integer XMX (needs `XEN_KV` int8 or int8-v4 and 6, 8 or 12 query heads per KV "
-         "head on a card, or `XEN_KV_SPLIT` tokens with one KV head and its 12: Qwen4 on one or two cards, Flash-Next on one, two or four; "
-         "the server refuses it otherwise)\n"
+         "head on a card, or `XEN_KV_SPLIT` tokens with one KV head and its 12: Qwen4 on one or two cards, Flash-Next on one, two, four or "
+         "five; the server refuses it otherwise)\n"
          "\n"
          "Gives (xmx): + prompt reading speed.\n"
          "Takes (xmx): - VRAM for the queries' codes (allocated before the KV pool); its own rounding: not the same output as `simd`.\n"
@@ -516,6 +519,57 @@ constexpr Setting kEntries[] = {
          "Gives (more): + prompt reading speed.\n"
          "Takes (more): - VRAM for the attention's partial results (`simd`) or the queries' codes (`xmx`) of that many rows (allocated before the KV pool).\n"
          "Output: identical at any value."},
+    {.key = "XEN_DEC_WIRE16", .label = "Decode sums in 16 bits (five cards)", .group = Group::numerics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .output = Output::numerics,
+     .default_text = "1",
+     .brief = "qwen38 on five cards: what the cards send each other for every layer's sum while generating.\n"
+         "\n"
+         "`1`  16-bit halves (11 significant bits per operand); the default, also when empty\n"
+         "`0`  fp32, as on four cards\n"
+         "\n"
+         "Gives (1): + generation speed with several streams: half the bytes between the cards.\n"
+         "Takes (1): - a small numerics change against the fp32 sums.\n"
+         "Needs: five cards (XEN_Q38_TP 5); other card counts send fp32 whatever this says."},
+    {.key = "XEN_PF_WIRE16", .label = "Prompt wire's 16-bit encoding", .group = Group::numerics, .kind = Kind::choice, .bounds = {.choices = kPfWire16Choices, .empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .output = Output::numerics,
+     .brief = "qwen38: how the 16-bit prompt wire (XEN_PREFILL_WIRE bf16) encodes each operand. Empty: `half` on five cards, `bf16` below.\n"
+         "\n"
+         "`half`  IEEE half, 11 significant bits\n"
+         "`bf16`  bfloat16, 8 significant bits (the only encoding below five cards)\n"
+         "\n"
+         "Gives (half): + answers closer to the fp32 wire's at the same bytes and speed.\n"
+         "Note: `half` below five cards is refused at load."},
+    {.key = "XEN_PF_MOE_BF16", .label = "Prompt expert sums in 16 bits", .group = Group::numerics, .kind = Kind::choice, .bounds = {.choices = kPfMoeBf16Choices, .empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .output = Output::numerics, .hidden = true,
+     .brief = "qwen38: whether the prompt calls' expert partial sums travel in 16 bits like the attention's.\n"
+         "\n"
+         "`empty`  16 bits with the 16-bit prompt wire on five cards, fp32 otherwise\n"
+         "`1`  16 bits on any card count\n"
+         "`0`  fp32\n"
+         "\n"
+         "Gives (16 bits): + prompt reading speed.\n"
+         "Takes (16 bits): - a small numerics change."},
+    {.key = "XEN_QSA_PREP_REG", .label = "QSA key / value prep: low-level kernel", .group = Group::numerics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .output = Output::numerics,
+     .default_text = "1",
+     .brief = "qwen38 with an 8-bit KV cache (XEN_KV int8 / int8-v4): the kernel that norms, rotates and stores a row's queries, keys, values "
+         "and index keys in every sparse-attention layer runs one thread per head with the head in registers, instead of 256 items per head "
+         "with work-group reductions. Empty or `1`: on; `0`: the previous kernel. Every path that stores a row (generation, prompt reading, "
+         "draft trees) uses the same kernel, so one server never mixes the two.\n"
+         "\n"
+         "Gives: + generation speed (5 us a launch instead of 12, 13 launches a single-stream step).\n"
+         "Output: a numerics setting: the norm's sum is taken in another order and its reciprocal root is the IEEE one, so the stored codes "
+         "can differ in the last bit; the checks gave the same answers on and off."},
+    {.key = "XEN_QSA_XMX_WHOLE", .label = "XMX prompt attention split by tokens: one launch", .group = Group::numerics, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::qsa_prompt}, .output = Output::numerics,
+     .default_text = "1",
+     .brief = "qwen38 with `XEN_QSA_PREFILL` xmx and `XEN_KV_SPLIT` tokens (four and five cards): the integer-XMX prompt attention runs "
+         "every row of a call in one launch after the call's block selection, with the queries' codes made inside the kernel and the "
+         "int8-v4 values' weights in 16-bit codes. Empty or `1`: on; `0`: the general XMX kernel by batches of `XEN_QSA_PREFILL_ROWS` "
+         "rows.\n"
+         "\n"
+         "Gives: + prompt reading speed (five cards, 8K chunks: a chunk's attention 120.5 against 131.1 ms, about 2% of a long prompt).\n"
+         "Output: a numerics setting: the two kernels round the attention weights differently."},
 };
 
 }  // namespace

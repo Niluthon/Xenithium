@@ -36,17 +36,25 @@ class HeadCands {
   // candidates decide it on the host (core::BatchEngine::masked_cands, selected).
   int run(const std::vector<const float *> &logits, int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals,
           const uint64_t *const *masks = nullptr, int64_t vocab = 0);
+  // The same launches without masks, submitted without waiting (behind the step that writes the rows): the next run of
+  // the same (rows, T) without a mask only waits and unpacks; a masked one selects again. drop() forgets them (the rows
+  // are about to be written again).
+  void queue(const std::vector<const float *> &logits, int rows, int T) { submit(logits, rows, T, false); }
+  void drop() { queued_ = false; }
 
  private:
   Fabric &fab_;
   int vpc_, rows_;
   std::vector<void *> scratch_;
   std::vector<int32_t *> tiles_;
-  std::vector<float *> vals_;
   int32_t *host_tiles_ = nullptr;  // pinned [cards][rows][kHeadTilesMax]
   float *host_vals_ = nullptr;     // pinned [cards][rows][kHeadTilesMax][16]
   std::vector<uint16_t *> masks_;  // per card [rows][vpc / 16]: each tile's allowed columns
   uint16_t *host_masks_ = nullptr;  // pinned [cards][rows][vpc / 16]
+  bool queued_ = false;            // queue()'s launches are in flight or done for (q_rows_, q_T_)
+  int q_rows_ = 0, q_T_ = 0;
+  std::vector<sycl::event> q_ev_;  // [card] the last launch (the gather)
+  void submit(const std::vector<const float *> &logits, int rows, int T, bool masked);  // masked: under host_masks_
 };
 
 }  // namespace xenithium::arch

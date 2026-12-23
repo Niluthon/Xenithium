@@ -112,6 +112,11 @@ struct MoeRowsWire {
   int rows_max = 0;
   uint64_t wait_cycles = rt::wait_bound_cycles(4000);  // >= 4 s (a chunk's launches are long)
   bool split = false;  // no exchange here; combine leaves the card's fp32 sum in MoeRowsScratch:part
+  // Not with split: every card's operand of the sum at the value the split sums' 16-bit wire gives it (PairSplit::bf16:
+  // 1 = rounded to bf16; with PairSplit::half: 2 = to the IEEE half), its own partial included. The exchange then
+  // writes the bits of that split sum for the same rows, so a row's bits do not depend on which of the two sums the
+  // size of its call selects. 0 = fp32 operands. Every card sets it alike.
+  int w16 = 0;
   // Split only: the peer's rows of part are combined first and sent (pair_split_send) while
   // the shared expert and the own rows run; the caller then calls pair_split_finish.
   const PairSplitSend *send = nullptr;
@@ -156,7 +161,7 @@ sycl::event moe_rows_gate_up(sycl::queue &q, const MoeShape &s, int max_segs, co
 // The W4A16 down on two tiles per item (moe_rows_gu.cpp, 256 GRF); hidden % 32.
 sycl::event moe_rows_down2(sycl::queue &q, const MoeShape &s, int max_segs, const MoeWeights &w, const MoeRowsScratch &sc);
 // The work-group-per-block W4A16 gate_up and down over MoeRowsScratch:blk (moe_rows_gu.cpp, 256 GRF).
-// moe_rows_blk_shape: this card's columns and k take them (16-column tile pairs per card 8, 10, 16 or 20; hidden % 32;
+// moe_rows_blk_shape: this card's columns and k take them (16-column tiles per card 6, 8, 10, 16, 20 or 32; hidden % 32;
 // down pieces of at most 10 per card).
 bool moe_rows_blk_shape(const MoeShape &s);
 sycl::event moe_rows_gate_up_blk(sycl::queue &q, const MoeShape &s, int max_blks, const moe_bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc);

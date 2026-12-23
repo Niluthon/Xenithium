@@ -138,6 +138,9 @@ struct DenseSpec {
   // QSA k / v: 2 kv heads); with fewer heads than cards, card c takes head c x append_heads / cards whole (TP4: cards
   // 2h and 2h + 1 hold kv head h), else its own 1/cards. 0 = the plain split.
   int append_heads = 0;
+  // The same for this tensor's own rows: `row_heads` heads of rows, and with fewer heads than cards each card takes its
+  // head whole (the DFlash drafter's k_proj at 2 kv heads on four cards). 0 = the plain split.
+  int row_heads = 0;
   // qwen38 TP4 with the KV split by tokens (kernels/attention/qsa.hpp): under a rows split, after this card's own rows
   // and before the appended ones, the first `peer_keep` rows of every `peer_block` rows of the partner's (card ^ 1) slice
   // (the partner's q heads without their gates: blocks of q | gate = 512 rows, keep 256). 0 = none.
@@ -152,11 +155,14 @@ struct DenseSpec {
   // rows of this tensor and the same rows of every appended tensor (which must have as many rows); under Split::cols
   // the k columns. One span per card that together tile the dimension, in whole 16-row tiles or, for an int4 matrix's
   // k, whole 128-k groups (util::card_spans_tile). No table (cards 0) = the equal parts. A row split by spans takes
-  // no sections, row_ranges, append_heads or peer rows.
+  // no sections, row_ranges, append_heads, row_heads or peer rows.
   util::CardSpans spans{};
   std::string key;  // the store's name for it (empty = name): one tensor stored twice under two names
   bool w4_mse = false;  // w4r: the scale by an MSE clip search (alpha 0.70..1.0 of the RTN scale), not plain RTN
   int dense_bytes = 2;  // w4d only: the dense precision 1 = int8 per row, 2 = bf16
+  // Placed on the first `cards` cards only, split (or replicated) over them as at that card count; 0 = every card.
+  // qwen38 TP5: attention (GDN, QSA) on four of five cards, the rest over all five.
+  int cards = 0;
 };
 
 // DenseSpec:row_ranges under a rows split: the source row ranges card `card` of `cards` holds (its contiguous 1/cards

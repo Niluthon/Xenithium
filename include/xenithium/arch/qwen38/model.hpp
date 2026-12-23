@@ -54,6 +54,7 @@
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/kv_lend.hpp"
 #include "xenithium/model/placement.hpp"
+#include "xenithium/util/card_pool.hpp"
 #include "xenithium/model/expert_cache.hpp"
 #include "xenithium/model/kv_pages.hpp"
 #include "xenithium/rt/fabric.hpp"
@@ -82,10 +83,15 @@ inline constexpr double kGraphRoomMiB = 64;
 // kGraphKeepMin); from there it is held: one out per new graph.
 inline constexpr int kGraphRoomEvict = 2;
 inline constexpr int kGraphKeepNum = 3, kGraphKeepDen = 4, kGraphKeepMin = 16;
-// kMaxCards: the most cards the model runs on (TP4); per-card arrays hold this many entries. kPfSplitMinRows: a prefill
+// kMaxCards: the most cards the model runs on (TP5); per-card arrays hold this many entries. kPfSplitMinRows: a prefill
 // call's two-card sums (GDN, QSA, MoE) split over the cards from this many rows (the generic kPairSplitMinRows is 64),
 // with the same bits; calls of fewer rows stay on the rows wire.
-inline constexpr int kMaxCards = 4;
+inline constexpr int kMaxCards = 5;
+// TP5: GDN and QSA (their weights, KV and states) stay on four cards as at TP4; the fifth card runs every other module
+// (the mixers, the MoE's fifth of every expert, the shared expert's and lm_head's fifths, PLE) and adds a zero partial
+// to each attention sum (+ 0: the four cards' bits).
+inline constexpr int kAttnCardsMax = 4;
+inline constexpr int attn_cards(int cards) { return cards > kAttnCardsMax ? kAttnCardsMax : cards; }
 inline constexpr int kPfSplitMinRows = 24;
 // A prefill call's rows by owner (prefill.cpp, "rows by owner"). From kPfOwnerMinRows rows each row's residual streams
 // live on one card; below, every card holds every row (the copies' fixed cost exceeds the mixer rows saved). The call's
@@ -95,6 +101,10 @@ inline constexpr int kPfSplitMinRows = 24;
 // two of them (a live resume) may get fewer lanes. The MoE runs as one call over every lane under kPfMoeTwoCallRows
 // rows, else as two.
 inline constexpr int kPfOwnerMinRows = 128;  // (= kernels::kPairSplitSendMinRows: the modules send their partials from there)
+// Five cards run a call's rows by owner from fewer rows (Model::pf_owner_min_rows): under kPfOwnerMinRows the fifth
+// card's mixer rows and the one-thread submit of every card's launches cost more than the copies. The least the PLE
+// tail rule allows (prefill.cpp: an owner range holds half the conv ring).
+inline constexpr int kPfOwnerMinRowsFive = 80;
 // The layer-ahead fetch (ModelOptions::prefill_fetch) from this many rows in a call: a shorter call's layer computes for
 // less time than its copies take, and the copies hold up its sums' sends on the one copy engine (2,048-row calls: 1,806
 // -> 1,635 tok/s with the fetch, measured).
@@ -140,7 +150,8 @@ inline constexpr int kPfGraphRecordAt = 2;
 inline constexpr int kPfGraphsMax = 32;
 inline constexpr int kPfGraphSeenMax = 4096;  // shapes counted but not recorded yet (the count restarts past it)
 // A decode step's rows by owner (model.cpp, "a decode step's rows by owner"): at four cards, steps of at least this
-// many rows run each row's residual mixers on one card. Below it every card runs every row.
+// many rows run each row's residual mixers on one card. Below it every card runs every row. At five cards with the
+// 16-bit decode sums a step goes by owner only past the one-hop sum's rows (Model::dec_owner_min_).
 inline constexpr int kDecOwnerMinRows = 6;
 // The step bound (tokens) from which a step by owner selects the QSA indexer's blocks by owner rows.
 inline constexpr int kDecSelOwnerFrom = 8192;
@@ -278,6 +289,7 @@ struct ModelOptions {
   int dflash_dense_bytes = 1;     // its matrices: 1 = int8 per row, 2 = bf16
   int dflash_ctx_defer = 64;      // DFlashOptions::ctx_defer: a context-only pass's rows wait in a per-slot backlog
   double dflash_conf_cut = 0.02;  // DFlashOptions::conf_cut: one sequence keeps drafts while their confidence product holds
+  const arch::DraftFit *dflash_fit = nullptr;  // DFlashOptions::fit
   bool dflash_profile = false;    // DFlashOptions::profile (diagnostic: stage waits, no pass graphs)
   // Draft trees: DFlashOptions::tree (best-first tree nodes per pass, 1..7: a tree of the drafter's 8-row block; 0 =
   // chains), tree_cut, tree_seqs (sequences of a pass that draft trees), tree_temp (0 = by drafter). The verify then
@@ -305,8 +317,20 @@ struct ModelOptions {
   // Prefill: rows per prefill chunk (a multiple of 4; sizes the chunk buffers, allocated
   // before the placement: ~65 KB per row per card).
   int prefill_chunk = 512;
+  // Long cold prompts layer by layer over the cards instead of row by row (arch/qwen38/pipeline.cpp; four or five cards,
+  // the KV split by tokens): every card also holds a run of whole layers and reads the prompt through them, chunk after
+  // chunk, then hands the state and the KV to the cards that decode. Costs each card its layers' weights and experts a
+  // second time (Qwen4-35B-A3B: ~5 GiB), so KV pool. prefill_pipeline_from: the shortest prompt it reads;
+  // prefill_pipeline_context: the most tokens of one prompt (the stages' own KV; ordinary calls read what is past it).
+  bool prefill_pipeline = false;
+  int prefill_pipeline_from = 8192;
+  int64_t prefill_pipeline_context = 262144;
+  // Internal: a stage's model (one card, layers [stage_first, stage_first + stage_layers) of the checkpoint; 0 = the
+  // whole model). It reads prompt rows only: no head weights, the parent's embedding table (stage_embed).
+  int stage_first = 0, stage_layers = 0;
+  const void *stage_embed = nullptr;
   // Prefill attention at the 8-tile tiling (server --qsa-prefill): simd, or xmx (integer XMX: int8-v4 KV at 8 q heads
-  // per kv head; not the same bits as simd). qsa_prefill_rows (--qsa-prefill-rows): rows per attention launch, a
+  // per kv head, or int8 / int8-v4 KV split by tokens; not the same bits as simd). qsa_prefill_rows (--qsa-prefill-rows): rows per attention launch, a
   // multiple of kernels::kQsaRowsBatch up to the chunk (the same bits at any value); the partials (and xmx's q codes)
   // for that many rows are allocated before the KV pool.
   kernels::QsaPrefillAttn qsa_prefill = kernels::QsaPrefillAttn::simd;
@@ -502,9 +526,10 @@ struct StepProfile {
 // The rows a decode buffer holds at a widest step of step_rows (Model::buf_rows): at least the 64-row shape's, which
 // the narrower steps' kernels may read up to.
 [[nodiscard]] constexpr int step_buffer_rows(int step_rows) { return std::max(step_rows, kernels::kStepRows64); }
-// The DFlash drafter's options a load with these model options builds it with (its context: the features of the
-// target's step rows). The memory plan counts the drafter with the same options.
-[[nodiscard]] arch::DFlashOptions dflash_options_of(const ModelOptions &opt);
+// The DFlash drafter's options a load with these model options on `cards` cards builds it with (its context: the
+// features of the target's step rows; it runs on the attention cards: four of TP5's five). The memory plan counts the
+// drafter with the same options.
+[[nodiscard]] arch::DFlashOptions dflash_options_of(const ModelOptions &opt, int cards);
 // A dense store plan a load with these options reads, and how many matrices the options switched from int8.
 struct DensePlan {
   std::vector<model::DenseSpec> specs;
@@ -516,7 +541,8 @@ struct DensePlan {
 [[nodiscard]] DensePlan dense_plan_of(const model::Checkpoint &ck, const model::Arch &arch, const ModelOptions &opt, int cards);
 // The MTP drafter's (mtp_dense_plan with ModelOptions::mtp_bf16_tensors applied); kv_by_tokens: the target's KV split
 // by tokens (a kv head over more than one card).
-[[nodiscard]] DensePlan mtp_dense_plan_of(const model::Checkpoint &ck, const ModelOptions &opt, bool kv_by_tokens);
+// cards: the fabric's (TP5 keeps the drafter's attention on the four attention cards: DenseSpec::cards).
+[[nodiscard]] DensePlan mtp_dense_plan_of(const model::Checkpoint &ck, const ModelOptions &opt, bool kv_by_tokens, int cards);
 
 // The VRAM a load with these options allocates per card besides the dense weights, the KV pool's pages, the routed
 // experts (target and MTP layer) and the DFlash drafter itself (DFlash::vram), with every expert hot: the card that
@@ -533,6 +559,11 @@ struct ModelVram {
   size_t scratch_bytes{};
 };
 [[nodiscard]] ModelVram model_vram(const Config &cfg, const ModelOptions &opt, int cards);
+
+// The pipelined prefill's stages (pipeline.cpp): layers [first, first + layers) of `cfg` as a config of their own, and the
+// VRAM a stage takes on its card, in GiB (-1: the largest; 0 GiB: the options ask for none, or the load builds none).
+[[nodiscard]] Config stage_config(Config cfg, int first, int layers);
+[[nodiscard]] double prefill_stage_gib(const model::Checkpoint &ck, const model::Arch &arch, const Config &cfg, const ModelOptions &opt, int cards, int stage = -1);
 
 // What a load with these options sets aside per card out of the hot experts' VRAM when cold_total experts stay cold
 // before the set-aside (runtime_vram.hpp ColdBytes): `blobs` expert blobs of the card's blob_bytes each (the prompt
@@ -693,6 +724,13 @@ class Model {
   void snap_restore(int slot, int id);
   void snap_fork(int dst, int src, int id);
   void snap_free(int id);
+  // A snapshot from inside a prefill call (the engine's prefix cut without a call ending there). snap_arm(slot, pos):
+  // the slot's next prefill call, when it runs by owner rows and spans pos (a multiple of 64, 64+ rows into the call),
+  // also captures the state at pos: the bits a call ending there leaves. snap_take() right after that call stores it (an
+  // id; -1 = the store is full; -2 = nothing captured).
+  bool snap_inside() const;
+  void snap_arm(int slot, int64_t pos);
+  int snap_take();
   int64_t snap_pos(int id) const { return snaps_.at(static_cast<size_t>(id)).pos; }
   void snap_sync();  // every snapshot copy done (probes time them)
   const void *snap_host(int id, int c) const { return snaps_.at(static_cast<size_t>(id)).host[c]; }
@@ -737,6 +775,10 @@ class Model {
   // Each of the slot's last DFlash chain drafts' probability under the drafter (arch::DFlash::draft_probs; empty after
   // a tree or without the drafter).
   std::vector<float> draft_probs(int slot) const;
+  // one stream's drafts end where the fit says a row is no longer worth it: the block drafter drafts that step, by the
+  // fit, and the cut is of the size the fit's chances take (0.16; the drafter's own scores take 0.02, which cuts next to
+  // nothing here, so the adaptive depth stays)
+  [[nodiscard]] bool draft_cut_fitted() const { return dflash_ && opt_.dflash_fit && opt_.dflash_conf_cut >= 0.1 && !mtp_drafts(1); }
   const std::vector<int32_t> &draft_cands(int slot) const {
     static const std::vector<int32_t> none;
     return dflash_ ? dflash_->draft_cands(slot) : none;
@@ -771,6 +813,20 @@ class Model {
   // OTHER slots may run; nothing else may (no other prefill, no step on this slot). prefill_abort()
   // drops a pending call (the slot's state is then undefined: begin_sequence before reuse).
   void prefill_begin(const int32_t *tokens, int n, int32_t next_after = -1);
+  // The pipelined prefill (ModelOptions::prefill_pipeline) of the current slot's prompt tokens[0, n): the position it
+  // would read up to (0: not at all; the rest, at least a drafter window, is for ordinary calls), and the read up to
+  // `end`, whole or until `stop` (asked between chunks) says so. It returns where it ended: the slot is then as after a
+  // prefill call that ended there, and the read can go on from there while no other sequence's took its place. Not for
+  // images or a YaRN tier past the trained positions. prefill_bulk_warm_up: one read of `tokens`, repeated, so the first
+  // request does not pay the first launches.
+  int64_t prefill_bulk_end(const int32_t *tokens, int64_t n) const;
+  // prefill_bulk_stop: the last position up to `pos` where a read towards `end` can stop for a snapshot and go on (0: none
+  // worth it). prefill_bulk_restart: the read of all of tokens[0, n) (in YaRN tier `tier`) takes less time than ordinary
+  // calls from a cached prefix of `cached` tokens on.
+  int64_t prefill_bulk_stop(int64_t pos, int64_t end) const;
+  bool prefill_bulk_restart(const int32_t *tokens, int64_t n, int64_t cached, int tier) const;
+  int64_t prefill_bulk(const int32_t *tokens, int64_t end, const std::function<bool()> &stop = {});
+  void prefill_bulk_warm_up(std::span<const int32_t> tokens);
   bool prefill_advance(int layers);
   bool prefill_pending() const { return pf_run_ != nullptr; }
   void prefill_abort();
@@ -831,6 +887,15 @@ class Model {
   // the whole pass writes), for a step after which nothing drafts: no picks (draft_chain / draft_picks must not follow
   // it).
   void draft_pass1(const int32_t *next, int rows, bool kv_only = false);
+  // Before draft_pass1: draft_chains(rows, depth) (or draft_chain of the one row) will follow it. Pass 1 then sends
+  // the chain passes' segment records to the cards with its own, before anything is queued, and the chains' passes are
+  // submitted behind pass 1 without waiting for it (a record's copy from host memory waits until the card's queue is
+  // empty).
+  void draft_chain_ahead(const std::vector<int> &rows, int depth);
+  // Before draft_pass1, a step of several segments: the verify rows whose pass-1 picks will be read (a chain's first
+  // draft or a depth-1 draft; one row per drafting segment, in segment order). Pass 1 then runs its layer's back
+  // half for these rows only; draft_chain / draft_chains / draft_picks take the same rows as ever.
+  void draft_pick_rows(const std::vector<int> &rows);
   // Drafts after row `row` of the last pass 1 (counted over all its segments): d1 = its pick there,
   // then passes 2..depth (one row each on that row's slot, on the previous pass's state and draft).
   // Waits; returns depth tokens (fewer near the capacity).
@@ -911,8 +976,10 @@ class Model {
     int steps = 0;
     double ms[kMaxCards][StepProfile::kParts] = {};  // [card][part] per step
     double span[kMaxCards] = {};             // first -> last stamp per step
-    double moe[kMaxCards][4] = {};           // [card] MoE: router | route | experts (gate_up, down) | combine + all-reduce
+    double moe[kMaxCards][5] = {};           // [card] MoE: router | route | experts (gate_up, down) | combine + all-reduce
     double qsa[kMaxCards][static_cast<int>(kernels::QsaStage::kCount)] = {};  // [card][stage] QSA (kernels::qsa_stage_name)
+    double gdn[kMaxCards][4] = {};           // [card] GDN: qkvz | core | out | sum
+    double hc[kMaxCards][3] = {};            // [card] HC mixer: combine + norm | down | up + mix (+ share)
     int launches[kMaxCards][StepProfile::kParts] = {};  // [card][part] in the last replayed graph (its nodes; the stamps excluded)
     double ghz = 0;                          // the GPU timestamp clock (card 0, mean over the steps)
   };
@@ -932,6 +999,8 @@ class Model {
   // Each row's sampling candidates instead of the whole row: both cards' top T 16-column tiles by the bf16-rounded
   // maximum (arch::HeadCands), ids / vals [rows][n], n = 2 x T x 16 returned; vals as logits().
   int logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals, const uint64_t *const *masks = nullptr);
+  // The next verify_batch queues logits_cands(its rows, T)'s selection behind its step (StepModel::cands_ahead).
+  void cands_ahead(int T) { cands_ahead_T_ = T; }
   // Log-softmax statistics of the head's current rows on the cards (kernels/head/logprob.hpp):
   // rec = [card][rows][kLpRec] records, xt[r] = the bf16 logit of targets[r] (+inf where < 0: no
   // target). The head's rows: the last step / verify, or a prefill slice inside on_rows. Waits.
@@ -1038,7 +1107,8 @@ class Model {
   const std::vector<kernels::DenseWeights> *mtp_head();  // the int2 draft head per card, or null (the target's lm_head)
   // The drafter's lm_head + pick for its passes (the draft vocabulary head when loaded, else lm_pick).
   void mtp_lm_pick(int rows, const std::vector<const Head::bf16 *> &in, const std::vector<int32_t *> &tok, const std::vector<float *> &logits,
-                   int pass, int seg_rows, int slot_fixed);
+                   int pass, int seg_rows, int slot_fixed, int seg_block = -1);
+  void mtp_back(int rows);  // pass 1's back half on its gathered rows (Mtp::kBack)
   void mtp_noise_upload();  // Mtp::noise_host -> each card's noise table (before a pass that picks)
  public:
   int mtp_draft_vocab() const;  // the draft vocabulary's size (0 = the whole vocabulary)
@@ -1059,7 +1129,7 @@ class Model {
   static constexpr bool seg_key_replay(int key) { return (key & 8) != 0; }
   void submit_step(int rows, int seg_key, int bound);
   // A decode step's rows by owner (model.cpp, "a decode step's rows by owner")
-  bool dec_by_owner(int rows) const { return nc_ == kMaxCards && rows >= kDecOwnerMinRows; }
+  bool dec_by_owner(int rows) const { return nc_ >= kAttnCardsMax && rows >= dec_owner_min_; }
   void dec_owner_init();  // the owner sums' and the shared buffers' mailboxes (four cards)
   struct DecMixer;        // one mixer of a step on one card: the block it combines, its weights, its output
   kernels::HcEvents dec_mixer(int c, int rows, const DecMixer &m);  // .up = the card's last launch of it
@@ -1067,8 +1137,17 @@ class Model {
   void dec_feature(int c, int rows, int feature);  // a drafter feature (dflash_feature) into the step's features
   void dec_final_mix(int rows);                    // the final mixer; every card ends with every row
   struct PfRun;  // a prefill call between its parts (prefill.cpp)
+  struct Pipe;   // the pipelined prefill's stages (pipeline.cpp)
+  std::shared_ptr<Pipe> pipe_;
+  void pipe_init(double onednn_gib);  // (beside what the oneDNN route keeps free on a card)
+  void stage_begin();  // on a stage's model: an empty sequence on its slot
+  void pipe_hand_over(int stage, int slot, int64_t from, int64_t n, int gdn_parity);  // a stage's KV [from, n) and state onto the decode cards' slot
   void pf_start(const int32_t *tokens, int m, int row_base, const std::function<void(int, int)> &on_rows, int32_t next_after);
   void pf_layers(int count);  // the next `count` layers of the pending call
+  // pf_layers of a short call, each card's launches of every layer on its own host thread (prefill.cpp, "short calls by card")
+  bool pf_by_card() const;
+  void pf_layers_by_card(int count);
+  void pf_card_layers(int c, int l0, int l1);
   // Prompt-call graphs (prefill.cpp): the next `count` layers from a recorded graph when the call has one (recorded
   // here on the call's kPfGraphRecordAt-th run), else pf_layers. A recorded graph serves every call with the same key:
   // everything the layers' launches take from the host.
@@ -1102,11 +1181,14 @@ class Model {
   struct PfShared {  // one chunk buffer on every card: rows of row_bytes each
     void *bufs[kMaxCards] = {};
     size_t row_bytes = 0;
+    int tail = 0;  // > 0: only the last `tail` of each card's own rows (kernels::SplitShare::tail)
   };
   template <class BufOf>
   PfShared pf_shared(BufOf buf_of, size_t row_bytes);  // buf_of(Card &) = that card's buffer
   int pf_lane_count(int m) const;                // the lanes of a call of m rows; 0 = not by owner
+  int pf_owner_min_rows() const;                 // a call's rows go by owner from this many rows (kPfOwnerMinRows; five cards: fewer)
   bool pf_owner_cards() const;                   // this card count runs prompt calls by owner rows
+  kernels::PairSplit pf_att_split(const Card &K, const kernels::PairSplit &sp) const;  // (TP5: the silent fifth card)
   void pf_layers_owner(int count);
   void pf_owner_ple(int layer);                  // the PLE layer's block, each row on its owner
   void pf_ple_rows();                            // the pending call's PLE rows on the host, once (as the PLE layer is next)
@@ -1115,6 +1197,11 @@ class Model {
   std::vector<int64_t> ple_row_ids(const int32_t *tokens, int n, kernels::PleContext &ctx) const;
   void pf_owner_state();                         // every card gets the rows of the chunk's state that are read at the call's end
   bool pf_reads_every_row() const;               // the call's end reads every row (logprobs, on_rows, the MTP pass), not the last slice
+  bool pf_state_light() const;                   // ... or only what the drafter's pass by owner shares (pf_mtp_owner_front)
+  void pf_mtp_owner_front();                     // the drafter's front + attention mixer by owner and its shares (pf_finish)
+  // rows [a, b) of the drafter's front and attention mixer on card c (st: the chunk's state as the layers left it; the
+  // front's output goes over the combined rows, res[cur ^ 1]: the layers' rows stay)
+  kernels::HcEvents mtp_front_rows(int c, int a, int b, const kernels::HcState &st);
   void pf_lane_mixers(int layer, PfMixer which); // per lane: its pending sum, the mixer on each card's own rows, the output shared
   void pf_lane_attention(int lane, int layer);   // GDN or QSA over the lane's rows; its sum stays pending
   void pf_lanes_moe(int lane0, int count, int layer);  // one MoE call over `count` lanes' rows; each lane's sum stays pending
@@ -1138,6 +1225,26 @@ class Model {
   // What reads a lane's shared rows (the profile's split of their waits); qsa_select = the top-512 selection's rows.
   enum class PfReader { gdn, qsa, qsa_select, moe, ple, state, kCount };
   void pf_lane_wait(int lane, PfReader reader);  // each card waits for the other owners' rows of the lane's last share
+  // Four / five cards: each card's launches of a prompt call's phase from its own host thread (XEN_PF_THREADS, on by
+  // default): pf_par() when the call runs no diagnostic that reads the cards' order on the host.
+  std::unique_ptr<util::CardPool> pf_pool_;
+  bool pf_par() const;
+  void pf_lane_feature(int lane, int layer, int c);  // a drafter feature's columns of the lane's rows on card c
+  template <class F>
+  void pf_each(F &&fn);  // fn(c) for every card: on the pool, else in order
+  struct PfLaneShareHost {  // a lane's share as the host sets it up (pf_lane_share_prep), then each card's launches
+    std::vector<PfShared> at_lane;
+    std::vector<kernels::SplitShare> shares;
+    int tail = 0;
+  };
+  void pf_lane_share_prep(int lane, std::span<const PfShared> sets, int tail, PfLaneShareHost &out);
+  void pf_lane_share_card(int lane, const PfLaneShareHost &sh, int c, const sycl::event *after);
+  void pf_lane_wait_card(int lane, int c);
+  void pf_lane_attention_card(int lane, int layer, int c, bool sel_owner, uint32_t sel_seq, uint64_t *sel_span);  // sel_span: null, or the
+  // selection wait's stamp words (XEN_PF_PROFILE=3)
+  void pf_lanes_attention(int layer);  // every lane's attention, each card's launches on its thread
+  void pf_moe_card(int lane0, int count, int layer, int c, int parity);
+  void pf_lanes_moe_all(int layer);    // every lane's MoE, each card's launches on its thread
   template <class PartOf, class OutOf>
   void pf_split_sum(PartOf part_of, OutOf out_of, bool add, int kind, const sycl::event *sent = nullptr);  // prefill.cpp
   void pf_split_wait();  // the pending split sum's peer rows (both cards), if any
@@ -1171,8 +1278,10 @@ class Model {
   // One drafter pass of `rows` rows at position pos: hidden[c] the input states (rows of hc x hidden),
   // ids[c] device token ids, picks into the pass's token slot.
   // segs: (slot, position of the segment's first row), seg_rows rows each, rows = segs * seg_rows.
+  // seg_sent: the pass's segment records are on the cards already (draft_chain_ahead): no copy, which would wait for
+  // the cards' queues to drain.
   void mtp_pass(int pass, int rows, const std::vector<const sycl::ext::oneapi::bfloat16 *> &hidden, const std::vector<const int32_t *> &ids,
-                const std::vector<std::pair<int, int64_t>> &segs, int seg_rows, bool kv_only = false);
+                const std::vector<std::pair<int, int64_t>> &segs, int seg_rows, bool kv_only = false, bool seg_sent = false);
   void mtp_submit(int pass, int rows, const std::vector<const sycl::ext::oneapi::bfloat16 *> &hidden, const std::vector<const int32_t *> &ids, int bound, int seg_rows,
                   bool kv_only = false);
   // Records a pass graph from the current host state at `bound` without running it (state unchanged).
@@ -1200,6 +1309,7 @@ class Model {
   // 2 = TP2 + the two-card sums; 4 = TP4, every matrix and expert in quarters, the four-card sums. Per-card arrays
   // below keep kMaxCards entries; only [0, nc_) are used.
   int nc_ = 2;
+  int na_ = 2;  // the cards that run attention (attn_cards(nc_))
   template <class F>
   auto per_card(F f) const {  // {f(0), .., f(nc_ - 1)}
     std::vector<decltype(f(0))> v;
@@ -1231,6 +1341,7 @@ class Model {
   void gdn_cap_stage(int layer, int rows);  // queues layer's copies (the step's submission)
   void gdn_cap_deliver();                   // after the step: fn per linear layer, in order
   std::unique_ptr<HeadCands> cands_;  // the sampling candidates (logits_cands)
+  int cands_ahead_T_ = 0;  // cands_ahead's hint for the next verify_batch (0 = none; one verify only)
   std::unique_ptr<PleTable> ple_tab_;
   HcSet hs_;
   MoeSet ms_;
@@ -1396,12 +1507,35 @@ class Model {
     MropeState mrope;        // Seq::mrope at the snapshot
     int gdn_par = 0;
     kernels::PleContext ple;
+    int64_t df_from = 0;     // Seq::df_from
     bool used = false;
     void *host[kMaxCards] = {};
   };
   std::vector<SnapRec> snaps_;
   int snap_cap_ = 0;
   void *snap_stage_[kMaxCards] = {};
+  // The in-call capture: a device buffer per card in snap_bytes' layout (the call's kernels write its pieces), the PLE
+  // ring's rows gathered from their owners (pinned host), each card's last copy into / out of the buffer, the armed
+  // position, and what the last armed call captured.
+  void *cap_buf_[kMaxCards] = {};
+  void *cap_ple_host_ = nullptr;
+  sycl::event cap_ev_[kMaxCards];
+  int cap_arm_slot_ = -1;
+  int pf_hc_rows_ = 0;  // the rows the prompt chunk's HC scratch holds (PrefillBytes::hc_rows)
+  int64_t cap_arm_pos_ = -1;
+  struct Capture {
+    bool ready = false;
+    int slot = 0, gdn_par = 0;
+    int64_t pos = 0, rope_delta = 0;
+    kernels::PleContext ple;
+    int64_t df_from = 0;
+    MropeState mrope;  // the sequence's M-RoPE positions at pos (PfRun::mr_snap)
+  };
+  Capture capt_;
+  // a piece of card c's capture: kind 0 = a GDN layer's S, 1 / 2 = its window 0 / 1, 3 = a QSA layer's ring, 4 = the PLE ring,
+  // 5 = the MTP layer's ring, 6 = the start of the DFlash drafter's rings
+  void *cap_piece(int c, int kind, int layer) const;
+  void cap_dflash_rings(int slot);  // the DFlash drafter's rings of the slot into the capture (prefix.cpp)
   int32_t *fork_pages_[kMaxCards] = {};
   std::vector<std::pair<void *, size_t>> snap_pieces(int c, int slot) const;  // the slot's state buffers on card c
   void snap_copy(int slot, SnapRec &r, bool save);
@@ -1423,6 +1557,8 @@ class Model {
     uint64_t path = 0;                 // the last commit's tree path word (rows.hpp kSegPath; 0 = a chain): the GDN replays it
     bool pf_committed = false;        // the last call on the slot was a prefill call (a snapshot may follow)
     bool broken = false;              // a prefill call of the slot was aborted (no live resume)
+    uint64_t bulk = 0;                // the pipelined read its rows came from (Pipe::read; 0: none)
+    int64_t df_from = 0;              // the first position whose context row the DFlash drafter's ring holds (a pipelined read writes none)
   };
   std::vector<Seq> seqs_;
   int slot_ = 0;
@@ -1495,17 +1631,42 @@ class Model {
   kernels::QsaScratch qsa_pair_region(const kernels::QsaScratch &sc, int region) const;
   uint32_t pf_split_seq_ = 0;  // the last sequence number on the split sums' flag lines
   uint64_t *pf_stamps_[kMaxCards] = {};  // XEN_PF_PROFILE=3 stamp words per card, allocated on first use
+  // XEN_PF_PHASES (diagnostic): each card's device time per threaded prompt phase, from a stamp before and after the
+  // card's launches of each phase (pf_each regions); printed per chunk by prefill()
+  uint64_t *pf_ph_[kMaxCards] = {};
+  std::vector<int> pf_ph_kind_;  // per region: 0 attention mixers, 1 GDN, 2 QSA, 3 MLP mixers, 4 MoE
+  int pf_ph_region(int kind);    // a region's index (its two stamp words per card), -1 when off
+  void pf_ph_stamp(int c, int region, int end);
+  void pf_ph_report();
   // XEN_PF_PROFILE=3: a queue per card with event times for the two stamps that measure the call's clock; the compute
   // queues stay as served (without event profiling)
   std::optional<sycl::queue> pf_clock_q_[kMaxCards];
   // XEN_DEC_PROFILE: decode stamp words per card, the marks of the step being recorded (part, word), totals
-  static constexpr int kDecStampWords = 1024;
+  static constexpr int kDecStampWords = 2048;
   // Marks below 0 (dec_marks_; -1 = the step's start) stamp inside a module: the MoE layer's router | route | experts
   // (kMarkMoe - j, j < kMoeStamped) and the QSA layer's stages before o_proj (kMarkQsa - stage, stage < kQsaStamped).
-  static constexpr int kMoeStamped = 3;
+  static constexpr int kMoeStamped = 4;
   static constexpr int kMarkMoe = -2, kMarkMoeLast = kMarkMoe - (kMoeStamped - 1);
   static constexpr int kMarkQsa = kMarkMoeLast - 1, kMarkQsaLast = kMarkQsa - (kernels::kQsaStamped - 1);
+  static constexpr int kGdnStamped = 3, kHcStamped = 2;
+  static constexpr int kMarkGdn = kMarkQsaLast - 1, kMarkGdnLast = kMarkGdn - (kGdnStamped - 1);
+  static constexpr int kMarkHc = kMarkGdnLast - 1, kMarkHcLast = kMarkHc - (kHcStamped - 1);
   bool dsprof_ = false;
+  // XEN_DEC_PF bits (L2 prefetch beside latency-bound launches, kernels' L2Pf): 1 GDN out beside the core, 2 the MLP
+  // mixer's up beside the attention sum, 4 the next attention mixer's up beside the MoE combine, 8 also the
+  // next layer's first projection's head (XEN_DEC_PF_HEAD_MB, default 3)
+  int dec_pf_ = 0;
+  int dec_pf_head_mb_ = 3;
+  uint32_t dec_pf_items_ = 32;  // XEN_DEC_PF_ITEMS
+  // XEN_C4_ROUTE (TP5): the router logits of a step of up to 5 rows (the 4- and 8-row shapes, not by owner) travel from
+  // the fifth card to the attention cards (kernels::MoeScratch::lg_put / lg_take); lg_inbox_: each attention card's
+  // logits inbox, 2 x kMoeLogitsRows x lg_n_ words
+  bool c4_route_ = false;
+  // The rows from which a decode step goes by owner (dec_by_owner): kDecOwnerMinRows, or at five cards with the 16-bit
+  // decode sums one past kernels::penta_one_rows() (dec_owner_init)
+  int dec_owner_min_ = kDecOwnerMinRows;
+  uint32_t *lg_inbox_[4] = {};
+  int lg_n_ = 0;
   uint64_t *dec_stamps_[kMaxCards] = {};
   std::vector<std::pair<int, int>> dec_marks_[kMaxCards];
   std::vector<int64_t> dec_nodes_[kMaxCards];  // the recording graph's node count at each mark (-1: not counted)

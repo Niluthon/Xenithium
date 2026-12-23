@@ -15,8 +15,8 @@ namespace xenithium::arch::qwen38 {
 namespace {
 const std::string kP = "model.language_model.";
 // The pick wire's inbox: both hops' regions (kernels::kPickWireWords4 words each way).
-constexpr size_t kPickInboxBytes = 4096;
-static_assert(static_cast<size_t>(kernels::kPickWireWords4) * 4 <= kPickInboxBytes, "the pick inbox holds both hops' regions");
+constexpr size_t kPickInboxBytes = 8192;
+static_assert(static_cast<size_t>(kernels::kPickWireWords5) * 4 <= kPickInboxBytes, "the pick inbox holds every region (five cards: four)");
 }  // namespace
 
 int Head::lora_ld_of(const Config &cfg) { return std::max(cfg.hc_lowrank, hc_down_ld(cfg)); }
@@ -52,13 +52,13 @@ size_t Head::Bytes::card_bytes() const {
   return sum;
 }
 
-Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, int buf_rows, int rescore)
+Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, int buf_rows, int rescore, const void *stage_embed)
     : fab_(fab), buf_rows_(buf_rows), rescore_(rescore) {
   if (rescore < 0 || rescore > kernels::kHeadTilesMax) throw std::invalid_argument("qwen38 head: rescore 0.." + std::to_string(kernels::kHeadTilesMax) + " tiles");
   if (buf_rows < 1 || buf_rows > kRows) throw std::invalid_argument("qwen38 head: buffers of 1.." + std::to_string(kRows) + " rows, got " + std::to_string(buf_rows));
   hc_ = qwen38::hc_shape(cfg);
   const int C = static_cast<int>(fab.size());
-  if (C != 1 && C != 2 && C != 4) throw std::runtime_error("qwen38 head: the pick wire runs on 1, 2 or 4 cards");  // 4 cards: two hops
+  if (C != 1 && C != 2 && C != 4 && C != 5) throw std::runtime_error("qwen38 head: the pick wire runs on 1, 2, 4 or 5 cards");  // 4: two hops; 5: card 4 via card 0
   if (cfg.vocab % (16 * C)) throw std::runtime_error("qwen38 head: vocab does not split into 16-row tiles per card");
   vpc_ = vocab_per_card_of(cfg, C);
   const int W = hc_.width(), R = hc_.lowrank;
@@ -68,14 +68,20 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, int bu
   ev_.resize(static_cast<size_t>(C));
   for (int c = 0; c < C; ++c) {
     auto get = [&](const std::string &n) -> const load::DeviceTensor & { return dense.at(c, n); };
-    embed_.push_back(reinterpret_cast<const bf16 *>(get(kP + "embed_tokens.weight").ptr));
+    embed_.push_back(static_cast<const bf16 *>(stage_embed ? stage_embed : get(kP + "embed_tokens.weight").ptr));
     kernels::HcWeights m;
     m.norm = reinterpret_cast<const bf16 *>(get(kP + "hyper_connection_mixer.hc_norm.weight").ptr);
     // the final mixer streams past L2 at 1-8 rows (read once a step); lm_head loads through L2: past it, it read slower
     m.down = kernels::streamed(get(kP + "hyper_connection_mixer.input_mix_weight_down.weight").dense());
     m.up = kernels::streamed(get(kP + "hyper_connection_mixer.input_mix_weight_up.weight").dense());
     mix_.push_back(m);
-    lm_.push_back(get("lm_head.weight").dense());
+    if (stage_embed) {  // a prefill stage computes no logits
+      kernels::DenseWeights none;
+      none.n = vpc_, none.k = cfg.hidden;
+      lm_.push_back(none);
+    } else {
+      lm_.push_back(get("lm_head.weight").dense());
+    }
     if (lm_.back().n != vpc_ || m.down.n != R || m.up.n != W) throw std::runtime_error("qwen38 head: unexpected weight shapes");
     if (rescore_) {
       lm4_.push_back(lm_mat(get(kHeadW4Key)));
@@ -123,8 +129,10 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, int bu
     q.memset(k.s, 0, z.s);
     q.memset(k.out, 0, z.out);
     if (C > 1) {
-      k.wire.peer_inbox = cards_[static_cast<size_t>(c ^ 1)].wire.inbox;
-      if (C == 4) k.wire.peer2_inbox = cards_[static_cast<size_t>(c ^ 2)].wire.inbox;  // the second hop
+      if (c < 4 || C < 4) k.wire.peer_inbox = cards_[static_cast<size_t>(c ^ 1)].wire.inbox;
+      if (C >= 4 && c < 4) k.wire.peer2_inbox = cards_[static_cast<size_t>(c ^ 2)].wire.inbox;  // the second hop
+      if (C == 5 && c == 0) k.wire.sat = 1, k.wire.sat_inbox = cards_[4].wire.inbox;  // card 0 takes card 4's key first, sends it the max last
+      if (C == 5 && c == 4) k.wire.sat = 2, k.wire.sat_inbox = cards_[0].wire.inbox;
       std::vector<uint32_t> empty(z.wire_inbox / sizeof(uint32_t), kernels::kMailEmpty);
       q.memcpy(k.wire.inbox, empty.data(), z.wire_inbox);
       q.memset(k.wire.step, 0, z.wire_step);
@@ -169,10 +177,10 @@ void Head::final_mix(int rows, const std::vector<bf16 *> &block, kernels::HcPath
 
 void Head::final_mix_own(int rows, const std::vector<bf16 *> &block) {
   const size_t C = cards_.size();
-  if (static_cast<int>(C) != kernels::kWireCardsMax || rows < kernels::kOwnerMinRows || block.size() != C)
-    throw std::invalid_argument("qwen38 head: rows by owner need four cards, 4+ rows and every card's block");
+  if ((C != 4 && C != 5) || rows < static_cast<int>(C) || block.size() != C)
+    throw std::invalid_argument("qwen38 head: rows by owner need four or five cards, a row per card and every card's block");
   for (size_t c = 0; c < C; ++c) {
-    const auto e = kernels::hc_mixer_at(fab_.compute(c), hc_, kernels::owner_rows(static_cast<int>(c), rows), cards_[c].st, block[c], mix_[c],
+    const auto e = kernels::hc_mixer_at(fab_.compute(c), hc_, kernels::owner_rows(static_cast<int>(c), rows, static_cast<int>(C)), cards_[c].st, block[c], mix_[c],
                                         scratch(static_cast<int>(c)), cards_[c].out);
     ev_[c].norm = e.norm;
     ev_[c].down = e.down;
@@ -185,7 +193,7 @@ void Head::lm_pick(int rows, const kernels::SteerRowBias *bias) {
   for (size_t c = 0; c < C; ++c) {
     auto &q = fab_.compute(c);
     Card &k = cards_[c];
-    if (!rescore_) {
+    if (!rescore_ || rows > kernels::kStepRows32) {  // (the int4 score kernel takes up to 32 rows)
       ev_[c].lm = kernels::dense_gemm(q, rows, k.out, lm_[c], k.logits);
       continue;
     }

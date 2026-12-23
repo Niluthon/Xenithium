@@ -21,6 +21,7 @@
 #include "xenithium/kernels/linear_attention/gdn_scan.hpp"
 #include "xenithium/kernels/moe/moe_rows.hpp"
 #include "xenithium/kernels/pack.hpp"
+#include "xenithium/util/env.hpp"
 
 namespace xenithium::arch::qwen38 {
 
@@ -36,7 +37,7 @@ constexpr size_t kKvVectors = 2;
 // A kernel shape on card `card` (the size functions take the card's own shape, as the load's shape_of(c)).
 template <class Shape>
 Shape on_card(Shape s, int card) {
-  s.card = card;
+  s.card = card < s.cards ? card : s.cards - 1;  // (TP5: the attention shapes' four cards; the fifth sized as the fourth)
   return s;
 }
 
@@ -50,7 +51,7 @@ ModelVram card_vram(const Config &cfg, const ModelOptions &opt, const ModelDims 
   ModelVram v{.state_bytes = dec.state_bytes() + pf.state_bytes(),
               .scratch_bytes = dec.scratch_bytes() + pf.scratch_bytes() + Head::bytes_of(cfg, d.cards, d.buf_rows, opt.head_rescore).card_bytes() +
                                HeadCands::card_bytes(d.vocab_per_card, d.buf_rows)};
-  if (d.cards == kMaxCards) v.scratch_bytes += dec_owner_bytes(d).card_bytes();
+  if (d.cards >= kAttnCardsMax) v.scratch_bytes += dec_owner_bytes(d).card_bytes();
   if (pf_gdn_owner_on(cfg, opt, d.cards)) v.scratch_bytes += gdn_owner_bytes(d).card_bytes();
   // every expert hot: the cold flags only for the MoE CPU path (cold_vram counts them for the stage and the fetch)
   if (cold_flags_on(opt, false, false)) v.scratch_bytes += page(cold_bytes(cfg, opt, d.cards).cold_flags);
@@ -62,12 +63,20 @@ ModelVram card_vram(const Config &cfg, const ModelOptions &opt, const ModelDims 
   }
   if (!opt.dflash_dir.empty() && !opt.calib) {
     const DFlashConfig dc = DFlashConfig::load(opt.dflash_dir);
-    const DFlashRowBytes r = dflash_row_bytes(cfg, opt, d.cards, dc.kv_heads, dc.head_dim);
+    const DFlashRowBytes r = dflash_row_bytes(cfg, opt, attn_cards(d.cards), dc.kv_heads, dc.head_dim, dc.window);
     v.scratch_bytes += page(r.part) + page(r.ykv);
   }
   if (opt.snap_gib > 0 && !opt.calib) {
+    // one snapshot's pieces (Model::snap_pieces): the MTP layer's ring and the DFlash drafter's rings (on its cards) too
+    size_t one = dec.snapshot_bytes() + (mtp ? dec.qsa_ring_slot : 0);
+    if (!opt.dflash_dir.empty() && card < attn_cards(d.cards)) {
+      const DFlashConfig dc = DFlashConfig::load(opt.dflash_dir);
+      one += static_cast<size_t>(dc.layers) * kKvVectors * static_cast<size_t>(dflash_ring_rows(dc.window, step_capacity(opt))) *
+             static_cast<size_t>(dflash_card_kv_heads(dc.kv_heads, attn_cards(d.cards))) * static_cast<size_t>(dc.head_dim) * 2;
+    }
     v.state_bytes += page(fork_pages_bytes(d));
-    v.scratch_bytes += page(dec.snapshot_bytes() + (mtp ? dec.qsa_ring_slot : 0));  // the MTP layer's ring is a piece too
+    v.scratch_bytes += page(one);                                      // the staging buffer
+    if (snap_inside_on(opt, d.cards)) v.scratch_bytes += page(one);  // the in-call capture
   }
   return v;
 }
@@ -105,7 +114,11 @@ kernels::MoeShape model_moe_shape(const Config &cfg, const ModelOptions &opt, in
   return s;
 }
 
-bool prefill_owner_rows(const ModelOptions &opt, int cards) { return cards == kMaxCards || (cards == 2 && opt.prefill_owner_rows_tp2); }
+bool prefill_owner_rows(const ModelOptions &opt, int cards) { return cards >= kAttnCardsMax || (cards == 2 && opt.prefill_owner_rows_tp2); }
+bool c4_route_env(int cards) { return cards == kAttnCardsMax + 1 && util::env_int_or("XEN_C4_ROUTE", 1) != 0; }
+bool snap_inside_on(const ModelOptions &opt, int cards) {
+  return opt.snap_gib > 0 && !opt.calib && opt.gdn_scan && prefill_owner_rows(opt, cards) && util::env_int_or("XEN_SNAP_INSIDE", 1) != 0;
+}
 
 bool pf_gdn_owner_on(const Config &cfg, const ModelOptions &opt, int cards) {
   return prefill_owner_rows(opt, cards) && opt.moe_tp && opt.prefill_dense_a8 && opt.prefill_dense_a8_row && !opt.calib && gdn_qkvz_int8(cfg, opt);
@@ -130,9 +143,9 @@ ModelDims model_dims(const Config &cfg, const ModelOptions &opt, int cards, cons
                    .vocab_per_card = Head::vocab_per_card_of(cfg, cards),
                    .moe = moe,
                    .router_n = moe_router_n(cfg),
-                   .gdn = gdn_shape(cfg, cards),
-                   .gdn_qkvz_n = gdn_qkvz_n(cfg, cards),
-                   .qsa = qsa_shape(cfg, cards, opt.kv, opt.kv_split),
+                   .gdn = gdn_shape(cfg, attn_cards(cards)),
+                   .gdn_qkvz_n = gdn_qkvz_n(cfg, attn_cards(cards)),
+                   .qsa = qsa_shape(cfg, attn_cards(cards), opt.kv, opt.kv_split),
                    .ple = ple_shape(cfg),
                    .ple_kv_n = ple_kv_n(cfg),
                    .expert_table_entries = moe.per_card(),
@@ -173,6 +186,10 @@ DecodeBytes decode_bytes(const Config &cfg, const ModelOptions &opt, const Model
   // GDN: per linear layer, one copy per slot (state, both windows, both pending logs)
   z.gdn_core = R8 * static_cast<size_t>(gsh.val_w()) * 2;
   z.gdn_partial = R8 * H * 4;
+  if (const int na = attn_cards(d.cards); d.cards > na) {
+    if (card >= na) z.zero = z.gdn_partial;
+    else if (c4_route_env(d.cards)) z.lg_inbox = 2ull * k::kMoeLogitsRows * static_cast<size_t>(d.router_n) * 4;
+  }
   z.gdn_y = R8 * static_cast<size_t>(d.gdn_qkvz_n) * 4;
   z.gdn_slot_S = k::gdn_S_elems(gsh);
   z.gdn_slot_win = k::gdn_win_elems(gsh);
@@ -238,6 +255,8 @@ size_t DecodeBytes::scratch_bytes() const {
   if (moe_xq > 0) sum += buf(moe_xq) + buf(moe_xs) + buf(moe_hq) + buf(moe_hs);
   if (hits > 0) sum += buf(hits);
   sum += buf(gdn_core) + buf(gdn_partial) + buf(gdn_y);
+  if (zero > 0) sum += buf(zero);
+  sum += lg_inbox;
   if (gdn_tree_S > 0) sum += buf(gdn_tree_S) + static_cast<size_t>(qsa_layers) * buf(qsa_tkc);
   sum += buf(qsa_y) + buf(qsa_yi) + buf(qsa_q) + buf(qsa_iq) + buf(qsa_nblk) + buf(qsa_cand_key) + buf(qsa_cand_id) + buf(qsa_cand_n) + buf(qsa_sel) +
          buf(qsa_sel_n) + buf(qsa_part) + buf(qsa_attn) + buf(qsa_partial);
@@ -259,6 +278,8 @@ PrefillBytes prefill_bytes(const Config &cfg, const ModelOptions &opt, const Mod
   const int R = d.prefill_rows;
   PrefillBytes z;
   z.rows = R;
+  // (the DFlash drafter sums its prompt context on its own many-row wire: DFlash::prefill_ctx without a lent wire)
+  z.wire_rows = opt.calib || util::env_flag("XEN_PF_ROWS_WIRE_FULL") ? R : std::min(R, PrefillBytes::kWireRowsShort);
   z.res = rows * W * 2;
   z.lora = rows * static_cast<size_t>(d.lora_ld) * 4;
   z.act = rows * H * 2;
@@ -266,13 +287,21 @@ PrefillBytes prefill_bytes(const Config &cfg, const ModelOptions &opt, const Mod
   z.calib_tmp = rows * static_cast<size_t>(d.hc.streams) * 4;
   z.words = (rows / kPfSliceRows + 1) * k::kSegRec * 4;
   z.lane_words = (rows / kPfSliceRows + 1 + kPfLanesMax) * k::kSegRec * 4;  // (a lane's last slice may be short)
-  z.hc_xn = rows * W * 2;
-  z.hc_s = rows * static_cast<size_t>(d.hc.lowrank) * 2;
-  z.hc_gate = rows * W * 4;
+  // The HC scratch holds the rows of one launch: a mixer pass (kHcRowsPass), or a card's own rows of a lane when the
+  // mixer's first launch makes the block's sum (one part: at most the call's rows / cards). The drafter's prompt pass
+  // over every row runs in passes when the call is longer (mtp_prefill_rows). Calibration reads whole chunks, and DFlash
+  // off the prompt's rows by owner (one or two cards: the mixers run over every row).
+  const bool hc_full = opt.calib || (!opt.dflash_dir.empty() && !prefill_owner_rows(opt, d.cards)) || util::env_flag("XEN_PF_HC_FULL");
+  const size_t cards_n = static_cast<size_t>(std::max(1, d.cards));
+  const size_t hc_rows = hc_full ? rows : std::min(rows, std::max<size_t>(k::kHcRowsPass, (rows + cards_n - 1) / cards_n));
+  z.hc_rows = static_cast<int>(hc_rows);
+  z.hc_xn = hc_rows * W * 2;
+  z.hc_s = hc_rows * static_cast<size_t>(d.hc.lowrank) * 2;
+  z.hc_gate = hc_rows * W * 4;
   // The HC down's split partials; with the MTP drafter also mtp_prefill_rows' front GEMM output (rows x hidden fp32,
   // its fe_y), so at least hidden per row then.
   const size_t part_ld = std::max<size_t>(static_cast<size_t>(k::kHcDownKs) * static_cast<size_t>(d.lora_ld), opt.mtp_dir.empty() ? 0 : H);
-  z.hc_part = rows * part_ld * 4;
+  z.hc_part = hc_rows * part_ld * 4;
   if (opt.prefill_dense_a8) {  // one W8A8 scratch per card, sized for the widest input (the HC down's S x hidden)
     z.a8_q = rows * W;
     z.a8_s = k::pf_a8_scales(R, static_cast<int>(W)) * 4;
@@ -309,7 +338,7 @@ PrefillBytes prefill_bytes(const Config &cfg, const ModelOptions &opt, const Mod
       z.lp_xt = static_cast<size_t>(z.lp_rows) * 4;
       z.lp_rec = static_cast<size_t>(z.lp_rows) * k::kLpRec * 4;
     }
-    if (d.cards > 1) z.moe_inbox = k::moe_rows_wire_words(msh, R) * 4;
+    if (d.cards > 1) z.moe_inbox = k::moe_rows_wire_words(msh, z.wire_rows) * 4;
   }
   const kernels::GdnShape gsh = on_card(d.gdn, card);
   const k::GdnRowsSizes g = k::gdn_rows_sizes(gsh, d.gdn_qkvz_n, R);
@@ -326,8 +355,9 @@ PrefillBytes prefill_bytes(const Config &cfg, const ModelOptions &opt, const Mod
   z.scan_gc = s.gc * 4;
   z.gdn_o = g.o * 2;
   z.gdn_partial = g.partial * 4;
+  if (d.cards > attn_cards(d.cards)) z.zero = z.gdn_partial;
   if (d.cards > 1) {  // one card has no split sum; four: a quarter per card
-    z.pair_inbox = k::pair_rows_wire_words(R, cfg.hidden, d.cards) * 4;
+    z.pair_inbox = k::pair_rows_wire_words(z.wire_rows, cfg.hidden, d.cards) * 4;
     z.lanes = kPfLanesMax;
     z.split_recv = k::pair_split_recv_elems(R, cfg.hidden, d.cards, card, d.pair_rows) * sizeof(float);
     z.split_flags = k::kPairSplitFlagBytes;
@@ -363,8 +393,11 @@ PrefillBytes prefill_bytes(const Config &cfg, const ModelOptions &opt, const Mod
     z.qsa_pair_inbox = k::qsa_pair_words(z.qsa_pair_rows, qsh.hq()) * 4;
   }
   z.ple_emb = rows * static_cast<size_t>(d.ple.emb) * 2;
-  z.ple_kv = rows * static_cast<size_t>(d.ple_kv_n) * 4;
-  z.ple_gated = rows * static_cast<size_t>(d.ple.width()) * 2;
+  // kv and gated by rows in use (PleRowsScratch::rows_kv): a card's own rows of a chunk (each lane's from the lane's
+  // share: at most a row more per lane), the one-card path in blocks of as many
+  z.ple_rows_kv = static_cast<int>(std::min<size_t>(rows, (rows + d.cards - 1) / d.cards + kPfLanesMax));
+  z.ple_kv = static_cast<size_t>(z.ple_rows_kv) * static_cast<size_t>(d.ple_kv_n) * 4;
+  z.ple_gated = static_cast<size_t>(z.ple_rows_kv) * static_cast<size_t>(d.ple.width()) * 2;
   z.ple_x = rows * static_cast<size_t>(d.ple.width()) * 2;
   return z;
 }
@@ -383,6 +416,7 @@ size_t PrefillBytes::scratch_bytes() const {
   }
   sum += buf(gdn_yq) + buf(gdn_ab) + buf(gdn_cv) + kGdnQk * buf(gdn_qk) + buf(gdn_gate) + buf(gdn_lgate);
   sum += kScanWk * buf(scan_wk) + buf(scan_mt) + buf(scan_uv) + buf(scan_gc) + kGdnOut * buf(gdn_o) + buf(gdn_partial);
+  if (zero > 0) sum += buf(zero);
   if (lanes > 0) {
     // lane 0 is pf.split (floored like the chunk buffers); the later lanes' recv and stage are allocated as they are
     const size_t later = static_cast<size_t>(lanes - 1);
@@ -417,7 +451,7 @@ size_t DecOwnerBytes::card_bytes() const {
 
 GdnOwnerBytes gdn_owner_bytes(const ModelDims &d) {
   const size_t rows = static_cast<size_t>(d.prefill_rows), H = static_cast<size_t>(d.gdn.hidden), head = static_cast<size_t>(d.gdn.vh()) * H;
-  const size_t cards = static_cast<size_t>(d.cards);
+  const size_t cards = static_cast<size_t>(attn_cards(d.cards));  // (TP5: the four GDN cards)
   return GdnOwnerBytes{.x_q = rows * H,
                        .x_s = static_cast<size_t>(k::pf_a8_ld(d.prefill_rows)) * sizeof(float),
                        .x_ab = rows * cards * static_cast<size_t>(d.gdn.ab_n()) * sizeof(float),
@@ -429,8 +463,9 @@ size_t GdnOwnerBytes::card_bytes() const { return x_q + x_s + x_ab + static_cast
 
 // ---- the side buffers --------------------------------------------------------------------------------------------
 
-DFlashRowBytes dflash_row_bytes(const Config &cfg, const ModelOptions &opt, int cards, int kv_heads, int head_dim) {
-  const size_t R = static_cast<size_t>(opt.prefill_chunk), kv_n = kKvVectors * static_cast<size_t>(kv_heads / cards) * static_cast<size_t>(head_dim);
+DFlashRowBytes dflash_row_bytes(const Config &cfg, const ModelOptions &opt, int drafter_cards, int kv_heads, int head_dim, int window) {
+  const size_t R = static_cast<size_t>(std::min(opt.prefill_chunk, dflash_ring_rows(window, step_capacity(opt))));
+  const size_t kv_n = kKvVectors * static_cast<size_t>(dflash_card_kv_heads(kv_heads, drafter_cards)) * static_cast<size_t>(head_dim);
   return DFlashRowBytes{.part = R * static_cast<size_t>(cfg.hidden) * 4, .ykv = R * kv_n * 4};
 }
 

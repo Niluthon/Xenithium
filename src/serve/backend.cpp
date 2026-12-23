@@ -132,8 +132,19 @@ double vram_free_gib(const l0::Loader &loader, const Fabric &fab) {
   return lo < 1e30 ? lo / 1073741824.0 : -1.0;
 }
 
-std::vector<size_t> cards_for(const l0::Loader &loader, int tp, int card, std::string_view arch, bool tp1_ok, bool tp4_ok) {
+std::vector<size_t> cards_for(const l0::Loader &loader, int tp, int card, std::string_view arch, bool tp1_ok, bool tp4_ok, bool tp5_ok) {
   char b[160];
+  if (tp == 5) {  // qwen38 at TP5 (devices 0-4: attention on 0-3)
+    if (!tp5_ok) {
+      std::snprintf(b, sizeof b, "--tp 5: %.*s does not run on five cards (TP5: qwen38 only)", static_cast<int>(arch.size()), arch.data());
+      throw OptionError(settings::engine_rule(settings::EngineRule::cards), b);
+    }
+    if (loader.size() < 5) {
+      std::snprintf(b, sizeof b, "--tp 5: needs five devices, %zu visible", loader.size());
+      throw OptionError(settings::engine_rule(settings::EngineRule::cards), b);
+    }
+    return {0, 1, 2, 3, 4};
+  }
   if (tp == 4) {  // devices 0-3
     if (!tp4_ok) {
       std::snprintf(b, sizeof b, "--tp 4: %.*s runs on %s (TP4: qwen38 and nemochonk)", static_cast<int>(arch.size()), arch.data(),

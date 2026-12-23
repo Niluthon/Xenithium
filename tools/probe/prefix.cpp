@@ -4,7 +4,8 @@
 // bits: the engine only resumes at cuts that do, StepModel:snap_align);
 // 1. model level: snap_save / restore after other text over the slot / fork into another slot / the engine's order
 // (restore after the slot decoded past the snapshot) / live resume, each vs the cold prefill (bit for bit, or KL);
-// snapshot, restore and fork costs;
+// snapshot, restore and fork costs; with a vision tower in the checkpoint, snapshots from inside a call of image prompts
+// (their M-RoPE positions), also into a snapshot record an image prompt used before;
 // 2. engine level: an agent-like session (each turn = the previous prompt + reply + 1,500 new tokens), cache off, on, on
 // with live resumes: TTFT per turn and the replies (greedy).
 #include <algorithm>
@@ -16,14 +17,19 @@
 #include <cstdio>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
 
+#include "xenithium/arch/common/vision.hpp"
 #include "xenithium/arch/qwen38/model.hpp"
+#include "xenithium/arch/qwen38/runtime_vram.hpp"
 #include "xenithium/arch/qwen38/step_model.hpp"
 #include "xenithium/core/batch_engine.hpp"
+#include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/config.hpp"
+#include "xenithium/model/vision.hpp"
 #include "xenithium/rt/device.hpp"
 
 #include "probe.hpp"  // the run-wide flags
@@ -86,6 +92,32 @@ struct Sink final : core::EventSink {
   }
 };
 
+// The image part's store: images of kImageW x kImageH pixels, 16 x 8 = 128 tokens each (M-RoPE delta 16 - 128 = -112).
+constexpr int kImageW = 512, kImageH = 256, kImageMaxPatches = 1024;
+constexpr int64_t kImagePoolRows = 4096;
+
+// A test image (a gradient with a square placed and coloured by `seed`) in the store, and its tokens as a chat has them.
+std::shared_ptr<xenithium::arch::VisionStore::Lease> add_image(xenithium::arch::VisionStore &store, int seed, std::vector<int32_t> &tokens) {
+  xenithium::util::Image im;
+  im.w = kImageW, im.h = kImageH;
+  im.rgb.resize(static_cast<size_t>(im.w) * im.h * 3);
+  for (int y = 0; y < im.h; ++y)
+    for (int x = 0; x < im.w; ++x) {
+      uint8_t *px = &im.rgb[(static_cast<size_t>(y) * im.w + x) * 3];
+      const bool square = std::abs(x - 60 - 45 * seed % 400) < 40 && std::abs(y - 128) < 60;
+      px[0] = square ? 230 : static_cast<uint8_t>(x / 2), px[1] = square ? static_cast<uint8_t>(20 * seed) : static_cast<uint8_t>(y), px[2] = 160;
+    }
+  xenithium::model::VisionInput in;
+  std::string err;
+  if (!xenithium::model::preprocess(store.config(), im, int64_t{kImageW} * kImageH, in, err)) throw std::runtime_error("prefix: image: " + err);
+  auto lease = store.add(std::move(in), err);
+  if (!lease) throw std::runtime_error("prefix: image store: " + err);
+  tokens.push_back(store.config().vision_start);
+  for (int k = 0; k < lease->tokens; ++k) tokens.push_back(static_cast<int32_t>(lease->base + k));
+  tokens.push_back(store.config().vision_end);
+  return lease;
+}
+
 }  // namespace
 
 int cmd_prefix_run(const std::string &model, const std::string &ppl, const std::string &mtp, int64_t prompt_len, int generate, int turns,
@@ -139,6 +171,12 @@ int cmd_prefix_run(const std::string &model, const std::string &ppl, const std::
   }
   const auto loader = xenithium::l0::Loader::open();
   xenithium::Fabric fab(loader, tp_devices("prefix", true));  // --tp 1 (device 0)
+  const int cards = static_cast<int>(fab.size());
+  const auto vc = xenithium::model::VisionConfig::parse(xenithium::model::ModelConfig::load(model));
+  const bool image_part = vc.present && q38::snap_inside_on(mo, cards);
+  if (image_part)  // its tower and image rows load after the experts
+    mo.reserve_gib += static_cast<double>(xenithium::arch::VisionTower::bytes_on(vc, kImageMaxPatches, cards, 0) +
+                                          xenithium::arch::VisionStore::pool_bytes(vc, kImagePoolRows)) / (1 << 30);
   set_q38_expert_spans(mo, model, fab.size());
   q38::Model m(loader, fab, model, mo);
   q38::StepModelAdapter ad(m);
@@ -158,8 +196,8 @@ int cmd_prefix_run(const std::string &model, const std::string &ppl, const std::
     std::printf("prefix: %d snapshot ids pinned ahead of use (the adapter's idle work) in %.1f ms\n", ids, ms_since(tp));
   }
   // prefill calls over [from, to) of t as the engine sizes them: chunk rows from `from, a call also ends at `cut`; each
-  // call is given the token after it when t has one
-  auto calls = [&](int slot, const std::vector<int32_t> &t, int64_t from, int64_t to, int64_t cut = -1) {
+  // call is given the token after it when t has one; the call that spans `arm` captures a snapshot there (snap_arm)
+  auto calls = [&](int slot, const std::vector<int32_t> &t, int64_t from, int64_t to, int64_t cut = -1, int64_t arm = -1) {
     if (!m.kv_reserve(slot, to + 64)) throw std::runtime_error("prefix: pool full");
     for (int64_t p = from; p < to;) {
       // the engine's sizing (BatchEngine:pf_call_rows): chunk rows from p, a call ends at the cut, and no call is left
@@ -168,6 +206,7 @@ int cmd_prefix_run(const std::string &model, const std::string &ppl, const std::
       int64_t n = std::min<int64_t>(chunk, stop - p);
       if (const int64_t rest = stop - p - n; rest > 0 && rest < 64) n = (stop - p - 64) / 64 * 64;
       const int64_t e = p + std::max<int64_t>(n, 1);
+      if (arm > p && arm < e) m.snap_arm(slot, arm);
       ad.prefill(slot, t.data() + p, static_cast<int>(e - p), e < static_cast<int64_t>(t.size()) ? t[static_cast<size_t>(e)] : -1);
       p = e;
     }
@@ -382,6 +421,56 @@ int cmd_prefix_run(const std::string &model, const std::string &ppl, const std::
     check(same(a4, ref) || !(R3 % 64 == 0), "restore at " + std::to_string(R3) + " (a multiple of 64 inside a chunk): == the cold prefill, bit for bit");
     m.snap_free(id3);
   }
+  // a snapshot from inside a prefill call (snap_arm / snap_take; four and five cards) vs a call cut there, byte for byte:
+  // the target's state and the drafter's (the MTP layer's ring, or the DFlash rings, its context pass split there)
+  if (m.snap_inside()) {
+    const int64_t Ri = R + chunk / 2 + 128;  // a multiple of 64 inside a chunk
+    ad.begin(1);
+    calls(1, prompt, 0, Ri);
+    const int idc = m.snap_save(1);
+    ad.begin(2);
+    calls(2, prompt, 0, P, -1, Ri);
+    const int idi = m.snap_take();
+    m.snap_sync();
+    check(idc >= 0 && idi >= 0 && m.snap_pos(idi) == Ri && m.snap_take() == -2, "inside-call snapshot at " + std::to_string(Ri) + ": taken once");
+    // Piece by piece: the drafter's pieces (the MTP layer's ring, the DFlash rings: snap_pieces' last) byte for byte; the
+    // target's pieces that differ are listed (a GDN layer's window the next call writes first is not captured: never
+    // read before it is written; the restore below shows the state continues bit for bit)
+    size_t diff = 0, dr_bytes = 0, other = 0;
+    std::string other_list;
+    for (int c = 0; c < static_cast<int>(fab.size()) && idc >= 0 && idi >= 0; ++c) {
+      const auto *a = static_cast<const unsigned char *>(m.snap_host(idc, c)), *b = static_cast<const unsigned char *>(m.snap_host(idi, c));
+      const auto pcs = m.snap_piece_bytes(c);
+      size_t dr = m.dflash() ? m.dflash()->ring_pieces(c, 0).size() : 0;
+      if (m.has_drafter() && !m.dflash() && c < static_cast<int>(fab.size()) - (fab.size() == 5 ? 1 : 0)) dr = 1;  // the MTP layer's ring
+      size_t off = 0;
+      for (size_t i = 0; i < pcs.size(); ++i) {
+        size_t d = 0;
+        for (size_t j = 0; j < pcs[i]; ++j) d += a[off + j] != b[off + j];
+        if (i + dr >= pcs.size()) diff += d, dr_bytes += pcs[i];
+        else if (d) ++other, other_list += " " + std::to_string(c) + ":" + std::to_string(i);
+        off += pcs[i];
+      }
+    }
+    check(idc >= 0 && idi >= 0 && diff == 0, "inside-call snapshot: the drafter's pieces == the snapshot after a call cut at " + std::to_string(Ri) + ", byte for byte (" +
+                                                 std::to_string(dr_bytes >> 10) + " KiB; bytes differing: " + std::to_string(diff) + ")");
+    std::printf("  inside-call snapshot: %zu target pieces differ from the cut's (card:piece):%s\n", other, other_list.substr(0, 400).c_str());
+    const Out a6 = finish(2);
+    check(same(a6, ref), "the call that captured it: last-row logits, first drafts, greedy tokens == the cold prefill, bit for bit");
+    m.kv_trim(2, Ri);
+    m.snap_restore(2, idi);
+    calls(2, prompt, Ri, P);
+    const Out a7 = finish(2);
+    ad.begin(1);
+    calls(1, prompt, 0, P, Ri);
+    const Out c7 = finish(1);
+    check(same(a7, c7), "restore of the inside-call snapshot, the rest from there: == a cold run with a call cut at " + std::to_string(Ri) + ", bit for bit (" +
+                            (same(a7, ref) ? "and == the cold prefill" : "the cold prefill's drafts or logits differ") + ")");
+    m.snap_free(idc);
+    m.snap_free(idi);
+  } else {
+    std::printf("  (no inside-call snapshot with these options: one card or calls not by owner rows)\n");
+  }
   // the engine's order: the snapshot after a call that ends at Rm, the prompt's last call, decode steps; then restore at
   // Rm and a different continuation from there, vs its cold prefill
   {
@@ -457,6 +546,67 @@ int cmd_prefix_run(const std::string &model, const std::string &ppl, const std::
     m.snap_free(id);
   }
   m.snap_free(id1);
+
+  // Image prompts: a snapshot from inside a call keeps the M-RoPE positions of its own position (not the call's start or
+  // end), and none of the sequence whose snapshot record it takes over.
+  if (image_part && m.snap_inside()) {
+    const auto ck = xenithium::model::Checkpoint::open(model);
+    xenithium::arch::VisionStore store(fab, std::make_unique<xenithium::arch::VisionTower>(fab, ck, vc, kImageMaxPatches), vc, m.config().vocab, kImagePoolRows);
+    m.set_vision(&store);
+    {
+      std::vector<std::shared_ptr<xenithium::arch::VisionStore::Lease>> leases;
+      size_t at = 0;
+      auto add_text = [&](std::vector<int32_t> &t, size_t n) {
+        t.insert(t.end(), text.begin() + static_cast<std::ptrdiff_t>(at), text.begin() + static_cast<std::ptrdiff_t>(at + n));
+        at += n;
+      };
+      // 64 text rows, then 8 times an image (130 rows with its marks) and 62 text rows: image i's rows start at 65 + 192 i
+      std::vector<int32_t> images;
+      add_text(images, 64);
+      for (int i = 0; i < 8; ++i) {
+        leases.push_back(add_image(store, i, images));
+        add_text(images, 62);
+      }
+      add_text(images, 300);
+      // the snapshot at `pos` from inside the cold run's call, restored, and the rest from there; vs a cold run cut there
+      auto inside = [&](const std::vector<int32_t> &t, int64_t pos, int want_id, const std::string &what) {
+        const int64_t n = static_cast<int64_t>(t.size());
+        ad.begin(1);
+        calls(1, t, 0, n, pos);
+        const Out cold = finish(1);
+        ad.begin(2);
+        calls(2, t, 0, n, -1, pos);
+        const int id = m.snap_take();
+        check(id >= 0 && (want_id < 0 || id == want_id), what + ": captured inside the call" + (want_id < 0 ? "" : ", in the freed record"));
+        if (id < 0) return;
+        m.kv_trim(2, pos);
+        m.snap_restore(2, id);
+        calls(2, t, pos, n);
+        const Out warm = finish(2);
+        check(same(warm, cold), what + ": the rest from the snapshot == a cold run with a call cut there, bit for bit (KL " + std::to_string(kl(cold.logits, warm.logits)) + ")");
+        m.snap_free(id);
+      };
+      inside(images, 704, -1, "images: a snapshot at 704, inside the fourth image");
+      inside(images, 832, -1, "images: a snapshot at 832, between two images of one call");
+      // a record that last held the whole image prompt (8 images: delta -896), freed
+      auto used_record = [&] {
+        ad.begin(1);
+        calls(1, images, 0, static_cast<int64_t>(images.size()));
+        const int id = m.snap_save(1);
+        if (id >= 0) m.snap_free(id);
+        return id;
+      };
+      std::vector<int32_t> plain;
+      add_text(plain, 1500);
+      inside(plain, 1088, used_record(), "a text prompt's snapshot at 1088 after an image prompt's");
+      std::vector<int32_t> late;  // below 896 a kept delta would name a negative position
+      add_text(late, 300);
+      leases.push_back(add_image(store, 8, late));
+      add_text(late, 100);
+      inside(late, 192, used_record(), "a snapshot at 192, an image after it, after an image prompt's");
+    }
+    m.set_vision(nullptr);
+  }
 
   // ---- 2. engine level ----
   for (int s = 0; s < m.slots(); ++s) ad.begin(s);

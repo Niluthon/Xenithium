@@ -3,6 +3,7 @@
 #pragma once
 
 #include <stdexcept>
+#include <string>
 
 #include <chrono>
 #include <cstdint>
@@ -10,6 +11,8 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <exception>
+#include <thread>
 #include <tuple>
 #include <vector>
 
@@ -25,6 +28,7 @@
 #include "xenithium/kernels/comm/copy.hpp"
 #include "xenithium/load/dense_store.hpp"
 #include "xenithium/model/checkpoint.hpp"
+#include "xenithium/util/env.hpp"
 
 namespace xenithium::arch::qwen38 {
 
@@ -41,6 +45,48 @@ inline constexpr double kGiB = 1073741824.0;
 struct GraphRecordError : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
+
+// The 16-bit prompt wire's encoding (kernels::PairSplit::half): at five cards the half encoding (11 significant bits
+// per operand in the bf16 wire's two bytes), on four cards bf16 as before. XEN_PF_WIRE16=bf16 / half says otherwise
+// (half below five cards is refused by the caller: the four-card mailbox has no half form).
+inline bool pf_wire_half(bool five) {
+  static const std::string v{util::env_text("XEN_PF_WIRE16").value_or("")};
+  if (v == "half" && !five) throw std::invalid_argument("XEN_PF_WIRE16=half: the half encoding is the five-card prompt wire's");
+  return five && v != "bf16";
+}
+
+// Every card's recorded graph finalized, [card]: a thread per card (each card has its own SYCL context and queue; a
+// finalize builds that card's command lists on the host), so a recording's finalizes take the longest one's time
+// instead of their sum. The first failure is rethrown once every thread is done. XEN_GRAPH_FINALIZE_PAR=0: in a row.
+template <class Graph>
+auto finalize_cards(std::vector<Graph> &g) {
+  using Exec = decltype(g[0].finalize());
+  static const bool par = util::env_int_or("XEN_GRAPH_FINALIZE_PAR", 1) != 0;
+  std::vector<Exec> out;
+  out.reserve(g.size());
+  if (!par || g.size() < 2) {
+    for (auto &x : g) out.push_back(x.finalize());
+    return out;
+  }
+  std::vector<std::optional<Exec>> part(g.size());
+  std::vector<std::exception_ptr> err(g.size());
+  auto one = [&](size_t c) {
+    try {
+      part[c].emplace(g[c].finalize());
+    } catch (...) {
+      err[c] = std::current_exception();
+    }
+  };
+  std::vector<std::thread> th;
+  th.reserve(g.size() - 1);
+  for (size_t c = 1; c < g.size(); ++c) th.emplace_back(one, c);
+  one(0);
+  for (auto &t : th) t.join();
+  for (auto &x : err)
+    if (x) std::rethrow_exception(x);
+  for (auto &x : part) out.push_back(std::move(*x));
+  return out;
+}
 
 // One card's per-step buffers and the sequence slots' states (every slot's copy in one allocation).
 struct Model::Card {
@@ -62,6 +108,7 @@ struct Model::Card {
   // (kernels::QsaWeights::v_mean points into it once calibrate_v_means set them); v_sum: the calibration's sums.
   float *v_mean = nullptr, *v_sum = nullptr;
   float *lp = nullptr;                                              // logprob records [kLpMaxRows][kLpRec]
+  float *zero = nullptr;  // TP5's fifth card: [buf_rows][hidden] fp32 zeros, its partial of every attention sum
   kernels::PleState ple_st;
   kernels::PleScratch ple_sc;
   // A decode step's rows by owner (four cards only): the owner sums' wires (pw / mw with their owner mailboxes on) and
@@ -114,6 +161,7 @@ struct Model::Card {
     std::vector<std::vector<const uint8_t *>> hsrc;  // [layers]
     kernels::QsaRowsScratch qsa;         // QSA's chunk projections (stage A)
     kernels::PleRowsScratch ple;         // the many-row PLE block
+    float *zero = nullptr;               // TP5's fifth card: [rows][hidden] fp32 zeros, its partial of every attention sum
     // The GDN layers' attention input by owner (prefill.cpp pf_gdn_owner_inputs; null = off): each row's x quantised per
     // row for the W8A8 qkvz ([rows][hidden] int8, [rows] scales) and the a | b dots of every card's heads ([rows][card]
     // [ab_n]), at the rows' places in the chunk; and every card's a | b weights stacked per layer ([card][a | b][hidden]
@@ -182,6 +230,7 @@ struct Model::Mtp {
   };
   std::unique_ptr<load::DenseStore> vdense;            // the draft vocabulary head's store (from the target checkpoint)
   int sub_k = 0, sub_s0 = 0, sub_n = 0;                // ids [0, sub_k) + [sub_s0, sub_s0 + 128); sub_n rows per card
+  int vcards = 0;  // the cards holding its rows (TP5: the four attention cards)
   bool rot = false;                                    // the drafter's experts in the block-Hadamard basis (its config)
   std::vector<Card> cards;
   std::vector<void *> mem;                             // device allocations (released by ~Model)
@@ -199,11 +248,35 @@ struct Model::Mtp {
   std::vector<kernels::DraftNoiseRec> noise_host;  // [slots] the host values of cards[].noise
   bool noise_dirty = true;                             // noise_host changed since the last upload
   int last_rows = 0;                                   // rows of the last pass 1
+  // draft_chain_ahead's (rows, depth) for the next pass 1; then the chains whose records that pass 1 sent (sent_passes
+  // passes of them: draft_chains(sent_rows, .) skips their copies)
+  std::vector<int> ahead_rows, sent_rows;
+  int ahead_depth = 0, sent_passes = 0;
   // The last pass 1's segments (several slots): (slot, position of its first row), in row order, laid out by
   // p1_seg_rows: rows per segment, or a kernels::seg_het word for unequal segments. draft_chain follows its row's
   // segment (p1_row).
   std::vector<std::pair<int, int64_t>> p1_segs;
   int p1_seg_rows = 0;
+  int back_row = -1;  // pass 1 ran its back half (mixers, MoE, head, pick) for this row only (-1: every row)
+  // Several segments: the verify rows whose pass-1 picks are read (Model::draft_pick_rows, one per drafting segment,
+  // in order), and the rows pass 1 ran its back half for, compacted in that order (empty: every row, or back_row).
+  std::vector<int> pick_rows, back_rows;
+  static constexpr int kFront = 100, kBack = 101;
+  int mode = 0;  // mtp_submit's part of pass 1: 0 = all of it, kFront = through the attention, kBack = the rest on back rows
+  // A graph key's last word, the part of a pass its graph holds: 0 = the whole pass, 1 = its KV only, 2 + r = pass 1
+  // with its back half for row r alone (back_row), kFront / kBack = a part of pass 1 (mode). set_part: the state a
+  // recording of that part needs.
+  int key_part(int pass, bool kv_only) const { return kv_only ? 1 : pass != 0 ? 0 : mode ? mode : back_row >= 0 ? 2 + back_row : 0; }
+  void set_part(int part) {
+    mode = part >= kFront ? part : 0;
+    back_row = part >= 2 && part < kFront ? part - 2 : -1;
+  }
+  int pick_at(int row) const {  // where pass 1 left the row's pick and state
+    if (back_rows.empty()) return row;
+    for (size_t j = 0; j < back_rows.size(); ++j)
+      if (back_rows[j] == row) return static_cast<int>(j);
+    throw std::logic_error("qwen38 mtp: pass 1 ran no pick for this row");
+  }
   // The slot and position of pass 1's row `row`.
   std::pair<int, int64_t> p1_row(int row) const {
     int s = 0, j = row;
@@ -223,7 +296,7 @@ struct Model::Mtp {
   // card 1's follow in lockstep), the wire parities, the QSA grid bound bucket and the drafter's HC
   // state indices at the start. The end parities / indices are stored and set on replay.
   using Exec = sycl::ext::oneapi::experimental::command_graph<sycl::ext::oneapi::experimental::graph_state::executable>;
-  using GraphKey = std::tuple<int, int, int, const void *, const void *, int, int, int64_t, int, int, int, int>;  // + seg_rows, kv_only
+  using GraphKey = std::tuple<int, int, int, const void *, const void *, int, int, int64_t, int, int, int, int>;  // + seg_rows, key_part
   struct Hc {
     int cur = 0, lcur = 0, lora_ld = 0;
   };
@@ -249,21 +322,31 @@ struct Model::Mtp {
 struct Model::PfRun {
   std::vector<int32_t> tokens;
   // M-RoPE (pf_mrope_rows): each row's delta (empty: every row has the slot's), whether the call ropes by its composed
-  // rows (Card::Pf::mrope_rows) and how many rows before pos0 they hold, and the slot's positions after the call
-  // (committed with its position)
+  // rows (Card::Pf::mrope_rows) and how many rows before pos0 they hold, the slot's positions after the call
+  // (committed with its position), and those a call ending at `snap` leaves (the in-call snapshot's)
   std::vector<int64_t> mr_delta;
   bool mr_rows = false;
   int mr_lead = 0;
-  MropeState mr_after;
+  MropeState mr_after, mr_snap;
   // row r's M-RoPE delta (its records' kSegRope = the tier's + this)
   [[nodiscard]] int64_t mr_delta_at(int r, int64_t slot_delta) const { return mr_delta.empty() ? slot_delta : mr_delta[static_cast<size_t>(r)]; }
   int m = 0, row_base = 0, slices = 0;
   int32_t next_after = -1;
   std::function<void(int, int)> on_rows;
+  bool light = false;          // the call's end shared no state: the drafter's pass runs by owner (pf_state_light)
   bool last_slice_only = false;  // nobody reads the final state of the rows before the last slice (pf_owner_state)
   int slot = 0;
   int64_t pos0 = 0;
   int gp0 = 0;
+  // The in-call snapshot (Model::snap_arm): the position captured (-1 none), the GDN parity and the PLE n-gram context a
+  // call from there starts with, the owners' copies of the PLE ring's rows to the host, and what was captured so far.
+  int64_t snap = -1;
+  int snap_par = 0;
+  kernels::PleContext snap_ple;
+  std::vector<sycl::event> snap_ple_ev;
+  int snap_ple_rows = 0;
+  bool snap_mtp = false;
+  bool snap_df = false;  // the DFlash drafter's rings at the position (pf_finish splits its context pass there)
   std::vector<kernels::HcState> cs;  // the chunk's HC state per card
   int start_cur[kMaxCards] = {}, start_lcur[kMaxCards] = {};
   int l = 0;                   // the next layer

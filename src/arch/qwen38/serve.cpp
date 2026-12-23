@@ -50,7 +50,7 @@ constexpr int kDenseOneDnnRows = 1024;  // rows per call from which the int8 tru
 // few streams keep their narrow steps. Its cost is the 64-row step's scratch (plan(): 0.42 GiB per card, 3-4 % of the
 // KV pool's tokens). One and two cards keep 16 (their wider steps are opt-in).
 constexpr int kDefaultStepRows = kernels::kStepRows16, kDefaultStepRowsTp4 = kernels::kStepRows64;
-int step_rows_of(const serve::Options &o) { return o.step_rows_or(o.tp == 4 ? kDefaultStepRowsTp4 : kDefaultStepRows); }
+int step_rows_of(const serve::Options &o) { return o.step_rows_or(o.tp >= 4 ? kDefaultStepRowsTp4 : kDefaultStepRows); }
 // The model's step capacity for it (ModelOptions::step_rows_cap): 0 = its 32-row default, or the wide shape asked for.
 int step_rows_cap_of(const serve::Options &o) {
   const int rows = step_rows_of(o);
@@ -67,7 +67,7 @@ bool every_card_runs_w4a8_blocks(const Config &c, int cards, const util::CardSpa
   return true;
 }
 
-// The prefill experts' form when --prefill-moe is auto. Four cards take W4A8: their block kernels read int8 x and h on
+// The prefill experts' form when --prefill-moe is auto. Four and five cards take W4A8: their block kernels read int8 x and h on
 // s8 x s4 DPAS (prompt read +3.1..3.4 % over w4a16 at 32K-128K, KL to the reference 0.038 against w4a16's 0.047). One
 // card takes it where the W4A8 block kernels serve its expert columns (Qwen4-35B-A3B's 512: prompt read +9.2 % over the
 // W4A16 blocks at 32K); one card without that shape (Flash-Next's 640 columns) has only the older per-segment W4A8 and
@@ -76,7 +76,7 @@ bool every_card_runs_w4a8_blocks(const Config &c, int cards, const util::CardSpa
 std::string_view prefill_moe_of(const serve::Options &o, const Config &c, const util::CardSpans &expert_spans) {
   if (o.prefill_moe != "auto") return o.prefill_moe;
   if (c.fp8_experts()) return "w4a16";
-  const bool a8_blocks = o.tp == 4 || (o.tp == 1 && every_card_runs_w4a8_blocks(c, o.tp, expert_spans));
+  const bool a8_blocks = o.tp >= 4 || (o.tp == 1 && every_card_runs_w4a8_blocks(c, o.tp, expert_spans));
   return a8_blocks ? "w4a8" : "w4a16";
 }
 
@@ -97,7 +97,7 @@ serve::VisionPlan vision_plan(const serve::Options &o, const model::ModelConfig 
 // Card 0's attention shape as the model will build it (the QSA kernels' refusals and scratch sizes before the load).
 kernels::QsaShape qsa_shape_of(const serve::Options &o, const Config &c, kernels::QsaKv kv, kernels::QsaKvSplit split) {
   kernels::QsaShape s;
-  s.hidden = c.hidden, s.q_heads = c.q_heads, s.kv_heads = c.kv_heads, s.cards = o.tp, s.kv = kv, s.split = split;
+  s.hidden = c.hidden, s.q_heads = c.q_heads, s.kv_heads = c.kv_heads, s.cards = attn_cards(o.tp), s.kv = kv, s.split = split;
   return s;
 }
 
@@ -116,7 +116,7 @@ void qsa_prefill_options(const serve::Options &o, const Config &c, ModelOptions 
     if (!fits && o.qsa_prefill == "xmx")
       throw serve::OptionError(backend_rule(BackendRule::qsa_prefill_xmx),
                                "--qsa-prefill xmx: the integer-XMX prompt attention is built for --kv int8 or int8-v4 at 6, 8 or 12 q heads per kv head"
-                               " on a card, or with --kv-split tokens at one kv head and its 12; here --kv " + o.kv + ", " + std::to_string(s.lgrp()) +
+                               " on a card, or with --kv-split tokens at one kv head and its 8 or 12; here --kv " + o.kv + ", " + std::to_string(s.lgrp()) +
                                " q heads per kv head at --tp " + std::to_string(o.tp) + " (" + std::to_string(s.kv_ways()) +
                                " KV ways): take auto or simd");
     if (fits) mo.qsa_prefill = kernels::QsaPrefillAttn::xmx;
@@ -155,6 +155,9 @@ ModelOptions model_options_at(const serve::Options &o, const model::ModelConfig 
   mo.ple_ram = o.ple_ram;
   mo.ple_read_ahead = o.ple_read_ahead && !o.ple_ram;  // (in RAM: nothing to read ahead)
   mo.prefill_chunk = o.prefill_chunk > 0 ? o.prefill_chunk : 4096;
+  mo.prefill_pipeline = util::env_flag("XEN_PREFILL_PIPELINE");
+  mo.prefill_pipeline_from = util::env_int_or("XEN_PREFILL_PIPELINE_FROM", mo.prefill_pipeline_from);
+  mo.prefill_pipeline_context = util::env_int_or("XEN_PREFILL_PIPELINE_CONTEXT", static_cast<int>(mo.prefill_pipeline_context));
   // The routed experts' columns per card, resolved once for the load and its plan (expert_spans_of): every shape, blob
   // layout and size below reads this table.
   mo.expert_spans = spans;
@@ -204,6 +207,9 @@ ModelOptions model_options_at(const serve::Options &o, const model::ModelConfig 
     else mo.mtp_dir.clear();
     mo.dflash_ctx_defer = o.drafter_defer;
     mo.dflash_conf_cut = o.drafter_cut;
+    if (o.drafter_fit != 0 && dc.kind == arch::DFlashConfig::Kind::dflash2) mo.dflash_fit = arch::draft_fit_for(tc.hidden, tc.layers);
+    if (o.drafter_fit != 0 && !mo.dflash_fit)
+      std::fprintf(stderr, "server: --drafter-fit: no fit was made for this model's drafter; its own scores stay\n");
     // draft trees (XEN_DRAFTER_TREE / _SEQS); chains beside the MTP layer (its pass 1 writes KV over the verify's rows)
     mo.dflash_tree = mo.mtp_dir.empty() ? o.drafter_tree : 0;
     mo.dflash_tree_seqs = o.drafter_tree_seqs;
@@ -295,9 +301,9 @@ memory::Demand demand_at(const serve::Options &o, const model::ModelConfig &cfg,
   // holds its own routed experts in the target's blob layout (the card with the largest blobs counts)
   double weights_gib = static_cast<double>(std::ranges::max(load::dense_card_bytes(ck, dense_plan_of(ck, *arch, mo, cards).specs, cards))) / G;
   if (!mo.mtp_dir.empty()) {
-    const bool kv_by_tokens = mo.kv_split == kernels::QsaKvSplit::tokens && c.kv_heads < cards;  // (QsaShape::kv_ways() > 1)
+    const bool kv_by_tokens = mo.kv_split == kernels::QsaKvSplit::tokens && c.kv_heads < attn_cards(cards);  // (QsaShape::kv_ways() > 1)
     const auto mck = model::Checkpoint::open(mo.mtp_dir);
-    const size_t mtp_dense = std::ranges::max(load::dense_card_bytes(mck, mtp_dense_plan_of(mck, mo, kv_by_tokens).specs, cards));
+    const size_t mtp_dense = std::ranges::max(load::dense_card_bytes(mck, mtp_dense_plan_of(mck, mo, kv_by_tokens, cards).specs, cards));
     weights_gib += static_cast<double>(mtp_dense + static_cast<size_t>(c.experts) * std::ranges::max(strides)) / G;
   }
   // the runtime as the load allocates it (model_vram: the functions its buffers are sized with), the image tower, and
@@ -313,16 +319,19 @@ memory::Demand demand_at(const serve::Options &o, const model::ModelConfig &cfg,
     runtime_gib += kMtpUnsized.gib(split);
   }
   if (!mo.dflash_dir.empty()) {  // the DFlash drafter as its load builds it (no KV pages in the pool)
-    const arch::DFlashVram dv = arch::DFlash::vram(mo.dflash_dir, o.model_dir, c.eos, cards, slot_capacity(mo), dflash_options_of(mo));
+    // (on its cards: TP5's four attention cards; the plan's per-card figures take the fullest of them)
+    const arch::DFlashOptions dop = dflash_options_of(mo, cards);
+    const arch::DFlashVram dv = arch::DFlash::vram(mo.dflash_dir, o.model_dir, c.eos, dop.cards, slot_capacity(mo), dop);
     weights_gib += dv.weights_bytes / G;
     state_gib += (dv.slot_bytes * o.slots + dv.capacity_bytes) / G;
-    runtime_gib += dv.prompt_bytes / G + kDFlashUnsized.gib(split);
+    runtime_gib += (dv.prompt_bytes + dv.wire_bytes) / G + kDFlashUnsized.gib(split);
     // the prefix cache's snapshot stage holds one slot's drafter rings too (Model::snap_bytes; model_vram counts the
     // target's pieces)
     if (mo.snap_gib > 0) runtime_gib += static_cast<double>(dv.snap_ring_bytes) / G;
   }
   if (mo.prefill_dense_onednn > 0)  // the oneDNN route's repack slots at the largest int8 matrix (the PLE kv)
     runtime_gib += static_cast<double>(kernels::onednn_dense_scratch_bytes(static_cast<size_t>(c.hc + 1) * c.hidden * c.ple_dim)) / G;
+  runtime_gib += prefill_stage_gib(ck, *arch, c, mo, cards);  // a second copy of a run of layers (0 without XEN_PREFILL_PIPELINE)
   if (!mo.steering.empty()) {  // the steering bundle's directions on the card, fp16 (steer.cpp)
     size_t values = 0;
     for (const auto &[name, t] : model::Ocast::load(mo.steering).tensors) values += t.data.size();
@@ -455,21 +464,23 @@ class Backend final : public serve::Backend {
       throw serve::OptionError(backend_rule(BackendRule::mtp_depth),
                                "--mtp-depth takes 1.." + std::to_string(StepModelAdapter::kDepth) + " (the MTP depth of one decoding sequence)");
     loader_ = std::make_unique<l0::Loader>(l0::Loader::open());
-    const auto cards = serve::cards_for(*loader_, o_.tp, o_.card, "qwen38", true, true);  // TP2 + EP2, TP1 or TP4
+    const auto cards = serve::cards_for(*loader_, o_.tp, o_.card, "qwen38", true, true, true);  // TP2 + EP2, TP1, TP4 or TP5
     const ModelOptions mo = model_options(o_, cfg);
     // queue profiling only for XEN_PF_PROFILE (its phase splits read event times)
-    fab_ = std::make_unique<Fabric>(*loader_, cards, util::env_flag("XEN_PF_PROFILE"));
+    // (mode 3's device stamps need no event times: the server's own queues, at their real speed)
+    fab_ = std::make_unique<Fabric>(*loader_, cards, util::env_flag("XEN_PF_PROFILE") && util::env_text("XEN_PF_PROFILE").value_or("") != "3");
     model_ = std::make_unique<Model>(*loader_, *fab_, o_.model_dir, mo);
     const Model &m = *model_;
     const auto &ls = m.load_stats();
     // how a routed expert sits on the cards: whole, in equal parts, or in the cards' unequal spans (--tp-split)
     const bool uneven_spans = mo.expert_spans != expert_spans(m.config(), m.cards());
     const std::string expert_parts = m.cards() == 1   ? "whole on the card"
+                                     : m.cards() == 5 ? "each split over the five cards"
                                      : m.cards() == 4 ? "each split over the four cards"
                                      : uneven_spans   ? "each split " + expert_spans_text(m.config(), mo.expert_spans) + " over the two cards"
                                                       : "each split over both cards";
     std::fprintf(stderr, "server: model loaded in %.1f s (%s); %d slots x %lld tokens, KV %s; hot experts %lld of %lld (%s); graphs %s%s%s\n",
-                 ls.total_s, m.cards() == 1 ? ("TP1 on card " + std::to_string(o_.card)).c_str() : m.cards() == 4 ? "TP4" : "TP2", m.slots(), static_cast<long long>(m.capacity()), o_.kv.c_str(), static_cast<long long>(ls.hot[0]),
+                 ls.total_s, m.cards() == 1 ? ("TP1 on card " + std::to_string(o_.card)).c_str() : m.cards() == 5 ? "TP5 (attention on cards 0-3)" : m.cards() == 4 ? "TP4" : "TP2", m.slots(), static_cast<long long>(m.capacity()), o_.kv.c_str(), static_cast<long long>(ls.hot[0]),
                  static_cast<long long>(ls.hot[0] + ls.cold[0]), expert_parts.c_str(), o_.graphs ? "on" : "off",
                  m.has_dflash()  ? ("; DFlash 2 drafter " + o_.drafter_model + " (block " + std::to_string(model_->dflash()->config().block) + ")" +
                                      (m.dual_drafters() ? " + the MTP layer for steps of " + std::to_string(m.mtp_from()) + "+ sequences" : std::string())).c_str()
@@ -525,6 +536,7 @@ class Backend final : public serve::Backend {
     }
     adapter_ = std::make_unique<StepModelAdapter>(*model_);
     adapter_->set_depth(o_.mtp_depth);
+    adapter_->set_two_deep(util::env_int_or("XEN_TWO_DEEP", 0) != 0);  // opt-in: two streams at the full draft depth
     adapter_->set_step_rows(step_rows_of(o_));  // --step-rows / XEN_STEP_ROWS, 0 = this setup's default
     std::fprintf(stderr, "server: steps of up to %d rows\n", adapter_->max_rows());
     if (o_.conf_rows != 0 && m.has_dflash()) model_->dflash()->keep_draft_probs(true);  // --conf-rows: what the steps rank by
@@ -552,12 +564,13 @@ class Backend final : public serve::Backend {
   int64_t vocab() const override { return model_->config().vocab; }
   // four cards: parts of 90 ms with whole-chunk prompt calls (step_model.hpp prefill_long_parts); one / two cards keep
   // 12 ms with the stall budget's calls
-  double prefill_part_ms() const override { return model_->cards() == 4 ? 90 : 12; }
+  double prefill_part_ms() const override { return model_->cards() >= 4 ? 90 : 12; }
 
   void start(core::BatchEngine &be, const text::Tokenizer &tok, bool warmup) override {
     Model &m = *model_;
     if (m.centres_v()) calibrate_v_means(tok);  // before any request and any graph (Model::calibrate_v_means)
     if (!warmup) return;
+    m.prefill_bulk_warm_up(serve::calibration_tokens(tok));  // (nothing without the pipelined prefill)
     const int g0 = m.graphs_recorded(), d0 = m.mtp_graphs_recorded();
     m.set_learning(false);  // synthetic warm-up traffic does not enter the recorded ranking
     const double ms = be.warm_up(serve::warm_plan(tok, adapter_->prefill_chunk(), adapter_->capacity(), be.model().prompt_logprobs, m.slots()));
@@ -571,8 +584,12 @@ class Backend final : public serve::Backend {
     // steps past kLayoutBoundMax replay (those record on first use once the floor is reached).
     const auto buckets = m.bound_buckets();
     const bool conf_layouts = o_.conf_rows != 0;
-    const auto split = conf_layouts ? std::upper_bound(buckets.begin(), buckets.end(), kLayoutBoundMax) : buckets.begin();
+    // (XEN_WARM_STREAMS: on by default from four cards, where the graphs' VRAM was measured; 1 / 0 say otherwise)
+    const auto warm_streams = util::env_int("XEN_WARM_STREAMS");
+    const bool stream_layouts = (warm_streams ? *warm_streams != 0 : m.cards() >= kAttnCardsMax) && m.has_drafter();
+    const auto split = conf_layouts || stream_layouts ? std::upper_bound(buckets.begin(), buckets.end(), kLayoutBoundMax) : buckets.begin();
     record_buckets_ahead({buckets.begin(), split});
+    if (stream_layouts) record_stream_layouts();
     if (conf_layouts) record_conf_layouts();
     record_buckets_ahead({split, buckets.end()});
     // the VRAM still free now holds copies of cold experts (--expert-cache), down to --expert-cache-keep
@@ -625,6 +642,28 @@ class Backend final : public serve::Backend {
     std::fprintf(stderr, "server: bound-bucket graphs recorded ahead: %d (step %d, drafter %d) in %.0f ms, %zu of %zu buckets, up to %lld of %lld tokens%s; VRAM free %.3f -> %.3f GiB\n",
                  nb, m.graphs_recorded() - g1, m.mtp_graphs_recorded() - d1, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb).count(), done,
                  buckets.size(), static_cast<long long>(upto), static_cast<long long>(m.capacity()), floor_hit ? " (stopped at the VRAM floor)" : "", v0,
+                 serve::vram_free_gib(*loader_, *fab_));
+  }
+
+  // Every stream count's full-depth step (n sequences of draft_depth(n) + 1 rows) at the bound buckets up to
+  // kLayoutBoundMax, for each start state recorded so far. The warm-up's traffic replays only the counts it happened to
+  // pass through, while a level of n streams passes through every count below n as its requests start and end: each
+  // count's first step would record its graph while serving, with every stream waiting. Most streams first; they stop
+  // at the conf layouts' VRAM floor.
+  void record_stream_layouts() {
+    constexpr double kFloorMiB = kGraphRoomMiB + 32;
+    Model &m = *model_;
+    std::vector<std::pair<int, int>> layouts;
+    for (int n = m.slots(); n >= 1; --n) {
+      const int r = adapter_->draft_depth(n) + 1;
+      if (r >= 2 && n * r <= adapter_->step_rows_at(n)) layouts.push_back({n * r, r});
+    }
+    if (layouts.empty()) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    const double v0 = serve::vram_free_gib(*loader_, *fab_);
+    const int n = m.record_layout_graphs(layouts, kLayoutBoundMax, kFloorMiB);
+    std::fprintf(stderr, "server: full-depth steps of 1..%d streams: %d step graphs (bound buckets up to %lld tokens) recorded in %.0f ms; VRAM free %.3f -> %.3f GiB\n",
+                 m.slots(), n, static_cast<long long>(kLayoutBoundMax), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), v0,
                  serve::vram_free_gib(*loader_, *fab_));
   }
 

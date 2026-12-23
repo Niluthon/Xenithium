@@ -20,7 +20,7 @@ constexpr double kTwoCardMaxSlots = 16;
 
 bool wide_step_rows_two_cards(const st::View &v) {
   const std::string_view rows = v.get("XEN_STEP_ROWS");
-  return (rows == "64" || rows == "128") && v.get("XEN_Q38_TP") != "4";
+  return (rows == "64" || rows == "128") && v.get("XEN_Q38_TP") != "4" && v.get("XEN_Q38_TP") != "5";
 }
 std::string wide_step_rows_text(const st::View &v) { return std::string(v.get("XEN_STEP_ROWS")) + "-row steps need four cards: XEN_Q38_TP 4"; }
 
@@ -38,7 +38,7 @@ std::vector<st::Rule> option_rules() {
       {.id = "drafter-mtp-from.needs-both", .keys = {"XEN_DRAFTER_MTP_FROM"}, .when = st::all_of({dflash, st::set("XEN_MTP")}),
        .why = "needs both drafters (XEN_DRAFTER_MODEL and XEN_MTP)"},
       {.id = "mtp-depth.needs-mtp", .keys = {"XEN_MTP_DEPTH"}, .when = st::set("XEN_MTP"), .why = "needs an MTP drafter (XEN_MTP)"},
-      {.id = "block-drafter.switches", .keys = {"XEN_DRAFTER_DEFER", "XEN_DRAFTER_CUT"}, .when = dflash, .why = "needs the DFlash drafter"},
+      {.id = "block-drafter.switches", .keys = {"XEN_DRAFTER_DEFER", "XEN_DRAFTER_CUT", "XEN_DRAFTER_FIT"}, .when = dflash, .why = "needs the DFlash drafter"},
       {.id = "unequal-segments.needs-drafter", .keys = {"XEN_UNEQUAL_SEGMENTS"}, .when = any_drafter, .why = "needs a drafter (XEN_MTP or XEN_DRAFTER_MODEL)"},
       {.id = "unequal-segments.needs-adaptive", .keys = {"XEN_UNEQUAL_SEGMENTS"}, .when = st::is_not("XEN_ADAPTIVE_DEPTH", "0"),
        .why = "needs XEN_ADAPTIVE_DEPTH on"},
@@ -57,6 +57,10 @@ std::vector<st::Rule> option_rules() {
        .why = "xmx needs the int8 or int8-v4 KV (XEN_KV); with bf16 simd is the only kernel", .unsupported = st::Unsupported::refused},
       {.id = "kv-v4-centre.needs-int8-v4", .keys = {"XEN_KV_V4_CENTRE"}, .when = st::is("XEN_KV", "int8-v4"),
        .why = "centres the int8-v4 KV's values: needs XEN_KV int8-v4"},
+      {.id = "five-card-decode.five-cards", .keys = {"XEN_DEC_WIRE16", "XEN_PF_WIRE16", "XEN_PENTA1_ROWS", "XEN_C4_ROUTE", "XEN_DEC_SILENT4"},
+       .when = st::is("XEN_Q38_TP", "5"), .why = "only with five cards (XEN_Q38_TP 5)"},
+      {.id = "expert-down-pairs.four-or-five-cards", .keys = {"XEN_MOE_DOWN_PAIR5"}, .when = st::one_of("XEN_Q38_TP", {"4", "5"}),
+       .why = "only where a card holds 128 expert columns (four or five cards)"},
       {.id = "draft-trees.need-block-drafter", .keys = {"XEN_DRAFTER_TREE", "XEN_DRAFTER_TREE_SEQS"},
        .when = st::all_of({st::is("XEN_DRAFTER", "1"), dflash}), .why = "needs the DFlash drafter"},
       {.id = "draft-trees.chains-beside-mtp", .keys = {"XEN_DRAFTER_TREE", "XEN_DRAFTER_TREE_SEQS"},
@@ -66,8 +70,8 @@ std::vector<st::Rule> option_rules() {
       {.id = "moe-cpu.not-four-cards",
        .keys = {"XEN_MOE_CPU", "XEN_MOE_CPU_THREADS", "XEN_MOE_CPU_CORES", "XEN_MOE_CPU_PCT", "XEN_MOE_CPU_MIN_ROWS", "XEN_MOE_CPU_MIN_COLD",
                 "XEN_MOE_CPU_TIMEOUT_MS"},
-       .when = st::is_not("XEN_Q38_TP", "4"),
-       .why = "not at TP4 (32-column expert quarters)"},
+       .when = st::none_of({st::is("XEN_Q38_TP", "4"), st::is("XEN_Q38_TP", "5")}),
+       .why = "not at TP4 / TP5 (32- / 128-column expert slices)"},
       {.id = "prefill-gemm.needs-long-chunks", .keys = {"XEN_PREFILL_GEMM"},
        .when = st::any_of({st::is("XEN_PREFILL_CHUNK", "0"), st::at_least("XEN_PREFILL_CHUNK", kOneDnnMinChunk)}),
        .why = "qwen38: only with a prefill chunk of 2,048+"},
@@ -77,8 +81,20 @@ std::vector<st::Rule> option_rules() {
       {.id = "step-rows.wide-on-four-cards", .kind = st::RuleKind::refuses, .keys = {"XEN_STEP_ROWS"}, .custom = wide_step_rows_two_cards,
        .message = wide_step_rows_text},
       {.id = "slots.past-16-on-four-cards", .kind = st::RuleKind::refuses, .keys = {"XEN_SLOTS"},
-       .when = st::all_of({st::at_least("XEN_SLOTS", kTwoCardMaxSlots + 1), st::is_not("XEN_Q38_TP", "4")}),
+       .when = st::all_of({st::at_least("XEN_SLOTS", kTwoCardMaxSlots + 1), st::is_not("XEN_Q38_TP", "4"), st::is_not("XEN_Q38_TP", "5")}),
        .why = "more than 16 slots need four cards: XEN_Q38_TP 4"},
+      // five cards (attention on four, experts on five): what the layout does not run (Model's constructor refuses the same)
+      {.id = "decode-moe.w4a8-not-five-cards", .kind = st::RuleKind::refuses, .keys = {"XEN_DECODE_MOE"},
+       .when = st::all_of({st::is("XEN_DECODE_MOE", "w4a8"), st::is("XEN_Q38_TP", "5")}),
+       .why = "five cards decode with the W4A16 experts (the W4A8 decode kernels have no five-card shape): w4a16 or auto"},
+      {.id = "five-cards.kv-split-tokens", .kind = st::RuleKind::refuses, .keys = {"XEN_Q38_TP", "XEN_KV_SPLIT"},
+       .when = st::all_of({st::is("XEN_Q38_TP", "5"), st::is_not("XEN_KV_SPLIT", "tokens")}), .why = "five cards hold the KV split by tokens",
+       .fix = "XEN_KV_SPLIT tokens (the .tp5.env setup sets it), or XEN_Q38_TP 4"},
+      // the DFlash drafter on five cards runs on the four attention cards: its head is its own draft-vocabulary rows over them
+      {.id = "five-cards.block-drafter-draft-vocab", .kind = st::RuleKind::refuses, .keys = {"XEN_DRAFT_VOCAB"},
+       .when = st::all_of({st::is("XEN_Q38_TP", "5"), st::set("XEN_DRAFTER_MODEL"), st::is("XEN_DRAFT_VOCAB", "0")}),
+       .why = "the DFlash drafter on five cards drafts from its own draft vocabulary on the four attention cards (the target's lm_head is split five ways)",
+       .fix = "XEN_DRAFT_VOCAB 98432 (the .tp5.env setup's), or XEN_Q38_TP 4"},
       {.id = "prefill-owner-rows.no-fetch", .kind = st::RuleKind::refuses, .keys = {"XEN_PREFILL_OWNER_ROWS", "XEN_PREFILL_FETCH"},
        .when = st::all_of({st::is("XEN_PREFILL_OWNER_ROWS", "1"), st::at_least("XEN_PREFILL_FETCH", 1)}),
        .why = "the two-card owner rows replace the layer-ahead expert fetch: set XEN_PREFILL_FETCH 0"},
@@ -125,7 +141,7 @@ st::Profile settings_profile(const model::ModelConfig *cfg) {
   using C = st::Capability;
   p.has = {C::moe_runtime_cards, C::expert_tiering, C::moe_numerics, C::lm_head_formats, C::qsa_prompt, C::layer_pipeline, C::block_drafter, C::two_drafters,
            C::draft_trees, C::draft_scheduling, C::onednn_prefill, C::vision, C::kv_lend, C::yarn, C::step_graphs, C::int4_prefill_numerics};
-  p.reads = {"XEN_MTP", "XEN_DRAFTER_FEATURE", "XEN_CONF_ROWS", "XEN_GRAMMAR_DRAFT_PICK", "XEN_GRAMMAR_DRAFT_LOG", "XEN_STEERING", "XEN_TP_SPLIT", "XEN_KV_V4_CENTRE"};
+  p.reads = {"XEN_MTP", "XEN_DRAFTER_FEATURE", "XEN_DRAFTER_FIT", "XEN_CONF_ROWS", "XEN_GRAMMAR_DRAFT_PICK", "XEN_GRAMMAR_DRAFT_LOG", "XEN_STEERING", "XEN_TP_SPLIT", "XEN_KV_V4_CENTRE"};
   p.setup_key = "XEN_Q38_TP";
   p.max_context = kernels::kQsaMaxTokens;  // the attention kernels' limit
   p.narrow = {

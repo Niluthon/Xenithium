@@ -219,6 +219,9 @@ class StepModel {
   virtual bool conf_replays(std::span<const int> slots, std::span<const int> rows) const { (void)slots, (void)rows; return false; }
   virtual double conf_update_ms(int sequences, int rows) const { (void)sequences, (void)rows; return 0; }
   virtual std::vector<float> draft_probs(int slot) const { (void)slot; return {}; }
+  // One stream drafts to the full depth at every step and the drafter's own cut decides what a step verifies: a cut by
+  // the fitted chance of acceptance knows each step's worth, the adaptive depth only the average.
+  [[nodiscard]] virtual bool cut_sets_depth() const { return false; }
   // The drafter's candidates at each of the slot's last draft positions, best first (grammar draft pick,
   // XEN_GRAMMAR_DRAFT_LOG). None by default.
   virtual DraftCands draft_cands(int slot) const {
@@ -252,6 +255,23 @@ class StepModel {
   virtual void prefill_begin(int slot, const int32_t *tokens, int n, int32_t next) { (void)slot, (void)tokens, (void)n, (void)next; }
   virtual bool prefill_advance(int layers) { (void)layers; return true; }
   virtual void prefill_abort() {}
+  // A long cold prompt's first rows in one read of the model's own (qwen38's pipelined prefill), while nothing decodes:
+  // the position up to which it reads the slot's prompt tokens[0, n) from where the slot is (0: not at all; past the start
+  // only to go on with its own read that `stop` ended), and the read up to `end`. `stop` is asked between chunks: true
+  // ends the read early. Returns where it ended; the slot is then as after a prefill call that ended there, and the
+  // engine reads the rest with this or with ordinary calls. prefill_bulk_stop: the last position up to `pos` where a read
+  // towards `end` can stop for a snapshot and go on (0: none worth it). prefill_bulk_restart: reading all n tokens this way
+  // takes less time than ordinary calls from a cached prefix of `cached` tokens on.
+  virtual int64_t prefill_bulk_end(int slot, const int32_t *tokens, int64_t n) { (void)slot, (void)tokens, (void)n; return 0; }
+  virtual int64_t prefill_bulk_stop(int64_t pos, int64_t end) const { (void)pos, (void)end; return 0; }
+  virtual bool prefill_bulk_restart(const int32_t *tokens, int64_t n, int64_t cached, int tier) const {
+    (void)tokens, (void)n, (void)cached, (void)tier;
+    return false;
+  }
+  virtual int64_t prefill_bulk(int slot, const int32_t *tokens, int64_t end, const std::function<bool()> &stop) {
+    (void)slot, (void)tokens, (void)stop;
+    return end;
+  }
   // Work a prompt's inputs need before its prefill calls can use them (the images its tokens name, encoded). The
   // engine asks once per request, over the rest of its prompt, before its next call:
   //   prefill_inputs_begin: whether such work is left (true: the model holds it pending, nothing ran yet);
@@ -300,6 +320,9 @@ class StepModel {
   // largest T the model serves (0 = none: logits() only). The engine uses it when every host request of the step reads
   // only its top_k (Sampler::cands_ok, no mask, no logprobs).
   virtual int cand_tiles() const { return 0; }
+  // A hint before a verify: the rows it verifies will be read by logits_cands(rows, T). A model may queue that selection
+  // behind the verify; nothing else changes (logits_cands returns the same candidates with or without it).
+  virtual void cands_ahead(int /*T*/) {}
   // The equal parts logits_cands' rows come in (cards: each part's top T tiles of 16 per HeadCands::run, a part's tiles
   // together). 0 = unknown: no masked candidates (BatchEngine::masked_cands needs each part's bound).
   virtual int cand_cards() const { return 0; }
@@ -379,6 +402,9 @@ class StepModel {
   virtual bool snap_inside() const { return false; }
   virtual void snap_arm(int slot, int64_t pos) { (void)slot, (void)pos; }
   virtual int snap_take() { return -2; }
+  // snap_inside_at(lo, pos, end): a call that starts at lo, in a prompt of `end` tokens, captures at pos (lo < pos < end)
+  // when it spans it. false: a call ends at pos instead.
+  virtual bool snap_inside_at(int64_t lo, int64_t pos, int64_t end) const { (void)lo, (void)pos, (void)end; return true; }
   // Whether continuing slot's state (snapshot id, -1 = its live state) keeps the model's own derived per-position state
   // complete (qwen35: the trained sparse-attention selector's resident index; false = the continuation runs without it).
   // Reported by the XEN_PC_LCP_LOG diagnostic.
@@ -465,7 +491,8 @@ struct BatchConfig {
   // prefix_slot_reserve (XEN_PC_SLOT_RESERVE=1): one snapshot per slot is never given up for another slot's snapshot: a
   // parked slot's newest one its next turn can continue from (below its last prompt's end with a drafter, at or below
   // it without: prefix_strict), a running slot's newest. The store's LRU runs over the rest; the asking slot's own
-  // snapshots are thinned as before; marks keep their rule.
+  // snapshots are thinned as before; marks keep their rule. A store with nothing else left (no more snapshots than
+  // slots) gives a mark the least recently used parked slot's.
   bool prefix_slot_reserve = false;
   // prefix_fork_unshared (XEN_PC_FORK_UNSHARED=1): a fork onto another slot whose pages below the snapshot the model
   // shares (StepModel:kv_fork_shares) counts and reserves the pages past it only, after the fork. The same pages end up
@@ -789,7 +816,7 @@ class BatchEngine final : public Engine {
   // The prefix cache. place: a free slot for a prompt (positions [0, need) of pages), continuing the longest
   // cached prefix when use_cache: returns the slot and sets start (prompt tokens already on it), or -1 (the pages are not
   // free even after evicting parked sequences: nothing changed).
-  int place(const std::vector<int32_t> &prompt, int64_t need, bool use_cache, int64_t &start, int tier);
+  int place(const std::vector<int32_t> &prompt, int64_t need, bool use_cache, int64_t &start, int tier, int64_t mark);
   // the smallest YaRN tier holding n tokens plus room to grow: the rest of max_tokens up to a quarter of the
   // tier, and at least a page and the step's writes ahead (rem: the tokens it may still generate)
   int tier_for(int64_t n, int64_t rem) const;
@@ -820,9 +847,14 @@ class BatchEngine final : public Engine {
   void pc_snapshot(int slot, int64_t pos, bool mark, bool inside = false);  // inside: the call's capture (snap_take)
   bool pc_inside(const Req &r) const;  // r's cut goes inside a call (StepModel:snap_inside)
   int pf_call_rows(const Req &r) const;  // the next prefill call's rows when nothing decodes
+  // where the model's own read of r's prompt would end (StepModel::prefill_bulk; 0: none); *head: for the shared head's snapshot
+  int64_t bulk_end(const Req &r, bool *head = nullptr) const;
+  Req *bulk_next(size_t best) const;     // the request that read runs for next, when active_[best] is up (null: none)
   int64_t pc_head(const Req &r) const;  // where r's prefill is cut for the shared head's snapshot (-1: nowhere)
   bool wants_draft_cands(const Req &r) const;  // r's grammar walks its drafts with the drafter's candidates
-  int64_t pc_cut(const Req &r) const;  // where r's prefill is cut for the next turn's snapshot (-1: nowhere)
+  // where a prompt's prefill is cut for the next turn's snapshot (-1: nowhere), by its prefix_mark and its tokens
+  int64_t pc_cut(int64_t mark, int64_t prompt) const;
+  int64_t pc_cut(const Req &r) const { return pc_cut(r.params.prefix_mark, static_cast<int64_t>(r.prompt.size())); }
   struct PcCand {  // a cached state a prompt can continue from
     int src = -1;   // its slot (-1: none)
     int64_t R = 0;  // the position

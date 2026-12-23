@@ -13,7 +13,7 @@ constexpr Choice kDrafterModelNames[] = {{"", "MTP layer"}};
 constexpr Choice kDrafterFeatureChoices[] = {{"stream-mean"}, {"attention-input"}};
 constexpr Choice kDrafterMtpFromChoices[] = {{"0", "DFlash alone"}, {"5"}, {"9"}, {"13"}};
 constexpr Choice kDrafterDeferChoices[] = {{"0", "off"}, {"32"}, {"64"}, {"128"}};
-constexpr Choice kDrafterCutChoices[] = {{"0", "off"}, {"0.01"}, {"0.02"}, {"0.05"}};
+constexpr Choice kDrafterCutChoices[] = {{"0", "off"}, {"0.01"}, {"0.02"}, {"0.05"}, {"0.16", "0.16 (with the draft fit)"}};
 constexpr Choice kDrafterTreeChoices[] = {{"0", "off"}, {"3"}, {"5"}, {"7"}};
 constexpr Choice kDrafterTreeSeqsChoices[] = {{"1"}, {"2"}, {"4"}};
 constexpr Choice kDrafterTreeNoiseChoices[] = {{"auto"}, {"on"}, {"off"}};
@@ -135,6 +135,17 @@ constexpr Setting kEntries[] = {
          "\n"
          "Gives: + decode speed at one stream.\n"
          "Takes: - nothing.\n"
+         "Output: the same."},
+    {.key = "XEN_DRAFTER_FIT", .flag = "--drafter-fit", .label = "DFlash draft fit", .group = Group::speculative, .kind = Kind::toggle,
+     .bind = bind<&serve::Options::drafter_fit>(), .value_hint = "0|1", .needs = {Capability::arch_listed},
+     .brief = "Pick and cut the drafter's guesses by how likely the model is to accept them (a small model fitted on served steps) instead of by the "
+         "drafter's own probabilities. Set `XEN_DRAFTER_CUT` to 0.16 with it (below 0.1 the adaptive depth stays in charge).\n"
+         "\n"
+         "`off`  the drafter's own probabilities, the default\n"
+         "\n"
+         "Gives: + decode speed at one stream (more guesses right, fewer wasted rows).\n"
+         "Takes: - nothing.\n"
+         "Applies: Qwen4-35B-A3B with its DFlash 2 drafter (other models: no fit exists, no change).\n"
          "Output: the same."},
     {.key = "XEN_DRAFTER_TREE", .flag = "--drafter-tree", .label = "DFlash draft tree", .group = Group::speculative, .kind = Kind::integer,
      .bounds = {.lo = 0, .hi = 7, .choices = kDrafterTreeChoices}, .bind = bind<&serve::Options::drafter_tree>(), .unit = "nodes", .value_hint = "N",
@@ -400,6 +411,51 @@ constexpr Setting kEntries[] = {
         "off by default.<br><br>Gives: + decode speed with several streams: fewer launches and a shorter host gap between steps. A low "
         "single-digit gain in steps per second (2 x Arc B60, 1-4 streams); a step of more than 16 sequences or 16 rows a sequence runs as "
         "without.<br>Output: the same as without (the batched accept writes the same bytes; `xenithium-test-tqsa-accept` compares them)."},
+    {.key = "XEN_TWO_DEEP", .label = "Full draft depth at two streams", .group = Group::speculative, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline},
+     .brief = "qwen38 with the MTP drafter: how deep two streams draft. By default each of two streams drafts one token ahead (a 4-row step); with "
+         "`1` each drafts to the full depth (XEN_MTP_DEPTH: an 8-row step), as a single stream does. Off when empty.\n"
+         "\n"
+         "Gives: + generation speed at two streams.\n"
+         "Takes: - steps of twice the rows at two streams. Not part of the benchmarked settings.\n"
+         "Output: every token is still the model's own pick; a step of another row shape rounds differently, as with any change of stream "
+         "count."},
+    {.key = "XEN_CHAIN_AHEAD", .label = "Draft chain records sent ahead", .group = Group::speculative, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
+     .default_text = "1",
+     .brief = "qwen38 with the MTP drafter: the later draft passes' segment records go to the cards before the first pass instead of between passes"
+         " (a host copy queued behind work waits until that queue drains, so the cards idled between passes). Empty or `1`: on; `0`: off.\n"
+         "\n"
+         "Gives: + generation speed (a shorter accept).\n"
+         "Output: identical."},
+    {.key = "XEN_MTP_FH_ROWS", .label = "Drafter front GEMM rows per launch", .group = Group::speculative, .kind = Kind::integer, .bounds = {.lo = 1, .hi = 16, .empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
+     .default_text = "16",
+     .brief = "qwen38 with the MTP drafter: how many step rows one launch of the drafter's first GEMM covers (1-16; default 16). The rows of a "
+         "launch share one read of the weights.\n"
+         "\n"
+         "Gives (more): + generation speed with many streams.\n"
+         "Output: identical (rows are independent)."},
+    {.key = "XEN_MTP_BACK_ROWS", .label = "Drafter pass 1: back half for the read rows only", .group = Group::speculative, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline},
+     .default_text = "1",
+     .brief = "qwen38 with the MTP drafter: the drafter's first pass runs its attention for every verified row (each writes the drafter's KV), "
+         "but only one row per stream is drafted from. With this on, the pass's second half (the MLP mixer, the experts, the head and the pick) "
+         "runs for those rows only: one row of a single stream's step, one row per stream with several. Empty or `1`: on; `0`: every row, as "
+         "before.\n"
+         "\n"
+         "Gives: + generation speed (a shorter drafter pass: about 0.4 ms of a 16-stream step, 0.03 ms of a single stream's).\n"
+         "Output: every token is still the model's own pick; the drafts are the same picks (the checks gave identical greedy replies on and "
+         "off)."},
+    {.key = "XEN_MTP_NORM_REG", .label = "Drafter input norm: low-level kernel", .group = Group::speculative, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
+     .default_text = "1",
+     .brief = "qwen38 with the MTP drafter: the norm of a drafter pass's inputs (the embedding and the hidden state) runs as 40 one-thread items "
+         "per input with block loads instead of 256 items of single reads (4 us a pass instead of 28). Empty or `1`: on; `0`: the previous "
+         "kernel.\n"
+         "\n"
+         "Gives: + generation speed (three passes a step).\n"
+         "Output: every token is still the model's own pick; the norm's sum is taken in another order, so a draft can differ in rare ties."},
 };
 
 }  // namespace

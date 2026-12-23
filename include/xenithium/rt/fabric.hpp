@@ -7,6 +7,8 @@
 #include <level_zero/ze_api.h>
 #include <sycl/sycl.hpp>
 
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <memory>
 #include <span>
@@ -23,6 +25,16 @@ class Fabric {
   // profiling: the compute queues record event timestamps (probes and tests read them). Servers pass false unless a
   // profile is requested: every submit to a profiling queue costs extra host time.
   Fabric(const l0::Loader &loader, std::vector<size_t> ranks, bool profiling = true);
+  // Card r of `parent` as a one-card fabric: the same native context, SYCL context and compute queue, so either one's
+  // memory and events serve the other's launches. The parent outlives it.
+  Fabric(Fabric &parent, size_t r);
+  ~Fabric();
+  // Waits, at most `limit`, for what the compute and copy queues of every live Fabric still run; true if they all
+  // finished. For a process about to exit without unwinding (the server ends an uncaught load error with _Exit): a
+  // card left with a running copy has its copy engine reset by the kernel when the process goes (xe logs
+  // "Engine reset: engine_class=bcs"). The waits run on a helper thread, because a queue's own wait has no limit and a
+  // lost device may never answer.
+  static bool drain_all(std::chrono::milliseconds limit);
   bool profiling() const { return profiling_; }
   // the property list of a compute queue (in order, plus profiling when on); side queues of a model take the same
   static sycl::property_list queue_props(bool profiling);
@@ -52,7 +64,10 @@ class Fabric {
   // Device memory on rank r, resident at once: the free-VRAM query (l0::vram_state) counts a buffer only once it is
   // resident, and the driver may leave that to the first kernel or copy that reads it. A load that sized the hot
   // experts or a KV pool by the free VRAM would hand out the memory of the buffers no kernel had touched yet.
+  // (Diagnostic: each rank's total so far, allocated(); XEN_VRAM_TRACE's per-card totals.)
   void *alloc(size_t r, size_t bytes);
+  static constexpr size_t kAllocTally = 8;
+  size_t allocated(size_t r) const { return r < kAllocTally ? alloc_bytes_[r].load(std::memory_order_relaxed) : 0; }
   void *alloc_host(size_t bytes, l0::MemKind kind = l0::MemKind::Host) { return ctx_.alloc(bytes, kind, nullptr); }
   // Device memory on rank r that kernels on the other ranks may also store to / load
   // from: made resident on every rank, then exported (an IPC handle, kept until release). Without the residency a
@@ -81,6 +96,7 @@ class Fabric {
   uint32_t p2p_flags(size_t from, size_t to) const;
 
  private:
+  std::atomic<size_t> alloc_bytes_[kAllocTally] = {};
   std::vector<size_t> ranks_;
   bool profiling_ = true;
   rt::PairRows pair_rows_;

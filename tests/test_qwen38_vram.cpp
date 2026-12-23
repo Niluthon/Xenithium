@@ -7,7 +7,9 @@
 // counted for the ranking or any serving feature, and kept for the serving features when the ranking file fails.
 // The routed experts' spans (ModelOptions::expert_spans): a load under expert TP without the table is refused, the
 // shapes carry the options' table, a card's blob bytes are its own span's in every size function, and the prepacked
-// two-card blobs fit the equal halves only.
+// two-card blobs fit the equal halves only. Five cards (TP5): attention stays on four (attn_cards), prompt calls run by
+// owner rows, the prefix snapshot is taken inside the call under the same conditions as on four, the layer-ahead fetch
+// stays a one-card path, and the routed experts take equal spans of 128 columns.
 #include <cstdint>
 #include <cstdio>
 #include <optional>
@@ -17,6 +19,7 @@
 
 #include "xenithium/arch/qwen38/model.hpp"
 #include "xenithium/arch/qwen38/runtime_vram.hpp"
+#include "xenithium/util/env.hpp"
 
 namespace {
 
@@ -178,7 +181,8 @@ int main() {
   // 2,400 cold: 60 x 1.1 = 66 - 64 = 2 -> 8, under kPfFetchAutoMin
   CHECK(q::prefill_fetch_blobs(c, a, 1, 2400) == 0, "one card: off below kPfFetchAutoMin");
   CHECK(q::prefill_fetch_blobs(c, a, 1, 0) == 0, "nothing cold: off");
-  CHECK(q::prefill_fetch_blobs(c, a, 2, 8356) == 0 && q::prefill_fetch_blobs(c, a, 4, 8356) == 0, "two and four cards: off");
+  CHECK(q::prefill_fetch_blobs(c, a, 2, 8356) == 0 && q::prefill_fetch_blobs(c, a, 4, 8356) == 0 && q::prefill_fetch_blobs(c, a, 5, 8356) == 0,
+        "two, four and five cards: off");
   q::ModelOptions cpu = a;
   cpu.moe_cpu.mode = "auto";
   CHECK(q::prefill_fetch_blobs(c, cpu, 1, 8356) == 0, "the MoE CPU path: off");
@@ -215,6 +219,40 @@ int main() {
   }
   test_expert_spans(c, a);
   test_split_tables();
+  // five cards
+  static_assert(q::kMaxCards == 5 && q::attn_cards(5) == 4 && q::attn_cards(4) == 4 && q::attn_cards(2) == 2 && q::attn_cards(1) == 1,
+                "attention runs on at most four cards");
+  q::ModelOptions o5;
+  CHECK(q::prefill_owner_rows(o5, 5) && q::prefill_owner_rows(o5, 4) && !q::prefill_owner_rows(o5, 2) && !q::prefill_owner_rows(o5, 1),
+        "prompt calls by owner rows: four and five cards (two only with prefill_owner_rows_tp2)");
+  o5.prefill_owner_rows_tp2 = true;
+  CHECK(q::prefill_owner_rows(o5, 2) && !q::prefill_owner_rows(o5, 1), "prefill_owner_rows_tp2: two cards by owner rows");
+  if (!xenithium::util::env_set("XEN_SNAP_INSIDE")) {  // (the switch's default: on)
+    q::ModelOptions s5;
+    s5.snap_gib = 1.0;
+    CHECK(q::snap_inside_on(s5, 5) && q::snap_inside_on(s5, 4) && !q::snap_inside_on(s5, 2) && !q::snap_inside_on(s5, 1),
+          "the in-call snapshot: with prompt calls by owner rows (four and five cards)");
+    q::ModelOptions off = s5;
+    off.snap_gib = 0;
+    CHECK(!q::snap_inside_on(off, 5), "the in-call snapshot: off without a prefix cache");
+    off = s5, off.calib = true;
+    CHECK(!q::snap_inside_on(off, 5), "the in-call snapshot: off in calibration");
+    off = s5, off.gdn_scan = false;
+    CHECK(!q::snap_inside_on(off, 5), "the in-call snapshot: off without the GDN scan");
+    q::ModelOptions df = s5;
+    df.dflash_dir = "drafter";
+    CHECK(q::snap_inside_on(df, 4) && q::snap_inside_on(df, 5), "the in-call snapshot: on with the DFlash drafter too (its rings are snapshot pieces)");
+  }
+  {  // five cards: Flash-Next's 640 expert columns in five equal spans
+    q::Config flash;
+    flash.moe_inter = 640;
+    const xenithium::util::CardSpans s5 = q::expert_spans(flash, 5);
+    bool equal = s5.cards == 5;
+    for (int card = 0; card < 5 && equal; ++card) equal = s5[card].start == 128 * card && s5[card].len == 128;
+    CHECK(equal && q::expert_spans_text(flash, s5) == "128:128:128:128:128 of 640 expert columns", "five cards: 128 expert columns per card");
+    flash.moe_inter = 512;  // Qwen4-35B-A3B's
+    CHECK(q::expert_spans_text(flash, q::expert_spans(flash, 5)) == "96:96:96:96:128 of 512 expert columns", "five cards of 512 columns: 96 on the attention cards, 128 on the fifth");
+  }
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

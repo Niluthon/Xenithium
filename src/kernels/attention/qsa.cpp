@@ -259,6 +259,203 @@ sycl::event prep(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights &
   });
 }
 
+// ---- prep, int8 / int8-v4 KV: one thread per (row, unit) ------------------------------------------------------------
+// The SIMT prep above is a chain of work-group reductions and barriers per unit (the kv unit: six barriers and software
+// divisions), 12 us a launch at any row count. Here a unit is one thread with its dims in registers: the same value
+// per dim by the same operations, except the sum of squares' order (one thread's reduction, not a work-group's) and the
+// reciprocal root (an IEEE root and division, as the scales' divisions are). Every path that preps a row launches this
+// kernel (decode steps, tree steps, prompt calls: prep_kv), so a row's stored bits do not depend on the path.
+// A launch is as long as its longest thread, so the units are small: a q head, K or V of a kv head, an indexer query
+// head, the raw index key with the block's compressed key (5.6 us a launch at one row; with the kv head or the indexer
+// as one unit 7 us, and hoisting every unit's loads above the row's record lookup was slower as well).
+// rope_rows (M-RoPE) and MEAN (int8-v4 V centred on w.v_mean before its rotation) as the SIMT prep's.
+template <QsaKv KV, bool TREE, bool MEAN>
+class QsaPrepRegK;
+namespace regprep {
+// N fp32 values rounded to bf16 (bfr), read in 512-byte messages
+template <int N>
+inline esimd::simd<float, N> load_bfr(const float *p) SYCL_ESIMD_FUNCTION {
+  esimd::simd<float, N> v;
+#pragma unroll
+  for (int i = 0; i < N / 128; ++i) v.template select<128, 1>(i * 128) = esimd::block_load<float, 128>(p + i * 128);
+  return esimd::simd<float, N>(esimd::simd<bf16, N>(v));
+}
+// The SIMT prep's norm_rope over an N-dim head: the rms norm with its bf16 weight, rounded to bf16, then the first
+// kQsaRot dims rotated in pairs (d, d + 32) by the rope row (cos | sin), rounded to bf16.
+template <int N>
+inline esimd::simd<float, N> norm_rope(esimd::simd<float, N> v, const bf16 *nw, const bf16 *rope_row, float eps) SYCL_ESIMD_FUNCTION {
+  const esimd::simd<float, N> sq = v * v;
+  const float m = esimd::reduce<float>(sq, std::plus<>()) / static_cast<float>(N) + eps;
+  const float rr = esimd::div_ieee(esimd::simd<float, 1>(1.f), esimd::sqrt_ieee(esimd::simd<float, 1>(m)))[0];
+  const esimd::simd<float, N> wv = esimd::block_load<bf16, N>(nw);
+  esimd::simd<float, N> n = esimd::simd<float, N>(esimd::simd<bf16, N>(v * rr * (wv + 1.f)));
+  constexpr int kHalf = kQsaRot / 2;
+  const esimd::simd<float, kHalf> cs = esimd::block_load<bf16, kHalf>(rope_row), sn = esimd::block_load<bf16, kHalf>(rope_row + kHalf);
+  const esimd::simd<float, kHalf> a = n.template select<kHalf, 1>(0), b = n.template select<kHalf, 1>(kHalf);
+  n.template select<kHalf, 1>(0) = esimd::simd<float, kHalf>(esimd::simd<bf16, kHalf>(a * cs - b * sn));
+  n.template select<kHalf, 1>(kHalf) = esimd::simd<float, kHalf>(esimd::simd<bf16, kHalf>(b * cs + a * sn));
+  return n;
+}
+}  // namespace regprep
+
+template <QsaKv KV, bool TREE, bool MEAN = false>
+sycl::event prep_reg(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights &w, const QsaCache &c, const bf16 *rope, const SegW &sw,
+                     const QsaScratch &sc, int ring_from = 0, const bf16 *rope_rows = nullptr) {
+  static_assert(KV == QsaKv::i8 || KV == QsaKv::i8v4, "prep_reg: the 8-bit KV dtypes");
+  static_assert(!MEAN || KV == QsaKv::i8v4, "V centring is an int8-v4 form");
+  static_assert(kD == 256 && kID == 128 && kQsaV4Group == kVRotBlock && kQsaRot == 64 && kQsaRopeRow == kQsaRot, "prep_reg: the head shapes it is written for");
+  constexpr bool V4 = KV == QsaKv::i8v4;
+  // Units of a row: its q heads, K then V of each kv head, the indexer's query heads, the raw index key with the block's
+  // compressed key.
+  const int hq = s.hq(), aq = s.attn_hq(), hkv = s.hkv(), u_v = aq + hkv, u_idx = aq + 2 * hkv, units = u_idx + kQsaIdxHeads + 1;
+  const int ldy = w.qkv.n, ldi = w.idx.n, qn = s.q_n();
+  const int kvq = qn + s.peer_q_n();  // k's first column
+  const int ways = s.kv_ways(), side = s.kv_side(), ptok = s.page_tokens(), tree_row0 = c.tree_row0;
+  const float eps = s.eps;
+  const float *y = sc.y, *yi = sc.yi;
+  bf16 *qo = sc.q, *iqo = sc.iq, *ring0 = c.ring, *kc = c.kc, *tkc = c.tkc;
+  int8_t *kp = reinterpret_cast<int8_t *>(c.k);
+  uint8_t *vp = c.v;
+  float *ksp = c.ks;
+  float *vsp = c.vs;
+  int32_t *nblk = sc.nblk;
+  const int32_t *pages0 = c.pages, *rec = sw.rec;
+  const int slot_pages = c.slot_pages, rstride = sw.stride, seg_rows = sw.seg_rows;
+  const bf16 *qnw = w.q_norm, *knw = w.k_norm, *iqw = w.iq_norm, *ikw = w.ik_norm;
+  const bf16 *rrows = rope_rows;  // M-RoPE: the rows' own rope rows (QsaRowsScratch::rope_rows); null = the table
+  const float *vmean = w.v_mean;  // MEAN: [hkv][256]
+  return q.parallel_for<QsaPrepRegK<KV, TREE, MEAN>>(
+      sycl::nd_range<2>({static_cast<size_t>(rows), static_cast<size_t>(units)}, {1, 1}), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+        const int r = static_cast<int>(it.get_global_id(0)), u = static_cast<int>(it.get_global_id(1));
+        // the row's segment, its (virtual) position, its slot's page table and ring: as the SIMT prep
+        const SegRow sr = seg_row(rec, rstride, seg_rows, r);
+        const int p = sr.pos, pos0 = p - sr.j, rbase = r - sr.j;
+        TreeRow tr{p, sr.j, kAncIdentity, false};
+        if constexpr (TREE) tr = tree_row(rec, rstride, sr);
+        const int vpos = tr.vp;
+        const int32_t *pages = pages0 + static_cast<size_t>(sr.slot) * slot_pages;
+        const int rdelta = rstride >= kSegRec ? rec[sr.seg * rstride + kSegRope] : 0;
+        // the rope row of the row's position (table: vpos + delta), or of launch row r with M-RoPE rows (the SIMT
+        // prep's rope_at)
+        const bf16 *rrow = rrows ? rrows + static_cast<ptrdiff_t>(r) * kQsaRopeRow : rope + static_cast<size_t>(vpos + rdelta) * kQsaRopeRow;
+        const float *yr = y + static_cast<size_t>(r) * ldy, *yir = yi + static_cast<size_t>(r) * ldi;
+        if (u < aq) {
+          const bool own = ways == 1 || u / hq == side;  // its own heads' q | gate rows, or the partner's q rows
+          const int col = own ? (u % hq) * 2 * kD : qn + (u % hq) * kD;
+          const esimd::simd<float, kD> o = regprep::norm_rope<kD>(regprep::load_bfr<kD>(yr + col), qnw, rrow, eps);
+          esimd::block_store<bf16, kD>(qo + (static_cast<size_t>(r) * aq + u) * kD, esimd::simd<bf16, kD>(o));
+        } else if (u < u_idx) {
+          const bool is_v = u >= u_v;
+          const int kh = is_v ? u - u_v : u - aq;
+          size_t slot;
+          if (ways == 1) {
+            slot = (static_cast<size_t>(pages[p >> 6]) * hkv + kh) * kQsaPage + (p & 63);
+          } else if (TREE && tr.tree) {
+            slot = static_cast<size_t>(tree_row0) + static_cast<size_t>(r) * hkv + kh;  // the step area, every card
+          } else if (p % ways == side) {
+            slot = (static_cast<size_t>(pages[p >> 6]) * hkv + kh) * ptok + (p & 63) / ways;
+          } else {
+            return;  // the partner's position
+          }
+          if (!is_v) {
+            // K: int8 codes over the row's amax (i8_enc), the scale amax / 127; both divisions IEEE
+            const esimd::simd<float, kD> kn = regprep::norm_rope<kD>(regprep::load_bfr<kD>(yr + kvq + kh * kD), knw, rrow, eps);
+            const float ka = esimd::hmax<float>(esimd::abs(kn));
+            const bool kz = !(ka > 0.f);
+            const float kinv = kz ? 0.f : esimd::div_ieee(esimd::simd<float, 1>(127.f), esimd::simd<float, 1>(ka))[0];
+            esimd::simd<int8_t, kD> kcode(esimd::max(esimd::min(esimd::rnde<float, kD>(kn * kinv), 127.f), -127.f));
+            if (kz) kcode = esimd::simd<int8_t, kD>(static_cast<int8_t>(0));
+            esimd::block_store<int8_t, kD>(kp + slot * kD, kcode);
+            ksp[slot] = kz ? 0.f : esimd::div_ieee(esimd::simd<float, 1>(ka), esimd::simd<float, 1>(127.f))[0];
+            return;
+          }
+          esimd::simd<float, kD> vr = regprep::load_bfr<kD>(yr + kvq + (hkv + kh) * kD);
+          if constexpr (MEAN) {  // centred: v - mean in fp32 (QsaWeights::v_mean), before the rotation
+            esimd::simd<float, kD> vm;
+#pragma unroll
+            for (int i = 0; i < kD / 128; ++i) vm.template select<128, 1>(i * 128) = esimd::block_load<float, 128>(vmean + static_cast<size_t>(kh) * kD + i * 128);
+            vr = vr - vm;
+          }
+          if constexpr (V4) {
+            // V: every 32-dim block rotated (vrot_lane's butterflies and norm), one bf16 scale per block s = bf16(amax / 7),
+            // codes rne(v (1 / s)) clamped to +-7 (i4_enc), two per byte: dim d (even) low, d + 1 high
+            vrot_fwht<kD, kVRotBlock>(vr);
+            vr = vr * kVRotNorm;
+            esimd::simd<float, kQsaV4Scales> am;
+#pragma unroll
+            for (int g = 0; g < kQsaV4Scales; ++g) {
+              const esimd::simd<float, kQsaV4Group> blk = vr.template select<kQsaV4Group, 1>(g * kQsaV4Group);
+              am.template select<1, 1>(g) = esimd::simd<float, 1>(esimd::hmax<float>(esimd::abs(blk)));
+            }
+            const esimd::simd<float, kQsaV4Scales> s7 = esimd::simd<bf16, kQsaV4Scales>(esimd::div_ieee(am, esimd::simd<float, kQsaV4Scales>(7.f)));
+            esimd::simd<float, kQsaV4Scales> sf(0.f);
+            sf.merge(s7, am > 0.f);
+            const esimd::simd<float, kQsaV4Scales> i7 = esimd::div_ieee(esimd::simd<float, kQsaV4Scales>(1.f), sf);
+            esimd::simd<float, kQsaV4Scales> vinv(0.f);
+            vinv.merge(i7, sf > 0.f);
+            esimd::block_store<bf16, kQsaV4Scales>(reinterpret_cast<bf16 *>(vsp) + slot * kQsaV4Scales, esimd::simd<bf16, kQsaV4Scales>(sf));
+            esimd::simd<float, kD> inv_d;
+#pragma unroll
+            for (int g = 0; g < kQsaV4Scales; ++g) {
+              const float ig = vinv[g];
+              inv_d.template select<kQsaV4Group, 1>(g * kQsaV4Group) = esimd::simd<float, kQsaV4Group>(ig);
+            }
+            esimd::simd<int32_t, kD> cv(esimd::max(esimd::min(esimd::rnde<float, kD>(vr * inv_d), 7.f), -7.f));
+            const esimd::simd<int32_t, kD / 2> lo = cv.template select<kD / 2, 2>(0), hi = cv.template select<kD / 2, 2>(1);
+            esimd::block_store<uint8_t, kD / 2>(vp + slot * (kD / 2), esimd::simd<uint8_t, kD / 2>((lo & 0xF) | ((hi & 0xF) << 4)));
+          } else {
+            // V: int8 codes over the row's amax and the scale amax / 127, as K
+            const float va = esimd::hmax<float>(esimd::abs(vr));
+            const bool vz = !(va > 0.f);
+            const float vinv = vz ? 0.f : esimd::div_ieee(esimd::simd<float, 1>(127.f), esimd::simd<float, 1>(va))[0];
+            esimd::simd<int8_t, kD> vcode(esimd::max(esimd::min(esimd::rnde<float, kD>(vr * vinv), 127.f), -127.f));
+            if (vz) vcode = esimd::simd<int8_t, kD>(static_cast<int8_t>(0));
+            esimd::block_store<int8_t, kD>(reinterpret_cast<int8_t *>(vp) + slot * kD, vcode);
+            vsp[slot] = vz ? 0.f : esimd::div_ieee(esimd::simd<float, 1>(va), esimd::simd<float, 1>(127.f))[0];
+          }
+        } else if (u < u_idx + kQsaIdxHeads) {
+          const int hh = u - u_idx;
+          const esimd::simd<float, kID> o = regprep::norm_rope<kID>(regprep::load_bfr<kID>(yir + hh * kID), iqw, rrow, eps);
+          esimd::block_store<bf16, kID>(iqo + (static_cast<size_t>(r) * kQsaIdxHeads + hh) * kID, esimd::simd<bf16, kID>(o));
+        } else {
+          bf16 *ring = ring0 + static_cast<size_t>(sr.slot) * kQsaRing * kID;
+          if (r >= ring_from) {
+            const esimd::simd<float, kID> raw = regprep::load_bfr<kID>(yir + kQsaIdxHeads * kID);
+            esimd::block_store<bf16, kID>(ring + static_cast<size_t>(p % kQsaRing) * kID, esimd::simd<bf16, kID>(raw));
+          }
+          nblk[r] = (vpos + 1) / kQsaCompress;
+          if ((vpos + 1) % kQsaCompress == 0) {
+            const int b = vpos / kQsaCompress;
+            esimd::simd<float, kID> sum(0.f);
+#pragma unroll
+            for (int j = 0; j < kQsaCompress; ++j) {
+              const int pj = b * kQsaCompress + j;
+              esimd::simd<float, kID> v;
+              if (pj >= pos0) {  // the path's raw key at pj: a tree row's ancestor (TREE), the row pj - pos0 of a chain
+                const int prow = TREE ? anc_row(tr.anc, pj - pos0) : pj - pos0;
+                v = regprep::load_bfr<kID>(yi + static_cast<size_t>(rbase + prow) * ldi + kQsaIdxHeads * kID);
+              } else {
+                v = esimd::block_load<bf16, kID>(ring + static_cast<size_t>(pj % kQsaRing) * kID);
+              }
+              if (j == 0) sum = v;
+              else sum = sum + v;
+            }
+            const esimd::simd<float, kID> mean = esimd::simd<float, kID>(esimd::simd<bf16, kID>(sum / static_cast<float>(kQsaCompress)));
+            // the block's rope row: its first position's (M-RoPE: that position's launch row, readable before pos0)
+            const bf16 *brow = rrows ? rrows + static_cast<ptrdiff_t>(rbase + b * kQsaCompress - pos0) * kQsaRopeRow
+                                     : rope + static_cast<size_t>(b * kQsaCompress + rdelta) * kQsaRopeRow;
+            const esimd::simd<float, kID> o = regprep::norm_rope<kID>(mean, ikw, brow, eps);
+            // the pool's key where a chain puts it (tr.depth == sr.j); a tree row's own key in tkc
+            if (tr.depth == sr.j)
+              esimd::block_store<bf16, kID>(kc + (static_cast<size_t>(pages[b / kQsaPageBlocks]) * kQsaPageBlocks + (b % kQsaPageBlocks)) * kID,
+                                            esimd::simd<bf16, kID>(o));
+            if constexpr (TREE)
+              if (tr.tree) esimd::block_store<bf16, kID>(tkc + static_cast<size_t>(r) * kID, esimd::simd<bf16, kID>(o));
+          }
+        }
+      });
+}
+
 // ---- score: every complete block of every row on DPAS (A = 8 compressed keys, B = the 16 query
 // columns row x indexer head of a 4-row group). One work-item = 64 blocks; keys = score bits with
 // the sign cleared. Spills 512 B at 128 GRF. Rows beyond 4 run as further 4-row groups; a group never spans two
@@ -1375,6 +1572,17 @@ sycl::event ring_tail(sycl::queue &q, int m, int ldi, const SegW &sw, const floa
   });
 }
 
+// The ring as a call ending after `row` rows leaves it (QsaRowsScratch::snap_ring; row's position a multiple of 16, so
+// row - 16 + i sits at ring entry i).
+class QsaRingAtK;
+sycl::event ring_at(sycl::queue &q, int row, int ldi, const float *yi, bf16 *ring) {
+  const int r0 = row - kQsaRing;
+  return q.parallel_for<QsaRingAtK>(sycl::nd_range<1>(static_cast<size_t>(kQsaRing) * kID, kID), [=](sycl::nd_item<1> it) {
+    const int i = static_cast<int>(it.get_group(0)), d = static_cast<int>(it.get_local_id(0));
+    ring[static_cast<size_t>(i) * kID + d] = bf16(bfr(yi[static_cast<size_t>(r0 + i) * ldi + kQsaIdxHeads * kID + d]));
+  });
+}
+
 // Tiles per prefill attention work-group; XEN_QSA_PF_TILES=1 selects the decode's tiling (the bits of
 // qsa_rows == the decode path, test-qsa's contract).
 int pf_tiles() {
@@ -1386,11 +1594,18 @@ int pf_tiles() {
 template <bool TREE = false>
 sycl::event prep_kv(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights &w, const QsaCache &c, const bf16 *rope, const SegW &sw,
                     const QsaScratch &sc, int ring_from = 0, const bf16 *rope_rows = nullptr) {
+  // (XEN_QSA_PREP_REG=0: the SIMT prep for the 8-bit KV dtypes too; one value per process, so every path agrees)
+  static const bool reg = util::env_int_or("XEN_QSA_PREP_REG", 1) != 0;
   switch (s.kv) {
-    case QsaKv::i8: return prep<QsaKv::i8, TREE>(q, s, rows, w, c, rope, sw, sc, ring_from, rope_rows);
+    case QsaKv::i8:
+      return reg ? prep_reg<QsaKv::i8, TREE>(q, s, rows, w, c, rope, sw, sc, ring_from, rope_rows)
+                 : prep<QsaKv::i8, TREE>(q, s, rows, w, c, rope, sw, sc, ring_from, rope_rows);
     case QsaKv::i8v4:
-      return w.v_mean ? prep<QsaKv::i8v4, TREE, true>(q, s, rows, w, c, rope, sw, sc, ring_from, rope_rows)
-                      : prep<QsaKv::i8v4, TREE>(q, s, rows, w, c, rope, sw, sc, ring_from, rope_rows);
+      if (w.v_mean)
+        return reg ? prep_reg<QsaKv::i8v4, TREE, true>(q, s, rows, w, c, rope, sw, sc, ring_from, rope_rows)
+                   : prep<QsaKv::i8v4, TREE, true>(q, s, rows, w, c, rope, sw, sc, ring_from, rope_rows);
+      return reg ? prep_reg<QsaKv::i8v4, TREE>(q, s, rows, w, c, rope, sw, sc, ring_from, rope_rows)
+                 : prep<QsaKv::i8v4, TREE>(q, s, rows, w, c, rope, sw, sc, ring_from, rope_rows);
     default: return prep<QsaKv::bf16, TREE>(q, s, rows, w, c, rope, sw, sc, ring_from, rope_rows);
   }
 }
@@ -1414,10 +1629,10 @@ sycl::event attn_kv_g(sycl::queue &q, const QsaShape &s, int rows, const QsaCach
   }
 }
 // the attention's q heads per kv head: 12 (one / two cards, or four with the split by tokens), 8 (Qwen4's 16 / 2 heads on
-// one / two cards), 6 (four cards)
+// one / two cards, or four with the split by tokens), 6 (four cards)
 template <bool TREE = false>
 sycl::event attn_kv(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c, const SegW &sw, const QsaScratch &sc, int tpw = 1) {
-  if (s.kv_ways() > 1) return attn_kv_g<12, TREE, true>(q, s, rows, c, sw, sc, tpw);
+  if (s.kv_ways() > 1) return s.grp() == 8 ? attn_kv_g<8, TREE, true>(q, s, rows, c, sw, sc, tpw) : attn_kv_g<12, TREE, true>(q, s, rows, c, sw, sc, tpw);
   switch (s.lgrp()) {
     case 6: return attn_kv_g<6, TREE>(q, s, rows, c, sw, sc, tpw);
     case 8: return attn_kv_g<8, TREE>(q, s, rows, c, sw, sc, tpw);
@@ -1476,12 +1691,12 @@ void decode_middle(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights
 }
 // The heads' split and the attention kernel's groups: 12, 8 or 6 q heads per card and kv head (qwen38's 12 q heads per kv
 // head on one / two / four cards, Qwen4's 8 on one / two, a 6-head model on one / two: every head of a group is computed
-// alike, its bits do not depend on the group's other heads); the split by tokens attends with all 12 q heads of the kv
-// head (Qwen4 on four cards is not built: 4 q heads per card).
+// alike, its bits do not depend on the group's other heads); the split by tokens attends with all 12 (Qwen4: 8) q heads of
+// the kv head. Qwen4 on four cards takes the split by tokens only (the heads split's 4 q heads per card are not built).
 void check_heads(const QsaShape &s, const char *who) {
-  if (!s.split_ok() || (s.lgrp() != 12 && s.lgrp() != 8 && s.lgrp() != 6) || (s.kv_ways() > 1 && s.grp() != 12))
+  if (!qsa_heads_built(s))
     throw std::invalid_argument(std::string(who) + ": heads must split over the cards (whole kv heads per card, or a kv head's q heads over its cards); "
-                                "the attention kernel is built for 12, 8 or 6 q heads per card and kv head (the KV split by tokens: 12 per kv head)");
+                                "the attention kernel is built for 12, 8 or 6 q heads per card and kv head (the KV split by tokens: 12 or 8 per kv head)");
 }
 // The split by tokens' scratch and mailbox (rows: the call's rows).
 void check_pair(const QsaShape &s, const float *pend, const QsaPairMail &pm, int rows, const char *who) {
@@ -1523,9 +1738,12 @@ size_t qsa_part_floats(const QsaShape &s, int rows) { return static_cast<size_t>
 size_t qsa_part_floats_tiles(const QsaShape &s, int rows, int tpw) {
   return static_cast<size_t>(rows) * s.hkv() * qsa_part_slots(tpw) * s.attn_grp() * kPartStride;
 }
+bool qsa_heads_built(const QsaShape &s) {
+  return s.split_ok() && (s.kv_ways() > 1 ? s.grp() == 12 || s.grp() == 8 : s.lgrp() == 12 || s.lgrp() == 8 || s.lgrp() == 6);
+}
 bool qsa_pf_xmx_fits(const QsaShape &s) {
   if (s.kv != QsaKv::i8 && s.kv != QsaKv::i8v4) return false;
-  if (s.kv_ways() > 1) return s.hkv() == 1 && s.attn_grp() == kQsaPfXmxSplitGroup;
+  if (s.kv_ways() > 1) return s.hkv() == 1 && std::ranges::find(kQsaPfXmxSplitGroups, s.attn_grp()) != kQsaPfXmxSplitGroups.end();
   return std::ranges::find(kQsaPfXmxGroups, s.lgrp()) != kQsaPfXmxGroups.end();
 }
 size_t qsa_pf_xmx_qcode_bytes(const QsaShape &s, int rows) { return static_cast<size_t>(rows) * s.hkv() * qsa_pf_xmx_qcode_row_bytes(s.attn_grp()); }
@@ -1687,7 +1905,9 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
   check_heads(s, "qsa_rows");
   if ((s.cards > 1) != (wire != nullptr)) throw std::invalid_argument("qsa_rows: a wire is needed exactly with more than one card");
   if (wire && wire->split && s.cards != 2 && s.cards != kWireCardsMax) throw std::invalid_argument("qsa_rows: the split sum is two- or four-card");
-  if (wire && wire->split && wire->send && wire->send->sp && wire->send->sp->cards != s.cards)
+  // (five cards in the split with the shape's four: TP5, the fifth card the split's silent source)
+  if (wire && wire->split && wire->send && wire->send->sp && wire->send->sp->cards != s.cards &&
+      !(s.cards == kWireCardsMax && wire->send->sp->cards == kCardsMax && wire->send->sp->silent == kWireCardsMax))
     throw std::invalid_argument("qsa_rows: the split's cards differ from the shape's");
   if (!rs.q || !rs.iq || !rs.nblk || !rs.sel || !rs.sel_n || !rs.score || !rs.part)
     throw std::invalid_argument("qsa_rows: the stage-B scratch is not allocated");
@@ -1721,6 +1941,12 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
   const SegW all{words, rec_stride, 0};
   e.prep = traced(QsaStage::prep, prep_kv(q, s, m, w, c, rope, all, v, m, rs.rope_rows));
   traced(QsaStage::prep, ring_tail(q, m, w.idx.n, all, rs.yi, c.ring));
+  if (rs.snap_ring) {
+    if (rs.snap_row < kQsaRing || rs.snap_row > m || (pos0 + rs.snap_row) % kQsaRing)
+      throw std::invalid_argument("qsa_rows: a snapshot's ring takes 16+ rows of the call before a position that is a multiple of 16");
+    traced(QsaStage::prep, ring_at(q, rs.snap_row, w.idx.n, rs.yi, rs.snap_ring));
+  }
+  if (rs.kv_only) return e;
   // the batch's scratch: its rows of the per-row buffers, the shared per-batch ones
   auto batch_of = [&](int b) {
     QsaScratch u = v;
@@ -1765,12 +1991,16 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
   const int tpw = pf_tiles();
   if (rs.prefill_attn == QsaPrefillAttn::xmx && (!qsa_pf_xmx_fits(s) || !rs.xmx_qcodes))
     throw std::invalid_argument("qsa_rows: the xmx prefill attention takes int8 or int8-v4 KV at 6, 8 or 12 q heads per kv head, or with the split by "
-                                "tokens one kv head and its 12 (this card: " + std::to_string(s.lgrp()) + " q heads per kv head, " +
+                                "tokens one kv head and its 8 or 12 (this card: " + std::to_string(s.lgrp()) + " q heads per kv head, " +
                                 std::to_string(s.kv_ways()) + " KV ways), and its q codes' buffer");
   // the integer-XMX form (qsa_pf_xmx.cpp) at the prefill's tiling: a work-group per row ends the row itself or, with the
   // split, sends its states to the pair (per batch, at the batch's rows of the call)
   const bool xmx = rs.prefill_attn == QsaPrefillAttn::xmx && tpw != 1;
-  const bool split = s.kv_ways() > 1, whole = split && tpw != 1 && !xmx;
+  // the split by tokens' xmx as one launch over the call's rows (qsa_attn_pf_xmx_whole, XEN_QSA_XMX_WHOLE, on by
+  // default) or by batches (qsa_attn_pf_xmx's QsaPfXmxSplit)
+  static const bool xmx_whole = util::env_int_or("XEN_QSA_XMX_WHOLE", 1) != 0;
+  // (the batched form's split is built at 12 q heads per kv head: 8 take the one launch whatever the switch says)
+  const bool split = s.kv_ways() > 1, whole = split && tpw != 1 && (!xmx || xmx_whole || s.attn_grp() != kQsaPfXmxSplitGroup);
   // (attention batch: rs.part_rows rows at the 8-tile tiling without the SIMD split's whole launch, the selects of its
   // 64-row batches first)
   const int ba = tpw != 1 && !whole && (!split || xmx) && rs.part_rows > kQsaRowsBatch ? rs.part_rows / kQsaRowsBatch * kQsaRowsBatch : kQsaRowsBatch;
@@ -1808,7 +2038,11 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
   if (whole) {
     QsaScratch u = batch_of(0);  // the call's rows of q / sel / sel_n
     u.pend = rs.pend, u.pair = rs.pair, u.pair_parity = rs.pair_parity;
-    e.attn = traced(QsaStage::attention, attn_kv(q, s, m, c, all, u, kQsaSplitPfTiles));
+    if (xmx)  // the integer-XMX form (qsa_pf_xmx_whole.cpp): the same states to the pair
+      e.attn = traced(QsaStage::attention, qsa_attn_pf_xmx_whole(q, m, s.attn_grp(), s.kv_side(), s.kv, c, all.rec, all.stride, all.seg_rows, u.q, u.sel, u.sel_n, u.pend,
+                                                                 u.pair, u.pair_parity));
+    else
+      e.attn = traced(QsaStage::attention, attn_kv(q, s, m, c, all, u, kQsaSplitPfTiles));
   }
   // the split: one combine of the pair's states over the call's rows
   if (split) e.merge = traced(QsaStage::attention, pair_combine(q, s, m, w.qkv.n, rs.y, rs.pend, rs.pair, rs.pair_parity, w.v_mean, rs.attn));

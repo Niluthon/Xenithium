@@ -17,6 +17,7 @@ constexpr std::string_view kPrefillFetchWords[] = {"auto"};
 constexpr Choice kPrefixCacheGibChoices[] = {{"2"}, {"4"}, {"8"}, {"16"}};
 constexpr Choice kPrefixMarkMinChoices[] = {{"0", "every chat prompt"}, {"1024"}, {"2048"}, {"8192"}};
 constexpr Choice kPrefillShareChoices[] = {{"0.33"}, {"0.5"}};
+constexpr Choice kPfOwnerMinNames[] = {{"", "auto (80 on five cards, 128 on four)"}, {"0", "auto (80 on five cards, 128 on four)"}};
 
 constexpr Setting kEntries[] = {
     {.key = "XEN_PREFILL_CHUNK", .flag = "--prefill-chunk", .label = "Prefill chunk", .group = Group::prompt, .kind = Kind::integer,
@@ -223,6 +224,95 @@ constexpr Setting kEntries[] = {
          "Takes: - a long prompt can take longer to read while others generate (it gets at most its share).\n"
          "Note: every model. 0 and 1 also mean off.\n"
          "Output: the same."},
+    {.key = "XEN_SNAP_INSIDE", .label = "Prefix snapshot inside the prompt call", .group = Group::prompt, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline},
+     .default_text = "1",
+     .brief = "qwen38: the prefix cache's snapshot at a prompt's cut point is taken inside the prompt call that spans it, instead of ending a call "
+         "at the cut and reading the prompt's last rows in a call of their own. Empty or `1`: on; `0`: off.\n"
+         "\n"
+         "Gives: + time to first token: one prompt call less when the cut falls 64-127 rows before the prompt's end.\n"
+         "Needs: the prefix cache, prompt calls by owner rows (four or five cards). With the DFlash drafter its context pass splits at the cut.\n"
+         "Output: identical (a cache hit answers as the miss did)."},
+    {.key = "XEN_PF_OWNER_MIN", .label = "Prompt calls by owner rows from", .group = Group::prompt, .kind = Kind::integer, .bounds = {.lo = 0, .empty_ok = true}, .names = kPfOwnerMinNames,
+     .unit = "rows", .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
+     .brief = "qwen38: from how many rows a prompt call runs by owner rows (each card mixes only its own rows). Empty: 80 on five cards, 128 on "
+         "four. A value below 80 counts as 80.\n"
+         "\n"
+         "Gives (80 against 128, five cards): + short prompt speed.\n"
+         "Output: the same answers on both paths."},
+    {.key = "XEN_PF_THREADS", .label = "Prompt calls submitted by a thread per card", .group = Group::prompt, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
+     .default_text = "1",
+     .brief = "qwen38 on four and five cards: a prompt call's launches are submitted by one host thread per card. Empty or `1`: on; `0`: one thread"
+         " submits every card's.\n"
+         "\n"
+         "Gives: + short prompt speed.\n"
+         "Output: identical."},
+    {.key = "XEN_PREFILL_PIPELINE", .label = "Long prompts layer by layer over the cards", .group = Group::prompt, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .output = Output::numerics, .moves_memory = true,
+     .brief = "qwen38 on four and five cards: a long prompt of which nothing or little is cached is read layer by layer over the cards (each card runs its own "
+         "whole layers, chunk after chunk) instead of every card working on every layer. Runs while no other request is generating. Off when empty.\n"
+         "\n"
+         "Gives: + reading speed of long new prompts.\n"
+         "Takes: - KV pool: every card holds its layers' weights and experts a second time; - a longer start.\n"
+         "Needs: XEN_KV_SPLIT=tokens, no MTP drafter, room for the second copy (Qwen4-35B-A3B: yes; Qwen3.8-Flash-Next: no).\n"
+         "Output: the same answers, other last bits (one card's sums instead of the cards' exchange)."},
+    {.key = "XEN_PREFILL_PIPELINE_FROM", .label = "... from prompt tokens", .group = Group::prompt, .kind = Kind::integer, .bounds = {.lo = 4224, .empty_ok = true},
+     .unit = "tokens", .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
+     .brief = "qwen38 with XEN_PREFILL_PIPELINE: the shortest new prompt read that way. Empty: 8,192."},
+    {.key = "XEN_PREFILL_PIPELINE_CONTEXT", .label = "... up to prompt tokens", .group = Group::prompt, .kind = Kind::integer, .bounds = {.lo = 16384, .hi = 1048576, .empty_ok = true},
+     .unit = "tokens", .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true, .moves_memory = true,
+     .brief = "qwen38 with XEN_PREFILL_PIPELINE: how much of one prompt is read that way; what is past it is read as without it. Empty: 262,144.\n"
+         "\n"
+         "Gives (higher): + reading speed of the longest prompts.\n"
+         "Takes: - KV pool: every card holds the KV of its own layers for one such prompt (Qwen4-35B-A3B: 0.4 GiB a card per 262,144 tokens)."},
+    {.key = "XEN_PF_BY_CARD", .label = "Short prompt calls launched card by card", .group = Group::prompt, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
+     .default_text = "1",
+     .brief = "qwen38 on four and five cards: a prompt call too short for owner rows (under 128 rows; 80 on five cards) launches every layer of a card from "
+         "that card's own host thread, and the cards meet inside the kernels only. Empty or `1`: on; `0`: one thread launches every card's.\n"
+         "\n"
+         "Gives: + time to first token of short prompts and of the next turn of a cached conversation.\n"
+         "Output: identical."},
+    {.key = "XEN_PF_STATE_LIGHT", .label = "Drafter prompt pass by owner", .group = Group::prompt, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
+     .default_text = "1",
+     .brief = "qwen38 with the MTP drafter: after a prompt call's last layer each card runs the drafter's prompt pass on its own rows and shares "
+         "only that mixer's output and the last slice's state, instead of copying every row's streams to every card. Empty or `1`: on; `0`: "
+         "the copies.\n"
+         "\n"
+         "Gives: + prompt reading speed, on four cards too.\n"
+         "Output: identical."},
+    {.key = "XEN_PF_EMBED_OWN", .label = "Prompt embeddings of a card's own rows", .group = Group::prompt, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
+     .default_text = "1",
+     .brief = "qwen38, prompt calls by owner rows: a card gathers only its own rows' embeddings from the table in host memory. Empty or `1`: on; "
+         "`0`: every row on every card.\n"
+         "\n"
+         "Gives: + prompt reading speed (five cards reading every row was the chunk's start).\n"
+         "Output: identical."},
+    {.key = "XEN_PF_EARLY_DRAFT", .label = "Drafter prompt pass queued early", .group = Group::prompt, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
+     .default_text = "1",
+     .brief = "qwen38 with the MTP drafter: when every row's next token is known, the drafter's prompt pass is queued while the cards still run the"
+         " chunk's layers instead of after them (its submission was the chunk's tail). Empty or `1`: on; `0`: off.\n"
+         "\n"
+         "Gives: + prompt reading speed.\n"
+         "Output: identical (the same launches in the same order)."},
+    {.key = "XEN_PF_HC_FULL", .label = "Prompt mixer scratch for a whole chunk", .group = Group::prompt, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .moves_memory = true, .hidden = true,
+     .brief = "qwen38: sizes the prompt calls' mixer scratch for a whole chunk instead of one launch's rows (calibration and a block drafter always"
+         " take the whole chunk). Off when empty.\n"
+         "\n"
+         "Takes: - VRAM, so a smaller KV pool (about five times the scratch at 8K chunks).\n"
+         "Output: identical."},
+    {.key = "XEN_PF_ROWS_WIRE_FULL", .label = "Prompt exchange buffers for a whole chunk", .group = Group::prompt, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .moves_memory = true, .hidden = true,
+     .brief = "qwen38: sizes two prompt exchange buffers for a whole chunk instead of the 128 rows they ever carry (calibration and a block drafter"
+         " always take the whole chunk). Off when empty.\n"
+         "\n"
+         "Takes: - VRAM, so a smaller KV pool.\n"
+         "Output: identical."},
 };
 
 }  // namespace

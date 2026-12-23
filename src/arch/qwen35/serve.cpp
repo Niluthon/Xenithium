@@ -390,7 +390,7 @@ memory::Demand demand_of(const serve::Options &opt, const model::ModelConfig &cf
     if (drafter) {
       m.weights_gib += drafter->weights_bytes / G;
       m.state_gib += drafter->slot_bytes * o.slots / G;
-      m.runtime_gib += (drafter->capacity_bytes + drafter->prompt_bytes) / G;
+      m.runtime_gib += (drafter->capacity_bytes + drafter->prompt_bytes + drafter->wire_bytes) / G;
     }
     if (trained_bytes) m.state_gib += static_cast<double>(trained_bytes) / G;
     m.state_gib += static_cast<double>(mv.state_bytes) / G;

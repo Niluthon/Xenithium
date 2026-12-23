@@ -56,9 +56,15 @@ struct PickWire {
   uint32_t *error = nullptr;
   uint64_t wait_cycles = rt::wait_bound_cycles(1000);  // >= 1 s
   uint32_t *peer2_inbox = nullptr;  // four cards: card ^ 2's inbox (null = two cards)
+  // five cards: card 4 is card 0's satellite. sat 1 (card 0): card 4's key (region 2) joins before the hops, the max goes
+  // to sat_inbox (card 4's, region 3) after them; sat 2 (card 4): its key to sat_inbox (card 0's, region 2), the max from
+  // its own region 3. The max of five keys on every card (a max: any order, the same key).
+  uint32_t *sat_inbox = nullptr;
+  int sat = 0;
 };
 inline constexpr size_t kPickWireWords = 2 * kPickMaxRows * 2;
 inline constexpr size_t kPickWireWords4 = 2 * kPickWireWords;  // four cards: a region per hop
+inline constexpr size_t kPickWireWords5 = 4 * kPickWireWords;  // five cards: + card 4's key, + the max back to it
 
 // logits fp32 [rows][ld]; tokens int32 [rows] (global indices). wire null = one card.
 // Returns the merge launch; chunks_event (optional) receives the first launch's event.
@@ -71,7 +77,8 @@ struct DraftNoiseRec {
   uint64_t key = 0;
   uint64_t pos = 0;
   float inv_t = 0;
-  float pad_[3] = {0, 0, 0};
+  float pair = 1;  // df_select only: the weight of the selector's pair term (arch::DraftFit; 1 = the checkpoint's own score)
+  float pad_[2] = {0, 0};
 };
 // In place before greedy_pick on a drafter pass's logits [rows][ld] (n columns of this card, column c's token id =
 // cv < sub_k ? cv: cv - sub_k + sub_s0 with cv = col_base + c; sub_k 0 = cv itself): row r of a slot with inv_t > 0
@@ -111,7 +118,9 @@ sycl::event head_select_tiles(sycl::queue &q, const float *logits, int ld, int r
 // tiles, part p's tiles at p x n / P / 16); a masked tile's key is its best ALLOWED value (bf16-rounded), a tile with
 // none allowed the lowest key (after every other; ties to the lowest tile). The values gathered are still the tile's 16 raw logits.
 sycl::event head_cand_tiles(sycl::queue &q, const float *logits, int ld, int rows, int n, int T, void *scratch, int32_t *tiles, float *vals,
-                            sycl::event *select_event = nullptr, const uint16_t *mask = nullptr, int mask_ld = 0);
+                            sycl::event *select_event = nullptr, const uint16_t *mask = nullptr, int mask_ld = 0, int32_t *tiles_copy = nullptr);
+// tiles_copy (optional): the gather also stores each tile's id there ([rows][P x T], as tiles): with vals and tiles_copy in
+// host USM memory the candidates need no copy back.
 
 // ---- host reference --------------------------------------------------------------------------
 // head_select_tiles' set for one row: the T tiles with the largest fp32 maxima (ties to the lowest tile), ascending (per part).
