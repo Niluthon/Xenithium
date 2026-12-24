@@ -4,6 +4,8 @@
 #pragma once
 
 #include <algorithm>
+#include <optional>
+#include <string>
 #include <vector>
 
 #include "xenithium/arch/qwen38/model.hpp"
@@ -53,6 +55,9 @@ class StepModelAdapter final : public core::StepModel {
   }
   int prefill_chunk() const override { return m_.prefill_chunk(); }
   void begin(int slot) override;
+  [[nodiscard]] std::optional<std::vector<std::string>> steering_profiles() const override;
+  void steer_begin(int slot, uint64_t id, const core::SamplingParams &p, std::span<const int32_t> replied) override;
+  void steer_end(int slot, bool keep) override { m_.steer_end(slot, keep); }
   void prefill(int slot, const int32_t *tokens, int n, int32_t next) override;
   void prefill_ahead(int slot, const int32_t *cur, int n_cur, const int32_t *ahead, int n_ahead) override { m_.prefill_ahead(slot, cur, n_cur, ahead, n_ahead); }
   int prefill_layers() const override { return m_.config().layers; }
@@ -142,6 +147,8 @@ class StepModelAdapter final : public core::StepModel {
   // count matter (the pick compares layouts of one step).
   double conf_update_ms(int n, int rows) const override;
   std::vector<float> draft_probs(int slot) const override { return m_.draft_probs(slot); }
+  core::DraftCands draft_cands(int slot) const override { return {m_.draft_cands(slot), kernels::kDfTopK}; }
+  void want_draft_cands(int slot, bool on) override { m_.want_draft_cands(slot, on); }
   // Every (rows, segment word) conf_layouts gives at 1..slots streams, for the warm-up to record (Model::record_layout_graphs).
   std::vector<std::pair<int, int>> conf_graph_layouts() const;
   int layout_depth(int n) const override { return m_.mtp_drafts(std::max(1, n)) ? 1 : draft_depth(1); }
@@ -187,7 +194,12 @@ class StepModelAdapter final : public core::StepModel {
   void picks(int rows, int32_t *out) override;
   void logits(int rows, std::vector<float> &out) override { m_.logits(rows, out); }
   int cand_tiles() const override { return HeadCands::max_tiles(); }
+  int cand_cards() const override { return m_.cards(); }
   int logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals) override { return m_.logits_cands(rows, T, ids, vals); }
+  bool cand_masks() const override { return true; }
+  int logits_cands_masked(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals, const uint64_t *const *masks) override {
+    return m_.logits_cands(rows, T, ids, vals, masks);
+  }
   // The shared KV pool (ModelOptions::kv_pool_tokens); 0 with the fixed per-slot layout.
   int64_t kv_pool_tokens() const override { return m_.kv_shared() ? m_.kv_pool_tokens() : 0; }
   int64_t kv_free_tokens() const override { return m_.kv_free_tokens(); }

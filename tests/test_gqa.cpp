@@ -149,6 +149,31 @@ Model make_model(int H, int QH, int KVH, uint32_t seed) {
   return m;
 }
 
+// A Muse-shaped model (arch muse_glimmer): head_dim 128, group 16 (16 q heads per kv head), the Muse gate (q | k | v,
+// gate_proj appended behind), weightless q / k norms (q_scale), window 0 (the full / NoPE layer the selection test
+// runs). One card: hq = 16, hkv = 1.
+Model make_muse_model(int H, int QH, int KVH, uint32_t seed) {
+  Model m;
+  m.s = k::GqaShape{H, QH, KVH, 1, 0, 1e-6f, k::QsaKv::i8};
+  m.s.head_dim = 128;
+  m.s.gate = true, m.s.muse = true, m.s.norm_plus1 = false, m.s.norm_weighted = false;
+  m.s.q_scale = 1.f, m.s.rot = 128;
+  m.s.window = 0;
+  std::mt19937 rng(seed);
+  const float sw = 1.f / std::sqrt(static_cast<float>(H));
+  // q | k | v (per card's heads: hq x 128 | hkv x 128 | hkv x 128) and the gate_proj (hq x 128) appended behind
+  m.q = make_w4(QH * 128, H, sw, rng);
+  m.kp = make_w4(KVH * 128, H, sw, rng);
+  m.vp = make_w4(KVH * 128, H, sw, rng);
+  m.o = make_w4(H, QH * 128, 1.f / std::sqrt(static_cast<float>(QH * 128)), rng);
+  std::normal_distribution<float> nd(0.f, 0.3f);
+  m.qn.resize(128);
+  m.kn.resize(128);
+  for (auto &v : m.qn) v = bfr(nd(rng));
+  for (auto &v : m.kn) v = bfr(nd(rng));
+  return m;
+}
+
 // One card's buffers: weights, cache, scratch.
 struct Card {
   sycl::queue *q = nullptr;
@@ -1585,6 +1610,74 @@ void test_rows_select(xenithium::Fabric &f, const Model &m, k::QsaKv kv, int cap
   k::gqa_attn_fa_set_tail(tail0);
   free_card(f, cd);
 }
+// Host-level checks of the selection-side generalization (no GPU): the page bound bytes follow head_dim; the
+// third-mode budget math; the GqaRowsSelect defaults; the score reference over 128 dims; the Muse shape's
+// GqaPageSets byte count covers the summary buffers.
+void test_select_policy_host() {
+  const std::string label = "selection policy (host):";
+  {
+    k::GqaShape s;
+    s.hidden = 512, s.q_heads = 16, s.kv_heads = 1, s.cards = 1, s.card = 0;
+    s.head_dim = 128;
+    const size_t b = k::gqa_page_bound_bytes(s);
+    expect(b == static_cast<size_t>(s.hkv()) * s.head_dim * 2 * 2, label + " gqa_page_bound_bytes follows head_dim (128: hkv x 128 x 4)");
+    s.head_dim = 256;
+    expect(k::gqa_page_bound_bytes(s) == static_cast<size_t>(s.hkv()) * 256 * 2 * 2, label + " gqa_page_bound_bytes at head_dim 256");
+  }
+  {
+    k::GqaRowsSelect d;
+    expect(d.pages == 0 && d.sink == k::kGqaSelSink && d.local == k::kGqaSelLocal && d.protect_lo == 0 && d.protect_hi == 0 &&
+               d.budget_mode == k::kGqaSelFixed && !d.dense_last_block,
+           label + " GqaRowsSelect defaults preserve the existing callers (sink 1, local 16, fixed)");
+  }
+  {  // third mode: max(4, ceil(P / 3)) capped at kGqaSelMax; activation once P passes that budget; Muse's local
+    auto third = [](int P) {
+      const int bud = std::min(k::kGqaSelMax, std::max(4, (P + 2) / 3));
+      return bud;
+    };
+    expect(third(32) == 11 && third(128) == 43 && third(512) == 171, label + " third budget: 32 -> 11, 128 -> 43, 512 -> 171 pages");
+    expect(third(1) == 4 && third(3) == 4 && third(9) == 4, label + " third budget floor: max(4, ...)");
+    expect(third(12000) == 4000 && third(12288) == k::kGqaSelMax, label + " third budget cap: ceil(12288 / 3) = 4096 = kGqaSelMax");
+    auto local = [](int bud) { return std::min(16, std::max(1, bud / 8)); };
+    expect(local(11) == 1 && local(43) == 5 && local(171) == 16 && local(4) == 1, label + " Muse third local: min(16, max(1, budget / 8))");
+    // activation: the selection engages once P passes the computed budget (P > budget), so a P at or under the
+    // budget is dense; for P = 12 the budget is 4 (12 > 4: selects), for P = 3 the budget is 4 (3 <= 4: dense)
+    expect(32 > third(32) && 12 > third(12) && 3 <= third(3), label + " third activation: P passes the computed budget (P > budget)");
+  }
+  {  // the score reference over 128 dims (the device's bf16 operands)
+    std::vector<float> q(128, 0.f), mn(128, 0.f), mx(128, 0.f);
+    for (int d = 0; d < 128; ++d) q[d] = 0.01f * static_cast<float>(d - 64), mn[d] = -0.5f, mx[d] = 0.5f;
+    // the 128-dim reference vs a direct loop over the first 128 dims (w rounded to bf16, kmax x w_max + kmin x w_min)
+    float ref = 0.f;
+    for (int d = 0; d < 128; ++d) {
+      const bool neg = q[d] < 0.f;
+      const float hi = 0.75f, lo = 0.25f;
+      const float wmax = static_cast<float>(k::bf16_value(k::bf16_bits(q[d] * (neg ? lo : hi))));
+      const float wmin = static_cast<float>(k::bf16_value(k::bf16_bits(q[d] * (neg ? hi : lo))));
+      ref += mx[d] * wmax + mn[d] * wmin;
+    }
+    const float s128 = k::gqa_page_score_ref(q.data(), mn.data(), mx.data(), 128);
+    expect(std::fabs(s128 - ref) <= 1e-5f * (1.f + std::fabs(ref)), label + " gqa_page_score_ref(q, kmin, kmax, 128) reads 128 dims");
+    // the 256-dim reference reads the full 256 (a 256-vector call): different from the 128 call when the rest is set
+    std::vector<float> q2(256, 0.f), mn2(256, 0.f), mx2(256, 0.f);
+    for (int d = 0; d < 256; ++d) q2[d] = q[d % 128], mn2[d] = mn[d % 128], mx2[d] = mx[d % 128];
+    const float s256 = k::gqa_page_score_ref(q2.data(), mn2.data(), mx2.data());
+    expect(std::fabs(s256 - 2.f * s128) <= 1e-5f * (1.f + std::fabs(s256)), label + " the default score reference reads 256 dims (twice the 128-dim call)");
+  }
+  {
+    k::GqaShape s;
+    s.hidden = 512, s.q_heads = 16, s.kv_heads = 1, s.cards = 1, s.head_dim = 128;
+    k::GqaPageSets layout;
+    const size_t with_sum = k::gqa_page_sets_bytes(s, 64, 16, 4096, &layout);
+    expect(layout.blocks == 4 && layout.key_stride == 64 && layout.rows_per_block == 16 && layout.summaries == 1,
+           label + " GqaPageSets layout: blocks, key stride, rows per block, summary walk");
+    const size_t base = static_cast<size_t>(4) * 1 * (64 + k::kGqaSelMax + 1) * 4;
+    const size_t extra = static_cast<size_t>(4) * 1 * k::kGqaSelMax * 4 + static_cast<size_t>(4) * 4 + (static_cast<size_t>(4) * 16 * 2 + 3) / 4 * 4;
+    expect(with_sum == base + extra, label + " gqa_page_sets_bytes covers the summary walk buffers (sum pages, counts, masks)");
+    expect(k::gqa_summary_page_bytes(s) == 320, label + " gqa_summary_page_bytes at D 128, hkv 1: 320 bytes");
+  }
+}
+
 }  // namespace
 
 // A step whose segment is a draft tree (records' kSegTree) at positions P that
@@ -1717,6 +1810,91 @@ void test_tree(xenithium::Fabric &f, const Model &m, k::QsaKv kv, int qk = 0, bo
   expect(bad == 0, what);
   std::snprintf(what, sizeof what, "%s gqa_kv_move of the accepted paths == the chain's K / V bytes (%d token-heads, %d differ)", label.c_str(), moved, bad_mv);
   expect(bad_mv == 0, what);
+  free_card(f, cd);
+}
+
+// Ring KV move: a 4-page ring (the Muse sliding layers' layout) at p0 4090 so the accepted path crosses the wrap;
+// gqa_kv_move and gqa_kv_move_many must copy the source rows' K / V bytes and scales to the destination slots.
+void test_ring_kv_move(xenithium::Fabric &f, const Model &m, k::QsaKv kv) {
+  const std::string label = std::string("ring KV move, ") + kv_name(kv) + " KV:";
+  const int cap = 4608, ring = 4, p0 = 4090;
+  const auto rope = k::qsa_rope_table(cap, 64, 1e7, k::QsaYarn{});
+  Card cd = make_card(f, 0, m, kv, 1, cap, rope);
+  cd.c.slot_pages = ring;
+  cd.c.ring_pages = ring;
+  const auto &s = cd.s;
+  const int hkv = s.hkv(), krow = s.head_dim * s.kv_elem(), vrow = s.v_row_bytes();
+  const int vsc = s.v_scale_bytes() / 4;
+  auto slot_of = [&](int p, int h) {
+    const int page = (p / 64) % ring;
+    return (static_cast<size_t>(page) * hkv + h) * 64 + p % 64;
+  };
+  k::GqaMove mv;
+  mv.n = 3;
+  mv.from[0] = 2, mv.to[0] = 0;
+  mv.from[1] = 4, mv.to[1] = 1;
+  mv.from[2] = 7, mv.to[2] = 3;
+  std::vector<std::vector<uint8_t>> kpat(8 * hkv), vpat(8 * hkv);
+  std::vector<float> kspat(8 * hkv), vspat(8 * hkv);
+  for (int r = 0; r < 8; ++r) {
+    for (int h = 0; h < hkv; ++h) {
+      const size_t sl = slot_of(p0 + r, h);
+      auto &kp = kpat[static_cast<size_t>(r) * hkv + h];
+      auto &vp = vpat[static_cast<size_t>(r) * hkv + h];
+      kp.resize(krow);
+      vp.resize(vrow);
+      for (int b = 0; b < krow; ++b) kp[static_cast<size_t>(b)] = static_cast<uint8_t>((r * 37 + h * 11 + b * 5 + 1) & 0xff);
+      for (int b = 0; b < vrow; ++b) vp[static_cast<size_t>(b)] = static_cast<uint8_t>((r * 53 + h * 7 + b * 3 + 9) & 0xff);
+      kspat[static_cast<size_t>(r) * hkv + h] = 0.5f + r * 0.25f + h * 0.125f;
+      vspat[static_cast<size_t>(r) * hkv + h] = 0.75f + r * 0.5f + h * 0.25f;
+      cd.q->memcpy(cd.c.k + sl * krow, kp.data(), krow);
+      cd.q->memcpy(cd.c.v + sl * vrow, vp.data(), vrow);
+      cd.q->memcpy(cd.c.ks + sl, &kspat[static_cast<size_t>(r) * hkv + h], 4);
+      cd.q->memcpy(cd.c.vs + sl * vsc, &vspat[static_cast<size_t>(r) * hkv + h], 4);
+    }
+  }
+  cd.q->wait();
+  auto check = [&](bool many) {
+    for (int i = 0; i < mv.n; ++i)
+      for (int h = 0; h < hkv; ++h) {
+        const size_t dsl = slot_of(p0 + mv.to[i], h), ssl = slot_of(p0 + mv.from[i], h);
+        const int r = mv.from[i];
+        const auto dk = rd(*cd.q, cd.c.k + dsl * krow, krow);
+        const auto dv = rd(*cd.q, cd.c.v + dsl * vrow, vrow);
+        const auto dks = rd(*cd.q, cd.c.ks + dsl, 1);
+        const auto dvs = rd(*cd.q, cd.c.vs + dsl * vsc, 1);
+        const auto &kp = kpat[static_cast<size_t>(r) * hkv + h];
+        const auto &vp = vpat[static_cast<size_t>(r) * hkv + h];
+        bool ok = std::equal(dk.begin(), dk.end(), kp.begin()) && std::equal(dv.begin(), dv.end(), vp.begin());
+        if (kv != k::QsaKv::bf16)
+          ok = ok && dks[0] == kspat[static_cast<size_t>(r) * hkv + h] && dvs[0] == vspat[static_cast<size_t>(r) * hkv + h];
+        (void)ssl;
+        if (!ok) {
+          std::printf("  %s row %d -> %d head %d differs\n", many ? "many" : "one", mv.from[i], mv.to[i], h);
+          return false;
+        }
+      }
+    return true;
+  };
+  k::gqa_kv_move(*cd.q, s, &cd.c, 1, 0, p0, mv).wait();
+  const bool one = check(false);
+  // reset the destination rows, then the batched form
+  std::vector<uint8_t> zk(krow, 0), zv(vrow, 0);
+  const float zf = 0.f;
+  for (int i = 0; i < mv.n; ++i)
+    for (int h = 0; h < hkv; ++h) {
+      const size_t dsl = slot_of(p0 + mv.to[i], h);
+      cd.q->memcpy(cd.c.k + dsl * krow, zk.data(), krow);
+      cd.q->memcpy(cd.c.v + dsl * vrow, zv.data(), vrow);
+      cd.q->memcpy(cd.c.ks + dsl, &zf, 4);
+      cd.q->memcpy(cd.c.vs + dsl * vsc, &zf, 4);
+    }
+  cd.q->wait();
+  k::GqaMoveSeg seg;
+  seg.slot = 0, seg.p0 = p0, seg.mv = mv;
+  k::gqa_kv_move_many(*cd.q, s, &cd.c, 1, &seg, 1).wait();
+  const bool batched = check(true);
+  expect(one && batched, label + " gqa_kv_move and gqa_kv_move_many on a 4-page ring across the wrap == the source rows, bit for bit");
   free_card(f, cd);
 }
 
@@ -2051,6 +2229,7 @@ int main(int argc, char **argv) {
       return g_failures ? 1 : 0;
     }
     if (argc != 1) throw std::invalid_argument("usage: xenithium-test-gqa [--tree-v4-partial]");
+    test_select_policy_host();
     const Model m12 = make_model(512, 12, 1, 37);  // 12 (qwen38's group, the 8 + 4 DPAS split)
     // XEN_TEST_GQA_V4=1: only the int8-v4 sections (decode, long, rows, trees)
     const bool v4_only = [] { const char *e = std::getenv("XEN_TEST_GQA_V4"); return e && e[0] == '1'; }();
@@ -2073,6 +2252,8 @@ int main(int argc, char **argv) {
     test_tree(f, m6, k::QsaKv::i8, 0, false, "fast");
     test_tree(f, m6, k::QsaKv::bf16, 0, false, "fast");
     test_tree(f, m6, k::QsaKv::i8v4, 1, false, "int8-fast");
+    test_ring_kv_move(f, m6, k::QsaKv::i8);
+    test_ring_kv_move(f, m6, k::QsaKv::bf16);
     for (const DecodeFaMode &md : kDecodeFaModes) test_decode_fa(f, m6, k::QsaKv::i8, md);
     test_tree_v4_partial_permuted(f, m6, 0, true, "exact");
     test_tree_v4_partial_permuted(f, m6, 1, false, "int8-fast");

@@ -49,6 +49,7 @@
 #include "xenithium/kernels/linear_attention/gdn.hpp"
 #include "xenithium/kernels/attention/gqa.hpp"
 #include "xenithium/kernels/gemm/w4a16_gemm.hpp"
+#include "xenithium/kernels/residual/rmsnorm.hpp"
 #include "xenithium/load/dense_store.hpp"
 #include "xenithium/model/arch.hpp"
 #include "xenithium/model/checkpoint.hpp"
@@ -60,6 +61,9 @@
 
 namespace xenithium::arch {
 class VisionStore;
+namespace muse_glimmer {
+class MuseVisionStore;
+}
 }
 
 namespace xenithium::arch::flint {
@@ -168,9 +172,14 @@ struct ModelOptions {
   DFlashOptions::TreeNoise dflash_tree_noise = DFlashOptions::TreeNoise::off;  // DFlashOptions:tree_noise
   double dflash_tree_temp = 0;  // DFlashOptions:tree_temp (0 = by drafter)
   // A PEFT LoRA adapter from this directory (arch/qwen35/lora.hpp): loaded after the base weights, its deltas added at
-  // the attention layers' q / k / v / o and every dense MLP's gate / up / down, on every request for the load's life.
+  // the attention layers' q / k / v / o, the Gated DeltaNet layers' in_proj_qkv / out_proj (in_proj_a / in_proj_b merged
+  // into the layer's copies) and every dense MLP's gate / up / down, on every request for the load's life.
   // Empty = no adapter: nothing is read, booked or launched for it.
   std::string lora_dir;
+  // The dense MLP's intermediate columns per card (arch/qwen35/mlp_columns.hpp): one span per card of the load, tiling
+  // the intermediate size in whole 128-column groups. The serving backend sets it; none (cards 0) = the equal split.
+  // The dense store's plan, Mlp, the adapter placement, the scratch sizes and the memory plan all read this table.
+  util::CardSpans mlp_columns{};
   // seg_rows 16 = segments (one sequence's verify) of up to 16 rows: a drafter trained on a block of 16 or more (DSpine
   // b16), its passes up to 16 block rows (DFlashOptions:wide), the GDN's pending logs at 16 rows per slot (more VRAM per
   // slot); 0 / 8 = 8 with a DFlash drafter. dflash_tree_wide: a 16-row tree's nodes (DFlashOptions:tree_wide). When a
@@ -229,6 +238,13 @@ struct ModelOptions {
   // fa attention body on the int8 or bf16 KV; set_prefill_options switches the page count on a model loaded with N > 0
   // (the bounds and the page-set scratch are the load's). 0 = dense prefill.
   int prefill_select = 0;
+  // The budget policy: 0 = fixed (prefill_select pages), 1 = third (max(4, ceil(P / 3)) pages of the visible range,
+  // capped at kGqaSelMax; the selection activates once P passes that budget). Muse's sliding layers keep the window
+  // boundary pages dense and their local pages are min(16, max(1, budget / 8)).
+  int prefill_select_mode = 0;
+  // The page summaries (0 = off, 1 = page): every dropped page contributes one int8 mean K / V synthetic token
+  // (gqa_summary.hpp); the load allocates the summary storage (the prefill's scratch must be present).
+  int prefill_summary = 0;
   bool page_bounds() const { return attn_select > 0 || prefill_select > 0; }  // the caches keep every page's key bounds
   // A sequence measures its own page counts. On its first select_self selected steps every
   // head keeps attn_select pages and the model reads the page scores the select launch computes anyway; from them
@@ -284,6 +300,7 @@ struct StepOptions {
   // its pick, 128 / 256); the same bits either way
   int attn_pf = -1;
   int attn_grf = 0;
+  int attn_rows = 0;  // A/B: the group kernel's rows per group (0 = auto: gqa_attn_group)
 };
 
 // Card 0's GPU time per module in the last step (us, summed over layers), and the step's GPU span.
@@ -315,7 +332,9 @@ namespace trained_qsa { class Device; }
 // as the target's head).
 [[nodiscard]] bool draft_rows_w4(const ModelOptions &opt);
 // The dense store's plan a load with these options reads: the arch's plan with the lm_head in the format the options
-// pick (int4 rows; with a rescoring head the int8 rows too, under kHeadI8Key). The memory plan sizes the weights from it.
+// pick (int4 rows; with a rescoring head the int8 rows too, under kHeadI8Key) and the dense MLP's matrices cut by
+// ModelOptions::mlp_columns (a table for the load's cards: mlp_columns_of fills in the equal split; throws
+// std::invalid_argument without one). The memory plan sizes the weights from it.
 [[nodiscard]] std::vector<model::DenseSpec> dense_plan_of(const model::Checkpoint &ck, const model::Arch &arch, const ModelOptions &opt);
 // The rows of one decode step: 8 for arch llama / flint (eight_rows), else 16, or ModelOptions::step_rows when set
 // (at most 8 / 32). Unchecked: the model refuses a value outside 8, 16, 32.
@@ -344,7 +363,8 @@ namespace trained_qsa { class Device; }
 // one factor for every request. The rotary table holds the context's rows, then each tier's.
 [[nodiscard]] std::vector<int64_t> rope_tier_positions(const Config &cfg, const ModelOptions &opt);
 [[nodiscard]] int64_t rope_table_rows(const Config &cfg, const ModelOptions &opt);
-// The options a load runs with: arch llama / flint's prefill routes over whatever was asked (their kernels' builds).
+// The options a load runs with: arch llama / flint / Muse's prefill routes over whatever was asked (their kernels' builds).
+[[nodiscard]] ModelOptions arch_options(ModelOptions opt, bool llama, bool flint, bool muse);
 [[nodiscard]] ModelOptions arch_options(ModelOptions opt, bool llama, bool flint);
 // Whether a load builds the checkpoint's MTP layer (alone, or beside a block drafter from mtp_from sequences), and the
 // options it builds it with.
@@ -355,10 +375,11 @@ namespace trained_qsa { class Device; }
 // The k each kernel workspace the load reserves is sized for (the reserve and the memory plan read the same):
 // the W4A8 prefill's activation codes (w4a16_pf_a8_reserve: the widest k a many-row W4 GEMM reads), arch flint's
 // affine row sums (w4a16_pf_aff_reserve: its widest W4 matrix k on a card), the W4A8 decode's codes
-// (w4a8_rows_reserve: the widest k of the matrices it registers on a card).
+// (w4a8_rows_reserve: the widest k of the matrices it registers on a card). mlp_columns: the load's table
+// (ModelOptions::mlp_columns); down's k on a card is its span, and one size serves every card: the widest span's.
 [[nodiscard]] int prefill_a8_max_k(const Config &cfg);
-[[nodiscard]] int prefill_aff_max_k(const Config &cfg, int cards);
-[[nodiscard]] int decode_a8_max_k(const Config &cfg, int cards);
+[[nodiscard]] int prefill_aff_max_k(const Config &cfg, const util::CardSpans &mlp_columns);
+[[nodiscard]] int decode_a8_max_k(const Config &cfg, const util::CardSpans &mlp_columns);
 
 // The rows and lengths one load derives (Model's cap_, step_rows_, rows_cap_, rows_max_ and ring_rows_).
 struct ModelDims {
@@ -409,7 +430,8 @@ struct PfArenaBytes {
   size_t mlp_h = 0;
   [[nodiscard]] size_t total() const;  // the largest set
 };
-[[nodiscard]] PfArenaBytes pf_arena_bytes(const Config &cfg, const GdnSet &gdn, const AttnSet &attn, int cards, int card, int rows);
+// mlp_columns: the load's table (ModelOptions::mlp_columns); the MLP's h on `card` is as wide as the card's span.
+[[nodiscard]] PfArenaBytes pf_arena_bytes(const Config &cfg, const GdnSet &gdn, const AttnSet &attn, const util::CardSpans &mlp_columns, int card, int rows);
 
 // The many-row prefill path's own buffers on one card (prefill_slices false).
 struct ModelRowsPathBytes {
@@ -513,6 +535,10 @@ class Model {
   // sequence at position + its delta (segment records' kSegRope, snapshots keep it). Before the first request.
   void set_vision(VisionStore *store);
   VisionStore *vision() const { return vis_; }
+  // Muse Glimmer: image rows without M-RoPE (its trunk uses plain 1-D rotary). Only the embedding gather is
+  // extended; no rope rows / deltas are introduced, so a text-only Muse server keeps its exact text path.
+  void set_muse_vision(muse_glimmer::MuseVisionStore *store);
+  muse_glimmer::MuseVisionStore *muse_vision() const { return muse_vis_; }
   int64_t rope_delta(int slot) const { return seqs_.at(static_cast<size_t>(slot)).rope_delta; }
   // the static YaRN factor of the rotary table (1 = none; qsa_yarn_for). Arch flint keeps 1 at any context: its rotary
   // layers attend within a 513-token window and its full-attention layers have no rotary
@@ -685,6 +711,11 @@ class Model {
   void set_prefill_options(const ModelOptions &o);
   void check_attn_qk(const ModelOptions &o) const;  // prefill_attn_qk vs the KV dtype / attention body / p_lo
   void check_prefill_select(const ModelOptions &o) const;  // prefill_select vs the arch, the KV dtype, the attention body and its numerics
+  // The page selection of a prefill call at layer l (kernels::GqaRowsSelect): the fixed / third budget mode, the
+  // per-call forced pages and the protected range. Muse's sliding (windowed / ring) layers keep the dense walk (the
+  // window boundary pages are not summarized yet); their full / NoPE layers select. dense_last: the call's last block
+  // keeps every page.
+  kernels::GqaRowsSelect prefill_rows_select(int l, int m, int pos0, bool dense_last) const;
   void check_decode_attn(const StepOptions &o) const;  // attn_qk / attn_p_lo vs the arch, the KV dtype, page selection
   // prefill_a8_body -1 (auto) resolved by the card count: TP2 = kernel body 3 = slm above 128 rows (its consumers' GEMMs
   // run under the split sums' side-queue sends) and direct on calls of <= 128 rows (no sends there), TP1 = kA8BodyTp1
@@ -700,7 +731,7 @@ class Model {
   void logprob_stats(int rows, const int32_t *targets, int top, std::vector<float> &rec, std::vector<float> &xt);
   // Each row's sampling candidates instead of the whole row: both cards' top T 16-column tiles by the bf16-rounded
   // maximum (arch::HeadCands), ids / vals [rows][n], n = cards x T x 16 returned; vals rounded as logits().
-  int logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals);
+  int logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals, const uint64_t *const *masks = nullptr);
   // The residual after the step on card c (bf16 bits [rows][hidden]): both cards must agree.
   std::vector<uint16_t> residual(int card, int rows);
   std::vector<uint16_t> final_hidden(int card, int rows);
@@ -895,8 +926,9 @@ class Model {
   // and shares their codes (the peer's arrive the same way; needs codes_only), so the residual's peer rows go stale on
   // this card; restore = the card norms its own rows, shares their residual, then norms the peer's rows from theirs.
   enum class PfNorm : uint8_t { both, owner, restore };
+  // post: the add's own norm (arch muse_glimmer), run with the add on whichever rows it is final (after pend for the peer's)
   void pf_norm(int c, int m, const bf16 *add, const bf16 *w, uint32_t pend, const std::function<void(int, int)> &proj = {}, bool codes_only = false,
-               PfNorm mode = PfNorm::both);
+               PfNorm mode = PfNorm::both, const kernels::RmsPostNorm &post = {});
   bool pf_codes_only(int m) const;
   void pf_wait_pending();  // both cards wait for a pending split sum's peer rows
   void pf_ready_peer_targets();  // the prefill's peer copy targets mapped on the other card (two cards)
@@ -1037,7 +1069,11 @@ class Model {
   void kv_copy_pairs(const std::vector<int32_t> &pairs);
   void kv_cow(int slot, int64_t pos);
   uint64_t kv_cow_pages_ = 0;  // copy-on-write events (checks)
-  void kv_alloc(int64_t pool_pages);       // (re)allocate the pool's K / V for every attention layer + the drafter
+  // How a pool's buffers are allocated: each on its own, or cut from large blocks. The driver keeps freed buffers of up
+  // to 256 MiB for reuse (up to 8 % of the card, about 10 s), so a pool that kv_fit frees to measure the free VRAM is
+  // cut from blocks past that size, which go back at once.
+  enum class KvBlocks { per_buffer, large };
+  void kv_alloc(int64_t pool_pages, KvBlocks blocks);  // (re)allocate the pool's K / V for every attention layer + the drafter
   void kv_release();                       // free them (and what points into them: graphs, lent layouts)
   size_t kv_page_bytes(int c) const;
   size_t ring_bytes_of(int c) const;
@@ -1084,6 +1120,7 @@ class Model {
   // set_vision: the image store, the M-RoPE sections, the 1-D rope table on the host (the rope rows of a call are
   // composed from it), a chunk's rope rows and its device ids
   VisionStore *vis_ = nullptr;
+  muse_glimmer::MuseVisionStore *muse_vis_ = nullptr;
   model::Mrope mrope_;
   std::vector<uint16_t> rope_host_;
   std::vector<uint16_t> pf_rope_host_;

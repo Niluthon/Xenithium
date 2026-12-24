@@ -42,6 +42,13 @@ constexpr Setting kEntries[] = {
          "Takes (on): - time to first token of image requests: the server waits for every step of the encoder to finish before it queues the next. "
          "Never use it to measure speed.\n"
          "Output: identical."},
+    {.key = "XEN_MUSE_ANSWER_FALLBACK", .label = "Muse answer recovery", .group = Group::diagnostics, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true, .default_text = "1",
+     .brief = "muse_glimmer, only with a tokenizer that has no `<|message|>` token: a reply that came out as reasoning alone gives its "
+         "last message as the answer.\n"
+         "\n"
+         "`on`  the default\n"
+         "`off`  such a reply keeps its reasoning and an empty answer"},
     {.key = "XEN_PF_PROFILE", .label = "Prefill profile", .group = Group::diagnostics, .kind = Kind::choice,
      .bounds = {.choices = kPfProfileChoices, .empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::layer_pipeline},
      .hidden = true,
@@ -102,6 +109,18 @@ constexpr Setting kEntries[] = {
          "rate measured at load. `XEN_DEC_PROFILE` turns it on too.\n"
          "\n"
          "Takes: - a little decode speed (a 40 KB copy every four steps)."},
+    {.key = "XEN_GRAMMAR_DRAFT_LOG", .label = "Log drafts a grammar rules out", .group = Group::diagnostics, .kind = Kind::path,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::arch_listed}, .hidden = true,
+     .brief = "Structured output with the DFlash drafter: a file that gets one JSON line per step whose drafts the request's grammar rules out: "
+         "the first such draft's position, the draft, the target's token there after the verify, the drafter's 16 candidates at that position "
+         "and which of them the grammar allows. For measuring a grammar-aware drafter. Empty (default): no log.\n"
+         "\n"
+         "Takes: - a little decode speed on constrained requests (each pass's candidates copied per request).\n"
+         "Output: the same.",
+     .docs = "Structured output with the DFlash drafter: a file that gets one JSON line per step whose drafts the request's grammar rules out: "
+        "the first such draft's position, the draft, the target's token there after the verify, the drafter's 16 candidates at that position "
+        "and which of them the grammar allows. For measuring a grammar-aware drafter. Empty (default): no log.<br><br>Takes: - a little "
+        "decode speed on constrained requests (each pass's candidates copied per request).<br>Output: the same."},
     {.key = "XEN_DRAFT_GRAPHS", .label = "Drafter pass graphs kept", .group = Group::diagnostics, .kind = Kind::integer,
      .bounds = {.lo = 4, .empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
      .brief = "Block drafter (DFlash 2 / DSpine): the most recorded drafter-pass graphs kept on the cards (a number, at least 4; default `96`, `72` "
@@ -227,8 +246,9 @@ constexpr Setting kEntries[] = {
          "here is only its initial state."},
     {.key = "XEN_LAUNCH_FORMS", .label = "Forced launch forms", .group = Group::diagnostics, .kind = Kind::text, .bounds = {.empty_ok = true},
      .delivery = Delivery::environment, .hidden = true,
-     .brief = "Measurement switch: forces a launch rule's form on every card instead of the form the rule picks from the card's Xe cores, as "
-         "`rule=form` entries separated by commas. The load log's `profile:` line names what is forced.\n"
+     .brief = "Measurement switch: forces a launch rule's form on every card instead of the form the rule picks from the cards (their Xe cores; "
+         "for `pair-rows`, whether the two cards differ), as `rule=form` entries separated by commas. The load log's `profile:` line names what is "
+         "forced.\n"
          "\n"
          "`empty`  every rule decides (the default)\n"
          "`gdn-scan-stage=slm80`  the prompt GDN scan stages 80 KB of shared memory, one work-group an Xe core\n"
@@ -239,6 +259,8 @@ constexpr Setting kEntries[] = {
          "`gdn-core16=rows8x2`  the same step as two calls of the 8-row GDN core, two work-groups an Xe core\n"
          "`gdn-tree8-save=slm`  an 8-row draft tree's only saved GDN state in shared memory, one work-group an Xe core\n"
          "`gdn-tree8-save=tree-s`  that state in device memory like the others, two work-groups an Xe core\n"
+         "`pair-rows=even`  qwen38 on two cards: each card owns half of a prompt call's rows, as cards that are alike do\n"
+         "`pair-rows=by-card`  each card owns the share of its compute weight (Xe cores x clock), the pick for two unlike cards\n"
          "\n"
          "Output: identical (every form gives the same bits)."},
 };

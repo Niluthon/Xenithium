@@ -163,17 +163,17 @@ void test_catalog(const std::string &root) {
   expect(check_value(*hot, "auto", "qwen38", root).empty() && check_value(*hot, "/nonexistent/hot-rank.xrc", "qwen38", root).empty(),
          "XEN_HOT_RANK: auto valid, and a file that does not exist yet is fine (the server records it)");
   const Spec *hotn = cat.find("XEN_HOT");
-  expect(hotn && hotn->def.empty() && hotn->flag == "--hot" && scope_name(*hotn) == "qwen38 only" && hotn->kind == Kind::Int,
+  expect(hotn && hotn->def.empty() && hotn->flag == "--hot" && scope_name(*hotn).find("qwen38") != std::string::npos && scope_name(*hotn).find("nemochonk") != std::string::npos && hotn->kind == Kind::Int,
          "XEN_HOT: a MoE setting, empty = auto (as many as fit)");
   const Spec *pf = cat.find("XEN_PREFILL_PART_MS");
   expect(pf && pf->def == "-1", "${X:--1} parses as -1");
-  {  // the launcher offers every card of the table a B70 can run as (util/cards.hpp), and nothing else
+  {  // the launcher offers off and every card of the table (util/cards.hpp) as suggestions; a value is one of them for
+     // every card or a list of them, one per card
     const Spec *emu = cat.find("XEN_EMU_CARD");
     std::vector<std::string> cards = {"off"};
-    for (const auto &c : xenithium::util::kCards)
-      if (std::string_view(c.key) != "b70") cards.emplace_back(c.key);
-    expect(emu && emu->kind == Kind::Choice && emu->choices == cards && emu->flag == "--emu-card",
-           "XEN_EMU_CARD: off and every smaller card of the card table (" + std::to_string(cards.size()) + " choices)");
+    for (const auto &c : xenithium::util::kCards) cards.emplace_back(c.key);
+    expect(emu && emu->kind == Kind::Text && emu->choices == cards && emu->flag == "--emu-card",
+           "XEN_EMU_CARD: off and every card of the card table (" + std::to_string(cards.size()) + " suggestions)");
   }
   {  // the launch profile: auto and every card of the table (rt/launch_profile.hpp), passed as --launch-profile
     const Spec *lp = cat.find("XEN_LAUNCH_PROFILE");
@@ -468,9 +468,9 @@ void test_catalog(const std::string &root) {
              unused_reason(*pfd, "qwen38", dv).empty() && !unused_reason(*pfd, "qwen35", dv).empty(),
          "prefill dense trunk: a qwen38 choice (w8a16 / w8a8 / w8a8-row), default w8a8-row (round 36), flag from the docs");
   const Spec *gw4 = cat.find("XEN_GDN_W4");
-  expect(gw4 && gw4->def == "int8" && gw4->flag == "--gdn-w4" && gw4->choices.size() == 3 && gw4->choices[2] == "int4-qkvz" &&
-             unused_reason(*gw4, "qwen38", dv).empty() && !unused_reason(*gw4, "qwen35", dv).empty(),
-         "GDN projections: a qwen38 choice (int8 / int4 / int4-qkvz), default int8, flag from the docs");
+  expect(gw4 && gw4->def == "int8" && gw4->flag == "--gdn-w4" && gw4->choices.size() == 4 && gw4->choices[2] == "int4-qkvz" && gw4->choices[3] == "bf16" &&
+             unused_reason(*gw4, "qwen38", dv).empty() && unused_reason(*gw4, "nemochonk", dv).empty() && !unused_reason(*gw4, "qwen35", dv).empty(),
+         "GDN projections: a qwen38 choice (int8 / int4 / int4-qkvz) and nemochonk's trunk (int8 / bf16), default int8, flag from the docs");
   const Spec *a8k = cat.find("XEN_PREFILL_A8_KEEP");
   {
     Values on = dv, off = dv;  // a8 is the default, so the default shows it and exact hides it
@@ -492,9 +492,9 @@ void test_catalog(const std::string &root) {
     const Spec *tp = cat.find("XEN_TP"), *cd = cat.find("XEN_CARD"), *wr = cat.find("XEN_WIRE");
     Values one = dv;
     one["XEN_TP"] = "1";
-    expect(tp && tp->def == "2" && tp->flag == "--tp" && tp->choices.size() == 2 && unused_reason(*tp, "qwen35", dv).empty() &&
+    expect(tp && tp->def == "2" && tp->flag == "--tp" && tp->choices.size() == 3 && unused_reason(*tp, "qwen35", dv).empty() &&
                !unused_reason(*tp, "qwen38", dv).empty(),
-           "TP: a qwen35 choice (2 / 1), default 2, flag from the docs");
+           "TP: a qwen35 choice (2 / 4 / 1), default 2, flag from the docs");
     expect(cd && cd->def == "0" && cd->flag == "--card" && !unused_reason(*cd, "qwen35", dv).empty() && unused_reason(*cd, "qwen35", one).empty(),
            "TP1 card: default 0, flag from the docs, shown only with XEN_TP=1");
     expect(wr && unused_reason(*wr, "qwen35", dv).empty() && !unused_reason(*wr, "qwen35", one).empty(), "two-card wire: hidden with TP1");
@@ -827,7 +827,11 @@ void test_validate(const std::string &root) {
                           .context = 262144,
                           .card = {.weights_gib = weights_gib, .runtime_gib = 3.61, .reserve_gib = 0.25},
                           .kv = {.sizing = mem::PoolSizing::after_experts, .bytes_per_token = 6960, .least_tokens = 1048576, .first_check_keep_gib = 0.25},
-                          .experts = mem::ExpertDemand{.total = 24576, .moe_layers = 48, .card_bytes_each = 1228800, .host_bytes_each = 2457600, .pinned_hot = hot},
+                          .experts = mem::ExpertDemand{.total = 24576,
+                                                       .moe_layers = 48,
+                                                       .card_bytes_each = {1228800, 1228800},
+                                                       .host_bytes_each = 2457600,
+                                                       .pinned_hot = hot},
                           .host = {.embed_gib = 1.182, .prefix_gib = 8, .process_gib = 2.5, .keep_gib = 2}};
       const mem::Available a{.cards = {{.free_gib = 31.85, .idle_free_gib = 31.85}, {.free_gib = 31.85, .idle_free_gib = 31.85}},
                              .host = {.total_gib = 61.3, .available_gib = host_free_gib, .ok = true}};
@@ -1621,8 +1625,9 @@ void test_experts(const std::string &root) {
   std::string s = run({});
   expect(has(s, "recorded from this run on") && has(s, "server creates"), "experts: a MoE model without a ranking yet: the card and the list say the server records it");
   expect(!has(s, "invalid") && !has(s, "no hot-expert ranking"), "experts: a ranking that does not exist yet is not a problem (the server records it)");
-  expect(has(app.preview(), "--hot-rank") && has(app.preview(), ".cache/experts/moe-n/hot-rank.xrc"),
-         "experts: the script resolves auto to the model's ranking file even before it exists (the server creates it)");
+  // (the preview shows the home folder as ~, so the folder's tail: settings::experts_root's own test is test_settings)
+  expect(has(app.preview(), "--hot-rank") && has(app.preview(), "xenithium/experts/moe-n/hot-rank.xrc"),
+         "experts: the script resolves auto to the model's ranking file in the experts folder even before it exists (the server creates it)");
   // The launch checks mention the ranking.
   s = run({ch('1'), ch('r')});
   expect(app.popup_open() && has(s, "hot-expert ranking"), "launch checks: the MoE ranking line");
@@ -1830,6 +1835,14 @@ void test_cards_summary() {
   const CardsSummary emu = cards_summary({kB70, kB70}, "b50", "auto");
   expect(emu.ok && has(emu, "card 0: emulating Arc Pro B50") && has(emu, "profile: b50 derived, emulated card (XEN_EMU_CARD): 16 Xe cores, 1,024 thread slots"),
          "cards: XEN_EMU_CARD b50 on B70s");
+  const CardsSummary pair = cards_summary({kB70, kB70}, "off,b60", "auto");
+  expect(pair.ok && pair.lines.size() == 4 && pair.lines[0] == four.lines[0] && has(pair, "card 1: emulating Arc Pro B60") &&
+             has(pair, "profile: b60 derived, emulated card (XEN_EMU_CARD): 20 Xe cores") &&
+             has(pair, "every card runs the launch profile of its smallest (20 Xe cores)"),
+         "cards: XEN_EMU_CARD off,b60 on B70s is a B70 beside a B60, at the B60's profile with the warning line");
+  const CardsSummary second = cards_summary({kB70}, "off,b60", "auto", 1);
+  expect(second.ok && has(second, "card 1: emulating Arc Pro B60") && !has(second, "card 0:"),
+         "cards: a one-card setup on card 1 is named card 1 and takes card 1's key");
   const CardsSummary lp = cards_summary({kB70}, "off", "b65");
   expect(lp.ok && has(lp, "profile: b65 derived, XEN_LAUNCH_PROFILE (the card's memory unchanged): 20 Xe cores"), "cards: XEN_LAUNCH_PROFILE b65 on a B70");
   const CardsSummary refused = cards_summary({kB50}, "off", "b70");

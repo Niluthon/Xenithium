@@ -13,6 +13,11 @@ add_custom_target(xenithium-build-rev
 xenithium_tool(xenithium-server SOURCES server/main.cpp server/options.cpp ${XENITHIUM_BUILD_REV_CPP} LIBS xenithium_gpu_engine)
 add_dependencies(xenithium-server xenithium-build-rev)
 
+# Compiles a client's grammar in a process the server can stop (server/grammar_checker.hpp); the server runs it from
+# its own directory.
+xenithium_tool(xenithium-grammar-check HOST SOURCES grammar_check/main.cpp LIBS xenithium_text)
+add_dependencies(xenithium-server xenithium-grammar-check)
+
 # Checkpoint catalog, arch validation and the byte budget.
 xenithium_tool(xenithium-inspect HOST SOURCES inspect/main.cpp LIBS xenithium_model)
 
@@ -150,6 +155,6 @@ target_compile_options(xenithium-lookahead PRIVATE -O3)
 # Benchmarks and gates on the cards: one subcommand per op / model (tools/probe/main.cpp lists them).
 xenithium_tool(xenithium-probe
   SOURCES probe/main.cpp probe/flags.cpp probe/moe.cpp probe/gdn.cpp probe/qsa.cpp probe/ple.cpp probe/model.cpp probe/pf_graphs.cpp probe/mtp.cpp probe/seqs.cpp probe/serve.cpp
-          probe/prefix.cpp probe/qwen35.cpp probe/qwen35_gdn.cpp probe/qwen35_attn.cpp probe/qwen35_model.cpp probe/qwen35_dflash.cpp probe/tune.cpp
+          probe/prefix.cpp probe/qwen35.cpp probe/qwen35_mlp_split.cpp probe/qwen35_gdn.cpp probe/qwen35_attn.cpp probe/qwen35_model.cpp probe/qwen35_dflash.cpp probe/tune.cpp
           probe/qwen35_prefix.cpp probe/qwen35_select.cpp probe/qwen35_headx.cpp probe/llama.cpp probe/flint.cpp probe/rank.cpp probe/dflash38.cpp
   LIBS xenithium_kernels xenithium_arch xenithium_eval xenithium_gpu_engine)

@@ -12,6 +12,9 @@
 
 namespace xenithium::serve {
 
+// Options::qsa_prefill_rows's `auto` (the catalog's word for it): the runtime picks the rows per launch.
+inline constexpr int kQsaPrefillRowsAuto = -1;
+
 struct Options {
   // ---- what and where ----
   std::string model_dir;
@@ -33,13 +36,22 @@ struct Options {
   int64_t context = 262144;  // the max context: one request's most tokens (max_model_len); YaRN past the trained positions
   int64_t kv_pool_tokens = -1;  // -1 = auto, N = a pool of N tokens shared by the slots (the server refuses 0)
   std::string kv = "int8";  // int8 | bf16 | int8-v4
+  // qwen38 int8-v4: V centred on per-layer, per-kv-head means taken from a fixed prompt at start (XEN_KV_V4_CENTRE);
+  // another KV has nothing to centre and ignores it
+  bool kv_v4_centre = true;
   std::string kv_split = "heads";  // qwen38 TP4: heads | tokens (the two cards of a kv head split its tokens)
   double reserve_gib = 0.25;
   int tp = 2, card = 0;  // cards (TP1 / TP2); TP1's card
-  std::string emu_card = "off";  // off | b65 | b60 | b50: run as that card (XEN_EMU_CARD, util/cards.hpp, rt/card.hpp)
+  // off | b70 | b65 | b60 | b50, one key for every card or one per card ("off,b60"): each card runs as that card
+  // (XEN_EMU_CARD, util/cards.hpp, rt/card.hpp)
+  std::string emu_card = "off";
   // auto | b70 | b65 | b60 | b50: the launch shapes of that card's Xe cores on this card's memory (XEN_LAUNCH_PROFILE,
   // rt/launch_profile.hpp); auto = from the card (or the emulated card)
   std::string launch_profile = "auto";
+  // even | auto | A:B: how two cards share the parts that can follow unequal card weights (XEN_TP_SPLIT,
+  // serve/tp_split.hpp parses it; the arch's backend resolves each part's split). even = equal shares, the split
+  // every part had before the setting
+  std::string tp_split = "even";
   std::string wire = "bf16";
   std::string yarn_tiers = "on";  // qwen35 / qwen38 / llama: YaRN per request past the trained positions, or one factor
   std::string prefill_wire = "auto";  // the prefill two-card sums: bf16 partials or fp32; auto = qwen35 bf16, qwen38 fp32
@@ -66,10 +78,11 @@ struct Options {
   std::string prefill_a8_body = "auto";  // auto | slm | direct: qwen35 W4A8 prefill GEMM body
   std::string prefill_moe = "auto";  // qwen38: auto | w4a8 | w4a16 | w4a16-fast (auto: w4a8 on four cards and where one card's experts run the W4A8 blocks, else w4a16)
   std::string prefill_dense = "w8a8-row";  // qwen38
-  // qwen38: simd | xmx, the prompt attention's kernel (ModelOptions::qsa_prefill; xmx: int8-v4 KV at 8 q heads per kv
-  // head on a card), and its rows per launch (a multiple of 64)
-  std::string qsa_prefill = "simd";
-  int qsa_prefill_rows = 64;
+  // qwen38: auto | simd | xmx, the prompt attention's kernel (ModelOptions::qsa_prefill; auto = xmx where it is built:
+  // int8 / int8-v4 KV at 6, 8 or 12 q heads per kv head on a card, or the split by tokens at one kv head and its 12),
+  // and its rows per launch (kQsaPrefillRowsAuto = 256 on xmx, 64 on simd; else a multiple of 64)
+  std::string qsa_prefill = "auto";
+  int qsa_prefill_rows = kQsaPrefillRowsAuto;
   int prefill_cold_stage = 128;  // qwen38
   int prefill_fetch = -1;       // qwen38: -1 = auto (one card with cold experts), 0 = off, N blobs per layer
   std::string kv_lend = "on";  // qwen38: the KV pool's free pages hold cold experts (on|off)
@@ -90,6 +103,8 @@ struct Options {
   int w4_items = 1024;  // qwen35
   int attn_select = 0;  // qwen35
   int prefill_select = 0;  // qwen35: page-selected prefill attention, pages; 0 = dense
+  std::string prefill_select_mode = "fixed";  // fixed | third: fixed = prefill_select pages; third = a third of the visible pages (max(4, ceil(P/3)) <= 4096)
+  std::string prefill_summary = "off";  // off | page: one int8 K/V summary per dropped page, attended as a synthetic token
   std::string select_heads = "auto";  // qwen35: auto = each sequence measures its heads' page counts (--attn-select) | same
   std::string decode_attn = "auto";  // qwen35: auto | exact | fast | int8 | int8-fast; auto = int8-fast on the int8 KV with dense attention, else exact
   std::string decode_w4 = "exact";  // qwen35: exact | a8: the decode int4 GEMMs on int8 activations; opt-in
@@ -149,11 +164,14 @@ struct Options {
   int adaptive_depth = 1;
   int unequal_segments = 1;  // a draft depth per request (qwen38 with DFlash)
   int lookup = 4;  // lookup drafting: the match length (0 = off)
+  int jump_forward = 1;  // a constrained request verifies its grammar's forced tokens as drafts (0 = off)
+  int grammar_draft_pick = 1;  // a ruled-out draft is replaced by the drafter's best candidate the grammar allows (0 = off)
   int lookup_deep = 1;  // a copying request's lookup proposes as many tokens as one sequence's rows carry (0 = the drafter's depth)
   int conf_rows = 1;  // rows by the drafts' confidence (0 = off, 1 = on, the default; qwen38 with the DFlash drafter)
 
   // ---- adapters ----
   std::string lora;  // a PEFT LoRA adapter directory (adapter_model.safetensors + adapter_config.json); qwen35 / llama only
+  std::string steering;  // an OpenCAST activation-steering bundle (.ocast); qwen38 on one card only
 
   // ---- prefix cache ----
   int prefix_cache = 1;
@@ -164,6 +182,9 @@ struct Options {
   // chat prompt is a mark, and each slot keeps the snapshot its next turn continues from; 0 = the plain LRU store
   int pc_mark_last = 1;
   int pc_slot_reserve = 1;
+  int pc_mark_head = 1;  // core::BatchConfig::prefix_mark_head: a snapshot where a chat's system message and tools end
+  int constraint_in_prompt = 1;  // server::Config::constraint_in_prompt
+  std::string tool_grammar = "syntax";  // server::Config::tool_grammar: off | syntax | strict
 
   // ---- image input ----
   int vision = 0;  // load the checkpoint's vision tower (qwen38); 0 = text only
