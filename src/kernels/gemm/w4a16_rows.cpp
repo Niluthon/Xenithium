@@ -768,20 +768,41 @@ sycl::event launch_a8n(sycl::queue &q, const Args &A, const int8_t *aq, const fl
 }
 
 
+// The larger of the two items' (lid ^ 1) amax per row, through SLM (16 items x 64 bytes; every item of the group calls it)
+inline esimd::simd<float, 16> pair_amax(esimd::simd<float, 16> am, int lid) SYCL_ESIMD_FUNCTION {
+  esimd::slm_block_store<float, 16>(static_cast<uint32_t>(lid * 64), am);
+  esimd::barrier();
+  const esimd::simd<float, 16> o = esimd::slm_block_load<float, 16>(static_cast<uint32_t>((lid ^ 1) * 64));
+  return esimd::max(am, o);
+}
 // The activation quantiser for W4A8 by 2D blocks (row_quant_rows' expressions, row_quant.hpp): item = 16 rows x one 128-k group, read as four 16 x 32 bf16
 // 2D loads and written as four 8 x 64-byte 2D stores (rows past m: read as zero, stores clipped; their scales are written
 // into the padded scale rows). The arithmetic is row_quant_rows' (s = amax / 127, rne, +-127), so the same bits.
-inline void quant_2d16(const bf16 *src, int lda, int m, int k, int8_t *dst, float *scl, int lds, size_t id) SYCL_ESIMD_FUNCTION {
+inline void quant_2d16(const bf16 *src, int lda, int m, int k, int8_t *dst, float *scl, int lds, size_t id, int lid = 0, bool pairs = false) SYCL_ESIMD_FUNCTION {
   const int gpr = k / kG;
   const int rb = static_cast<int>(id / gpr), g = static_cast<int>(id % gpr), r0 = rb * 16;
-  if (r0 >= m) return;
+  if (r0 >= m) {
+    if (pairs) pair_amax(esimd::simd<float, 16>(0.f), lid);
+    return;
+  }
   const uint32_t *s32 = reinterpret_cast<const uint32_t *>(src);
   const unsigned sw = static_cast<unsigned>(lda * 2 - 1), sh = static_cast<unsigned>(m - 1);
   esimd::simd<uint32_t, 256> blk[4];
 #pragma unroll
   for (int c = 0; c < 4; ++c) blk[c] = esimd::load_2d<uint32_t, 16, 16>(s32, sw, sh, sw, g * 64 + c * 16, r0);
   esimd::simd<uint32_t, 128> out[4];  // [half of the 128 bytes][8-row group]: 2D stores take <= 8 rows x 64 bytes
-  esimd::simd<float, 16> sv(0.f);
+  esimd::simd<float, 16> sv(0.f), am(0.f);
+  if (pairs) {  // w4_a8_pairs: items 2 j and 2 j + 1 hold a pair's groups
+#pragma unroll
+    for (int i = 0; i < 16; ++i)
+#pragma unroll
+      for (int c = 0; c < 4; ++c) {
+        esimd::simd<uint32_t, 16> w = blk[c].template select<16, 1>(i * 16);
+        const esimd::simd<float, 32> f = w.template bit_cast_view<bf16>().read();
+        am[i] = sycl::ext::intel::esimd::max(static_cast<float>(am[i]), esimd::hmax<float>(esimd::abs(f)));
+      }
+    am = pair_amax(am, lid);
+  }
 #pragma unroll
   for (int i = 0; i < 16; ++i) {
     esimd::simd<float, kG> v;
@@ -791,7 +812,7 @@ inline void quant_2d16(const bf16 *src, int lda, int m, int k, int8_t *dst, floa
       esimd::simd<bf16, 32> b = w.template bit_cast_view<bf16>();
       v.template select<32, 1>(c * 32) = b;
     }
-    const float amax = esimd::hmax<float>(esimd::abs(v));
+    const float amax = pairs ? static_cast<float>(am[i]) : esimd::hmax<float>(esimd::abs(v));
     esimd::simd<int8_t, kG> qv(0);
     if (amax > 0.f) {
       const float inv = esimd::div_ieee(127.f, amax);
@@ -822,11 +843,18 @@ class W4A8GluQ8;
 sycl::event glu_q8(sycl::queue &q, int m, int nh, const bf16 *gu, const float *tab, bf16 *h, int ldh, int8_t *hq, float *hs, int lds, bool store_h) {
   const int gpr = nh / kG;
   const size_t items = static_cast<size_t>((m + 15) / 16) * gpr;
+  const bool pairs = w4_a8_pairs() && nh % 256 == 0;
   return q.parallel_for<W4A8GluQ8>(sycl::nd_range<1>((items + 15) / 16 * 16, 16), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    esimd::slm_init<16 * 64>();
     const size_t id = it.get_global_id(0);
-    if (id >= items) return;
+    const int lid = static_cast<int>(it.get_local_id(0));
+    if (id >= items) {
+      if (pairs) pair_amax(esimd::simd<float, 16>(0.f), lid);
+      return;
+    }
     const int rb = static_cast<int>(id / gpr), g = static_cast<int>(id % gpr), r0 = rb * 16;
-    esimd::simd<float, 16> sv(0.f);
+    esimd::simd<float, 16> sv(0.f), am(0.f);
+    esimd::simd<bf16, 16 * kG> hall;
     for (int i = 0; i < 16; ++i) {
       const int r = r0 + i;
       if (r >= m) break;
@@ -843,8 +871,16 @@ sycl::event glu_q8(sycl::queue &q, int m, int nh, const bf16 *gu, const float *t
         hb.template select<32, 1>(c * 32) = esimd::simd<bf16, 32>(hv);
       }
       if (store_h) esimd::block_store<bf16, kG>(h + static_cast<size_t>(r) * ldh + static_cast<size_t>(g) * kG, hb);
-      const esimd::simd<float, kG> v = hb;
-      const float amax = esimd::hmax<float>(esimd::abs(v));
+      const esimd::simd<float, kG> ha = hb;
+      am[i] = esimd::hmax<float>(esimd::abs(ha));
+      hall.template select<kG, 1>(i * kG) = hb;
+    }
+    if (pairs) am = pair_amax(am, lid);
+    for (int i = 0; i < 16; ++i) {
+      const int r = r0 + i;
+      if (r >= m) break;
+      const esimd::simd<float, kG> v = esimd::simd<bf16, kG>(hall.template select<kG, 1>(i * kG).read());
+      const float amax = am[i];
       esimd::simd<int8_t, kG> qv(0);
       if (amax > 0.f) {
         const float inv = esimd::div_ieee(127.f, amax);
@@ -1049,8 +1085,10 @@ sycl::event w4a8_pf(sycl::queue &q, const Args &A, bool glu) {
   const int lda = A.lda, m = A.m, k = A.k;
   int8_t *dq = sc.q;
   float *ds = sc.s;
+  const bool pairs = w4_offsets(A.w) != nullptr;
   q.parallel_for<W4A8Quant>(sycl::nd_range<1>((items + 15) / 16 * 16, 16), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-    quant_2d16(src, lda, m, k, dq, ds, lds, it.get_global_id(0));
+    esimd::slm_init<16 * 64>();
+    quant_2d16(src, lda, m, k, dq, ds, lds, it.get_global_id(0), static_cast<int>(it.get_local_id(0)), pairs);
   });
   if (onednn_pf_takes(A.m, A.n) || w4_offsets(A.w)) {
     if (glu) return onednn_glu_q8(q, A, dq, ds, lds);
@@ -1236,6 +1274,10 @@ void w4_set_offsets(const uint8_t *w_packed, const sycl::half *offsets) {
 void w4_clear_offsets(const uint8_t *w_packed) {
   std::lock_guard<std::mutex> lock(g_off_mu);
   g_off.erase(w_packed);
+}
+bool w4_a8_pairs() {
+  std::lock_guard<std::mutex> lock(g_off_mu);
+  return !g_off.empty();
 }
 const sycl::half *w4_offsets(const uint8_t *w_packed) {
   std::lock_guard<std::mutex> lock(g_off_mu);

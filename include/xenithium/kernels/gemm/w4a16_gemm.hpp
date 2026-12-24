@@ -99,6 +99,9 @@ const uint16_t *w4_affine(const uint8_t *w_packed);  // nullptr: not affine
 void w4_set_offsets(const uint8_t *w_packed, const sycl::half *offsets);
 void w4_clear_offsets(const uint8_t *w_packed);
 const sycl::half *w4_offsets(const uint8_t *w_packed);  // nullptr: none
+// true while matrices with fractional offsets (weight groups of 256 k) are registered: the W4A8 prompt quantisers then give
+// both 128-k groups of a 256-k pair one scale (the pair's amax), so oneDNN's matmul runs on native groups of 256.
+bool w4_a8_pairs();
 
 // A/B switch for 5-8 rows (process-wide): 1 = one M = 8 launch (default), 0 = two M = 4 launches.
 void w4a16_rows8_mode(int on);
