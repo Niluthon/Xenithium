@@ -130,6 +130,7 @@ DenseStore::DenseStore(Fabric &fabric) : fab_(fabric), cards_(static_cast<int>(f
 DenseStore::~DenseStore() {
   for (const uint8_t *w : zp_registered_) kernels::w4_clear_zero_points(w);
   for (const uint8_t *w : aff_registered_) kernels::w4_clear_affine(w);
+  for (const uint8_t *w : off_registered_) kernels::w4_clear_offsets(w);
   for (int c = 0; c < cards_; ++c) fab_.copy(c).wait();
   for (void *p : dev_blocks_) fab_.release(p);
   for (void *p : host_blocks_) fab_.release(p);
@@ -207,6 +208,8 @@ void DenseStore::load(const model::Checkpoint &ck, const std::vector<DenseSpec> 
         if (std::find(ts.begin(), ts.end(), t) == ts.end()) ts.push_back(t);
       for (const auto *t : it.src_z)
         if (std::find(ts.begin(), ts.end(), t) == ts.end()) ts.push_back(t);
+      for (const auto *t : it.src_o)
+        if (std::find(ts.begin(), ts.end(), t) == ts.end()) ts.push_back(t);
     }
     return model::bulk_read(ck, ts, ropt);
   };
@@ -276,11 +279,12 @@ void DenseStore::load(const model::Checkpoint &ck, const std::vector<DenseSpec> 
           ctw[ii].assign(static_cast<size_t>(it.rows_pad * (it.cols / 8)), 0x88888888u);
           cts[ii].assign(static_cast<size_t>(it.rows_pad * (it.cols / it.G)), 0);
           if (sp.w4_layout == W4L::ct_zp) ctz[ii].assign(static_cast<size_t>(it.rows_pad * (it.cols / it.G)), 8);
+          if (!it.src_o.empty()) ctb[ii].assign(static_cast<size_t>(it.rows_pad * (it.cols / kernels::kW4OffGroup)), 0);  // [k/256][rows_pad]
           if (sp.w4_layout == W4L::mlx) ctb[ii].assign(static_cast<size_t>(it.rows_pad * (it.cols / it.G)), 0);  // pad rows: scale 0, bias 0
         }
         // gptq: slice rows [r0, r1) (a range inside one source's n) -> their columns of every word row / scale row /
         // zeros word of this card's k range, gathered into the [k/8][rows_pad] slice.
-        auto gather_gptq = [&it, &buf, &ctw, &cts, &bad_zeros, ii](int64_t r0, int64_t r1) {
+        auto gather_gptq = [&it, &buf, &ctw, &cts, &ctb, &bad_zeros, ii](int64_t r0, int64_t r1) {
           const int64_t words = it.cols / 8, gs = it.cols / kernels::kW4Group, w0 = it.col0 / 8, g0 = it.col0 / kernels::kW4Group;
           int64_t base = 0;
           for (size_t i = 0; i < it.src_rows.size(); ++i) {
@@ -294,6 +298,11 @@ void DenseStore::load(const model::Checkpoint &ck, const std::vector<DenseSpec> 
               const auto *pz = reinterpret_cast<const uint32_t *>(buf.data(*it.src_z[i]));
               for (int64_t wr = 0; wr < words; ++wr)
                 std::memcpy(&ctw[ii][static_cast<size_t>(wr * it.rows_pad + a)], pw + static_cast<size_t>(w0 + wr) * n_src + sa, static_cast<size_t>(b - a) * 4);
+              if (!it.src_o.empty()) {
+                const auto *po = reinterpret_cast<const uint16_t *>(buf.data(*it.src_o[i]));
+                for (int64_t gr = 0; gr < it.cols / kernels::kW4OffGroup; ++gr)
+                  std::memcpy(&ctb[ii][static_cast<size_t>(gr * it.rows_pad + a)], po + static_cast<size_t>(it.col0 / kernels::kW4OffGroup + gr) * n_src + sa, static_cast<size_t>(b - a) * 2);
+              }
               for (int64_t gr = 0; gr < gs; ++gr) {
                 std::memcpy(&cts[ii][static_cast<size_t>(gr * it.rows_pad + a)], ps + static_cast<size_t>(g0 + gr) * n_src + sa, static_cast<size_t>(b - a) * 2);
                 // zeros: the words covering columns [sa, sa + b - a) of this group row (8 columns per word; ranges are 16-aligned)
@@ -484,6 +493,7 @@ void DenseStore::load(const model::Checkpoint &ck, const std::vector<DenseSpec> 
             const Item &it2 = groups[g][ii];
             if (plan[it2.spec].store == DenseSpec::Store::w4 && plan[it2.spec].w4_layout == W4L::gptq) {  // already [k/128][n_pad]
               std::memcpy(dst(it2) + it2.scale_off, cts[ii].data(), cts[ii].size() * 2);
+              if (!it2.src_o.empty()) std::memcpy(dst(it2) + it2.zero_off, ctb[ii].data(), ctb[ii].size() * 2);
             } else if (plan[it2.spec].w4_layout == W4L::ct_zp) {  // [rows_pad][k/32] -> [k/32][rows_pad]; zero points -> nibbles
               const int64_t n = it2.rows_pad, gs = it2.cols / it2.G;
               auto *o = reinterpret_cast<uint16_t *>(dst(it2) + it2.scale_off);
@@ -538,6 +548,10 @@ void DenseStore::load(const model::Checkpoint &ck, const std::vector<DenseSpec> 
           dt.group = static_cast<int>(it.G);
           kernels::w4_set_zero_points(dt.ptr, dt.zeros);
           zp_registered_.push_back(dt.ptr);
+        }
+        if (!it.src_o.empty()) {
+          kernels::w4_set_offsets(dt.ptr, reinterpret_cast<const sycl::half *>(dt.ptr + it.zero_off));
+          off_registered_.push_back(dt.ptr);
         }
         if (sp.store == DenseSpec::Store::w4 && sp.w4_layout == W4L::mlx) {
           dt.biases = reinterpret_cast<const uint16_t *>(dt.ptr + it.zero_off);

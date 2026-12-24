@@ -1033,7 +1033,7 @@ sycl::event w4a8_pf(sycl::queue &q, const Args &A, bool glu) {
     int shape = g_a8_shape;
     if (shape < 0) shape = A.m <= 96 ? 1 : a8_half_pays(A.m) ? 5 : 0;
     const int8_t *pq = pre.q + static_cast<size_t>(r0) * pre.k;
-    if (onednn_pf_takes(A.m, A.n)) {  // the wide matrices on oneDNN
+    if (onednn_pf_takes(A.m, A.n) || w4_offsets(A.w)) {  // the wide matrices on oneDNN
       const float *sr = pre.s_rows ? pre.s_rows + static_cast<size_t>(r0) * (pre.k / kG) : nullptr;  // no transpose
       if (glu) return onednn_glu_q8(q, A, pq, pre.s + r0, pre.lds, sr);
       return onednn_w4a8_pf(q, A.m, A.n, A.k, pq, pre.s + r0, pre.lds, A.w, A.s, A.c, A.ldc, nullptr, A.ldh, nullptr, nullptr, sr);
@@ -1052,7 +1052,7 @@ sycl::event w4a8_pf(sycl::queue &q, const Args &A, bool glu) {
   q.parallel_for<W4A8Quant>(sycl::nd_range<1>((items + 15) / 16 * 16, 16), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     quant_2d16(src, lda, m, k, dq, ds, lds, it.get_global_id(0));
   });
-  if (onednn_pf_takes(A.m, A.n)) {
+  if (onednn_pf_takes(A.m, A.n) || w4_offsets(A.w)) {
     if (glu) return onednn_glu_q8(q, A, dq, ds, lds);
     return onednn_w4a8_pf(q, A.m, A.n, A.k, dq, ds, lds, A.w, A.s, A.c, A.ldc, nullptr, A.ldh);
   }
@@ -1224,6 +1224,26 @@ const uint16_t *w4_affine(const uint8_t *w_packed) {
   return it == g_aff.end() ? nullptr : it->second;
 }
 
+// The fractional-offset registry (int4 g256: arch muse_glimmer's QAT weights): packed-weight pointer -> its fp16 offsets.
+namespace {
+std::mutex g_off_mu;
+std::unordered_map<const uint8_t *, const sycl::half *> g_off;
+}  // namespace
+void w4_set_offsets(const uint8_t *w_packed, const sycl::half *offsets) {
+  std::lock_guard<std::mutex> lock(g_off_mu);
+  g_off[w_packed] = offsets;
+}
+void w4_clear_offsets(const uint8_t *w_packed) {
+  std::lock_guard<std::mutex> lock(g_off_mu);
+  g_off.erase(w_packed);
+}
+const sycl::half *w4_offsets(const uint8_t *w_packed) {
+  std::lock_guard<std::mutex> lock(g_off_mu);
+  if (g_off.empty()) return nullptr;
+  const auto it = g_off.find(w_packed);
+  return it == g_off.end() ? nullptr : it->second;
+}
+
 sycl::event w4aff_rowsum(sycl::queue &q, const bf16 *a, int lda, int m, int k, float *asum, int lds) {
   if (m < 1 || k % kW4AffGroup || lda < k || (lda * 2) % 16 || lds < (m + 15) / 16 * 16) throw std::invalid_argument("w4aff_rowsum: shape");
   return aff_rowsum(q, a, lda, m, k, asum, lds);
@@ -1323,6 +1343,7 @@ sycl::event w4a16_gemm_pf(sycl::queue &q, int m, const bf16 *a, int lda, const u
     return launch_dq<false, true>(q, A, shape >= 12 && shape <= 15 ? shape : -1);
   }
   if (g_a8.on && !g_a8.keep.count(w_packed)) return w4a8_pf(q, A, false);
+  if (w4_offsets(w_packed)) throw std::logic_error("w4a16_gemm_pf: a matrix with fractional offsets runs W4A8 prompts only (--prefill-w4 a8)");
   if (g_dequant) return launch_dq<false>(q, A, shape);
   if (shape < 0) shape = pf_shape(m, n);
   switch (shape) {
@@ -1361,6 +1382,7 @@ sycl::event w4a16_gemm_pf_swiglu(sycl::queue &q, int m, const bf16 *a, int lda, 
     return launch_dq<true, true>(q, A, shape >= 12 && shape <= 15 ? shape : -1);
   }
   if (g_a8.on && !g_a8.keep.count(w_packed)) return w4a8_pf(q, A, true);
+  if (w4_offsets(w_packed)) throw std::logic_error("w4a16_gemm_pf: a matrix with fractional offsets runs W4A8 prompts only (--prefill-w4 a8)");
   if (g_dequant) return launch_dq<true>(q, A, shape);
   if (shape < 0) shape = pf_shape(m, 2 * n_half);  // by the whole [gate | up] width
   switch (shape) {
