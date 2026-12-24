@@ -1155,7 +1155,7 @@ bool w4a8_rows_of(const uint8_t *w_packed) {
   std::lock_guard<std::mutex> lk(g_a8r.mu);
   return g_a8r.mats.find(w_packed) != g_a8r.mats.end();
 }
-size_t w4a8_rows_scratch_bytes(int max_k) { return a8_scr_size(kA8RowsRows, max_k, kA8RowsRows).total(); }
+size_t w4a8_rows_scratch_bytes(int max_k) { return a8_scr_size(kA8RowsRows, max_k, 2 * kA8RowsRows).total(); }
 
 void w4a8_rows_reserve(sycl::queue &q, int max_k) {
   std::lock_guard<std::mutex> lk(g_a8r.mu);
@@ -1163,7 +1163,7 @@ void w4a8_rows_reserve(sycl::queue &q, int max_k) {
   if (sc.max_k >= max_k) return;
   if (sc.codes) sycl::free(sc.codes, q);
   if (sc.scales) sycl::free(sc.scales, q);
-  const A8ScrSize z = a8_scr_size(kA8RowsRows, max_k, kA8RowsRows);
+  const A8ScrSize z = a8_scr_size(kA8RowsRows, max_k, 2 * kA8RowsRows);
   sc.codes = static_cast<int8_t *>(sycl::aligned_alloc_device(4096, z.codes_bytes, q));
   sc.scales = static_cast<float *>(sycl::aligned_alloc_device(4096, z.scales_bytes(), q));
   q.memset(sc.codes, 0, static_cast<size_t>(kA8RowsRows) * max_k).wait();

@@ -686,7 +686,7 @@ sycl::event glu32(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, w4:
 // A matrix registered for W4A8 decode (w4a8_rows_register) while the switch is on, plain
 // symmetric g128 only
 bool a8_rows(const uint8_t *w, int n, int k) {
-  return w4a8_rows_of(w) && n % kW4Width == 0 && k % kW4Group == 0 && !w4_affine(w) && !w4_zero_points(w) && !w4_offsets(w);
+  return w4a8_rows_of(w) && n % kW4Width == 0 && k % kW4Group == 0 && !w4_affine(w) && !w4_zero_points(w);
 }
 }  // namespace
 
@@ -709,7 +709,7 @@ sycl::event w4a16_gemm_rows(sycl::queue &q, int rows, const bf16 *a, const uint8
     w4a8_rows_scratch(q, k, &codes, &as);
     if (ksplit <= 0) ksplit = w4a16_auto_ksplit(q, n, k);
     a8r::quant(q, rows, a, k, codes, as);
-    return a8r::gemm(q, rows, reinterpret_cast<const uint8_t *>(codes), as, w_packed, scales, c, n, k, std::min(ksplit, k / kW4Group));
+    return a8r::gemm(q, rows, reinterpret_cast<const uint8_t *>(codes), as, w_packed, a8r::scales_of(w_packed, scales, as, k), c, n, k, std::min(ksplit, k / kW4Group));
   }
   if (rows > kStepRows16) {  // 17-32 rows: C32, else two launches (rows 0-15, then the rest)
     const bool plain = !w4_affine(w_packed) && !w4_zero_points(w_packed);
@@ -769,7 +769,7 @@ sycl::event w4a16_gemm_rows_swiglu(sycl::queue &q, int rows, const bf16 *a, cons
     w4a8_rows_scratch(q, k, &codes, &as);
     if (ksplit <= 0) ksplit = w4a16_auto_ksplit(q, 2 * n_half, k);  // the plain call's split of the whole [gate | up] matrix
     a8r::quant(q, rows, a, k, codes, as);
-    return a8r::glu(q, rows, reinterpret_cast<const uint8_t *>(codes), as, w_packed, scales, silu_tab, h, n_half, k, std::min(ksplit, k / kW4Group));
+    return a8r::glu(q, rows, reinterpret_cast<const uint8_t *>(codes), as, w_packed, a8r::scales_of(w_packed, scales, as, k), silu_tab, h, n_half, k, std::min(ksplit, k / kW4Group));
   }
   if (rows > kStepRows16) {  // 17-32 rows: C32, else two launches (as w4a16_gemm_rows)
     const bool plain = !w4_affine(w_packed) && !w4_zero_points(w_packed);
