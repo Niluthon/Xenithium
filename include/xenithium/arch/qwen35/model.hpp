@@ -158,6 +158,9 @@ struct ModelOptions {
   // card: the other lanes' split sum buffers)
   bool prefill_lanes = true;
   bool prefill_fused_swiglu = true;  // MLP gate|up with swiglu in its epilogue (w4a16_gemm_pf_swiglu)
+  // The trunk Linears are dense matrices (Config::w_dense: int8 per row / bf16 on the cards, the dense GEMMs). Not a
+  // caller's switch: arch_options sets it from the checkpoint's Config, with the W4-only paths off.
+  bool dense_trunk = false;
   bool prefill_embed_chunk = true;   // one embedding gather over the chunk (false: per 4-row slice through the head)
   int prefill_chunk_run = 0;         // rows per chunk at run time (multiple of 4, <= prefill_chunk; 0 = prefill_chunk)
   bool gdn_scan = true;  // prefill GDN: full 64-row chunks at absolute multiples of 64 on the chunked scan (gdn_rows.hpp)
@@ -376,6 +379,11 @@ namespace trained_qsa { class Device; }
 // The options a load runs with: arch llama / flint / Muse's prefill routes over whatever was asked (their kernels' builds).
 [[nodiscard]] ModelOptions arch_options(ModelOptions opt, bool llama, bool flint, bool muse);
 [[nodiscard]] ModelOptions arch_options(ModelOptions opt, bool llama, bool flint);
+// The same for the checkpoint's Config: its arch's options, and for a dense trunk (Config::w_dense) the W4-only paths
+// off (W4A8 prefill and its codes-only norms; ModelOptions::dense_trunk set).
+[[nodiscard]] ModelOptions arch_options(ModelOptions opt, const Config &cfg);
+// The dense-trunk part alone, over options a caller already ran through arch_options (a no-op for every other trunk).
+[[nodiscard]] ModelOptions dense_trunk_options(ModelOptions opt, const Config &cfg);
 // Whether a load builds the checkpoint's MTP layer (alone, or beside a block drafter from mtp_from sequences), and the
 // options it builds it with.
 [[nodiscard]] bool loads_mtp(const ModelOptions &opt);

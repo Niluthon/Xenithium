@@ -33,7 +33,7 @@ ModelVram card_vram(const Config &cfg, const ModelOptions &opt, const GdnSet &gd
     v.scratch_bytes += flint::moe_rows_card_bytes(cfg, dims.cards, opt.prefill_chunk) +
                        kernels::w4a16_pf_aff_scratch_bytes(opt.prefill_chunk, prefill_aff_max_k(cfg, opt.mlp_columns));
   if (opt.prefill_w4_a8) v.scratch_bytes += kernels::w4a16_pf_a8_scratch_bytes(opt.prefill_chunk, prefill_a8_max_k(cfg));
-  if (!eight_rows) v.scratch_bytes += kernels::w4a8_rows_scratch_bytes(decode_a8_max_k(cfg, opt.mlp_columns));  // (Model::a8_rows_init)
+  if (!eight_rows && !cfg.w_dense) v.scratch_bytes += kernels::w4a8_rows_scratch_bytes(decode_a8_max_k(cfg, opt.mlp_columns));  // (Model::a8_rows_init)
   return v;
 }
 
@@ -41,7 +41,7 @@ ModelVram card_vram(const Config &cfg, const ModelOptions &opt, const GdnSet &gd
 
 std::vector<ModelVram> model_vram(const Config &cfg, const ModelOptions &opt, int cards, const ModelVramInputs &inputs) {
   const bool llama = cfg.llama(), flint = cfg.flint, eight_rows = llama || flint;
-  ModelOptions run = arch_options(opt, llama, flint);  // the options the load runs with
+  ModelOptions run = dense_trunk_options(arch_options(opt, llama, flint), cfg);  // the options the load runs with
   run.mlp_columns = mlp_columns_of(cfg, opt.mlp_columns, cards);  // as Model fixes them (none given: the equal split)
   const ModelDims dims = model_dims(cfg, run, cards, eight_rows);
   const GdnSet gdn = GdnSet::layout(cfg, cards);
