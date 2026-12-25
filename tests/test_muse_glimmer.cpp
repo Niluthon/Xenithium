@@ -98,6 +98,7 @@ int main() {
            "vision ff 8960 / image token 200092 / video token 200091");
     expect(c.vision_full_layers == 13, "13 full vision layers (every 4th + final layer 49)");
     expect(!c.quantized, "BF16 source config detected (not quantized yet)");
+    expect(c.runtime.w_dense && c.runtime.packed_name("x.q_proj") == "x.q_proj.weight", "BF16 source: a dense trunk of the checkpoint's own .weight matrices");
 
     const auto e = mg::entry();
     expect(e.matches(mc) && e.create(mc)->id() == "muse_glimmer", "arch entry selects muse_glimmer");
@@ -120,12 +121,15 @@ int main() {
     // absent, and budget must reject a card count the heads cannot split over.
     const m::Checkpoint empty;
     const auto bad = arch->validate(empty, nullptr);
-    bool unquantized = false, missing_embed = false;
+    // the BF16 source is served (int8 per row at load): validate wants its dense Linears, not GPTQ tensors
+    bool unquantized = false, missing_embed = false, missing_dense = false, wants_gptq = false;
     for (const auto &s : bad) {
       unquantized |= s.find("no quantization_config") != std::string::npos;
       missing_embed |= s.find("model.language_model.embed_tokens.weight") != std::string::npos;
+      missing_dense |= s.find("model.language_model.layers.0.mlp.down_proj.weight") != std::string::npos;
+      wants_gptq |= s.find(".qweight") != std::string::npos;
     }
-    expect(unquantized && missing_embed, "validate names the unquantized state and the missing embedding");
+    expect(!unquantized && missing_embed && missing_dense && !wants_gptq, "validate names the missing embedding and the BF16 source's dense Linears");
 
     m::DeployParams p;
     p.cards = 2;

@@ -59,6 +59,13 @@ int pf_dense_onednn();
 // largest trunk matrix, so the lm_head can never grow a slot past the VRAM budget).
 void pf_dense_set_onednn_cap(size_t max_codes_bytes);
 
+// The route without the first-call check (process-wide, off by default): every int8 W8A16 call of >= min_m rows runs on
+// oneDNN whether or not it sums k in the engine's order, so a row's fp32 sums can differ from the engine body's in the
+// last bits and with the rows of the call. A numerics setting, as the W4A8 library route is: a dense int8 trunk's
+// prompt GEMMs take it (Config::w_dense, --prefill-gemm onednn / onednn-all).
+void pf_dense_set_onednn_unchecked(bool on);
+bool pf_dense_onednn_unchecked();
+
 // pf_dense with a forced kernel: nt 1, 2 or 4 = the SLM kernel with nt 16-column tiles per
 // work-group, nt -1 = the direct kernel (m <= 32); pf_dense picks by m and occupancy.
 // Bit-identical to pf_dense for every nt: for tests.

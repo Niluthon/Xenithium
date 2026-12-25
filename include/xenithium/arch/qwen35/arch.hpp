@@ -63,10 +63,14 @@ struct Config {
   std::string w_method;  // "compressed-tensors" | "auto-round" | "gptq" (gptqmodel)
   std::string w_format;  // "pack-quantized" | "auto_round:auto_gptq" | "gptq"
   bool w_gptq() const { return w_method == "auto-round" || w_method == "gptq"; }
+  // The decoder Linears are the checkpoint's own `<module>.weight` matrices (a BF16 source, no quantization_config),
+  // held on the cards as dense matrices, int8 per output row (quantised at load, kernels::quantize_i8_rows) or bf16 by
+  // the plan's dense_bytes: the dense GEMMs (dense_gemm / pf_dense) run them in place of the W4 ones. Arch muse_glimmer.
+  bool w_dense = false;
   // Names of the tensors of one int4 Linear `module` (e.g. "...mlp.gate_proj") in this checkpoint's format.
   std::string zero_name(const std::string &module) const { return module + ".weight_zero_point"; }
   std::string packed_name(const std::string &module) const {
-    return module + (w_mlx ? ".weight" : w_gptq() ? ".qweight" : ".weight_packed");
+    return module + (w_mlx || w_dense ? ".weight" : w_gptq() ? ".qweight" : ".weight_packed");
   }
   std::string scale_name(const std::string &module) const { return module + (w_mlx || w_gptq() ? ".scales" : ".weight_scale"); }
 

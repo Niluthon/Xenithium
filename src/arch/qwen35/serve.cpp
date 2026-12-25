@@ -222,8 +222,12 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   // onednn = the wide ones (gate|up, GDN qkvz, attn qkv: n >= kOneDnnWideMinN); onednn-all = every W4A8 prefill GEMM
   // (also down, GDN out and attn o: oneDNN's rounding on them, a numerics change)
   constexpr int kOneDnnWideMinN = 6144, kOneDnnAllMinN = 1;
-  const int onednn_min_n = o.prefill_w4 != "a8" ? 0 : o.prefill_gemm == "onednn" ? kOneDnnWideMinN : o.prefill_gemm == "onednn-all" ? kOneDnnAllMinN : 0;
+  // (a dense int8 trunk runs none of the W4A8 GEMMs: Config::w_dense)
+  const int onednn_min_n = o.prefill_w4 != "a8" || c.w_dense ? 0 : o.prefill_gemm == "onednn" ? kOneDnnWideMinN : o.prefill_gemm == "onednn-all" ? kOneDnnAllMinN : 0;
   kernels::w4a16_pf_set_onednn(onednn_min_n);
+  // a dense int8 trunk (Muse Glimmer's BF16 source): the same two settings route its W8A16 prompt GEMMs to oneDNN, every
+  // trunk matrix alike (its bits differ from the engine body's by the fp32 sums' order only)
+  mo.dense_trunk_onednn = o.prefill_gemm == "onednn" || o.prefill_gemm == "onednn-all" ? o.prefill_gemm_rows : 0;
   // the route's row threshold (default 1,024; lower = more calls on oneDNN's rounding, a numerics change, meant for the
   // layouts kept by KV lending: --kv-lend)
   // resume_align: every prefill call on one route
@@ -595,9 +599,12 @@ class Backend final : public serve::Backend {
       drafter = "MTP drafter (depth " + std::to_string(o_.mtp_depth) + ", draft vocabulary " +
                  std::to_string(m.drafter()->draft_vocab()) + ")";
     const char *what = arch_ == "llama" ? "llama (dense, qwen35 runtime)" : arch_ == "flint" ? "flint (MoE, qwen35 runtime, step graphs)" : "qwen35";
-    std::fprintf(stderr, "server: %s model loaded in %.1f s (%s); %d slots x %lld tokens, KV %s, prefill chunk %d (attention %s, W4 %s), lm_head %s, W4 split %d items; %s\n",
+    // a dense int8 trunk (a BF16 source): its prompt GEMMs keep bf16 activations, on the library or the engine's kernels
+    const bool dense = m.config().w_dense;
+    const std::string w_desc = dense ? std::string("int8 trunk from bf16, W8A16 ") + (m.options().dense_trunk_onednn > 0 ? "oneDNN" : "esimd") : "W4 " + o_.prefill_w4;
+    std::fprintf(stderr, "server: %s model loaded in %.1f s (%s); %d slots x %lld tokens, KV %s, prefill chunk %d (attention %s, %s), lm_head %s, W4 split %d items; %s\n",
                  what, m.load_seconds(), tp_desc.c_str(), m.slots(), static_cast<long long>(m.capacity()), o_.kv.c_str(), m.prefill_chunk(), o_.prefill_attn.c_str(),
-                 o_.prefill_w4.c_str(), head_desc.c_str(), o_.w4_items, drafter.c_str());
+                 w_desc.c_str(), head_desc.c_str(), o_.w4_items, drafter.c_str());
     if (const LoraSet *lora = m.lora())
       std::fprintf(stderr, "server: LoRA adapter %s (base %s): rank %d, scale %g, %zu matrices, %.2f GiB per card; every request runs it\n", lora->name().c_str(),
                    lora->base_model().empty() ? "not named" : lora->base_model().c_str(), lora->plan().rank, static_cast<double>(lora->plan().scale),

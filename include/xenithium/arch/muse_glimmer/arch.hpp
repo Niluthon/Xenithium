@@ -33,8 +33,9 @@ struct Config {
   int vision_out_hidden = 0, projector_hidden = 0;
   int image_token = -1, video_token = -1;
 
-  // Checkpoint format. Phase 1 accepts both the BF16 source (quantized = false) and a plain GPTQ
-  // int4 g128 symmetric export; validate() refuses a checkpoint that is still unquantized.
+  // Checkpoint format: a plain GPTQ int4 g128 symmetric export (quantized = true), or the BF16 source
+  // (quantized = false: no quantization_config), whose trunk Linears the load quantises to int8 per output row
+  // (runtime.w_dense: the dense GEMMs serve them).
   bool quantized = false;
   int w_bits = 0, w_group = 0;
   bool w_sym = false;
