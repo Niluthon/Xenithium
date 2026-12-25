@@ -34,6 +34,7 @@ ModelVram card_vram(const Config &cfg, const ModelOptions &opt, const GdnSet &gd
                        kernels::w4a16_pf_aff_scratch_bytes(opt.prefill_chunk, prefill_aff_max_k(cfg, opt.mlp_columns));
   if (opt.prefill_w4_a8) v.scratch_bytes += kernels::w4a16_pf_a8_scratch_bytes(opt.prefill_chunk, prefill_a8_max_k(cfg));
   if (!eight_rows && !cfg.w_dense) v.scratch_bytes += kernels::w4a8_rows_scratch_bytes(decode_a8_max_k(cfg, opt.mlp_columns));  // (Model::a8_rows_init)
+  v.scratch_bytes += dense_trunk_onednn_bytes(cfg, opt);  // (Model: the dense trunk's oneDNN repack slots)
   return v;
 }
 

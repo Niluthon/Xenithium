@@ -56,6 +56,9 @@ void onednn_dense_forget(sycl::queue &q, const int8_t *w_packed);
 // The repack slots per device (XEN_PF_DENSE_ONEDNN_SLOTS, default 4) and the VRAM they hold per device at the largest
 // matrix's codes (pf_dense's first-call check allocates its output copy transiently, outside any budget).
 int onednn_dense_slots();
+// The repack slots allocated now at matrix_bytes each (a caller that sizes a pool from the VRAM left wants them taken
+// first; onednn_dense_scratch_bytes(matrix_bytes) is what they hold).
+void onednn_dense_reserve(sycl::queue &q, size_t matrix_bytes);
 size_t onednn_dense_scratch_bytes(size_t max_matrix_bytes);
 // Differing 32-bit words between x and y over `parts` blocks of `rows` rows x row_bytes (row stride ld_bytes, part
 // stride part_bytes); waits for q. row_bytes % 4 == 0.

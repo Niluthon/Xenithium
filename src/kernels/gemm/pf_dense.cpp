@@ -1,5 +1,8 @@
 #include "xenithium/kernels/gemm/pf_dense.hpp"
 
+#include <vector>
+#include <memory>
+#include <atomic>
 #include <sycl/ext/intel/esimd.hpp>
 
 #include <array>
@@ -1494,6 +1497,7 @@ size_t g_dn_cap = 0;  // largest matrix (codes bytes) the route takes; 0 = any
 std::mutex g_dn_mu;
 std::map<std::array<long long, 8>, int> g_dn_state;  // 1 = oneDNN gives the engine's bits, -1 = it does not
 int g_dn_log = util::env_int_or("XEN_PF_DENSE_ONEDNN_LOG", 0);
+std::atomic<bool> g_dn_unchecked{false};  // pf_dense_set_onednn_unchecked: no first-call check, oneDNN whatever its sums' order
 
 bool dn_eligible(const Args &A, DenseKind kind, int epi) {
   if (g_dn_min_m <= 0 || kind != DenseKind::i8 || A.m < g_dn_min_m || A.aq) return false;
@@ -1517,6 +1521,7 @@ bool dn_route(sycl::queue &q, const Args &A, DenseKind kind, sycl::event &ev) {
     const auto it = g_dn_state.find(key);
     if (it != g_dn_state.end()) st = it->second;
   }
+  if (g_dn_unchecked.load(std::memory_order_relaxed)) st = 1;
   if (st < 0) return false;
   if (st > 0) {
     ev = onednn_i8_pf(q, A.m, A.n, k, w, wscale, A.a, A.lda, A.f32, A.b16, A.ld, ks);
@@ -1574,6 +1579,8 @@ void pf_dense_set_onednn(int min_m) {
   g_dn_min_m = min_m;
 }
 int pf_dense_onednn() { return g_dn_min_m; }
+void pf_dense_set_onednn_unchecked(bool on) { g_dn_unchecked.store(on); }
+bool pf_dense_onednn_unchecked() { return g_dn_unchecked.load(); }
 void pf_dense_set_onednn_cap(size_t max_codes_bytes) {
   std::lock_guard<std::mutex> lk(g_dn_mu);
   g_dn_cap = max_codes_bytes;
@@ -1677,5 +1684,6 @@ sycl::event pf_splitk_sum(sycl::queue &q, int m, int n, int ks, const float *par
     out[static_cast<size_t>(r) * ldo + c] = s;
   });
 }
+
 
 }  // namespace xenithium:kernels
