@@ -36,6 +36,57 @@ with `bits=4`, `group_size=128`, `sym=true`, `format="gptq"`, `pack_dtype="int32
 The verified bake is published as
 [`muni501/Muse-Glimmer-1.5-30B-GPTQ-Int4-G128`](https://huggingface.co/muni501/Muse-Glimmer-1.5-30B-GPTQ-Int4-G128).
 
+## Serving the BF16 source as int8
+
+The BF16 source (`meta-models/Muse-Glimmer-1.5-30B`, no `quantization_config`) loads as it is: no bake step. While the
+server loads, every trunk Linear (`q|k|v|gate`, `o`, `gate|up`, `down`) is made int8 with one scale per output row of
+each card's slice, the store the qwen38 trunk and the `lm_head` already use. The vision tower, projector, embeddings and
+`lm_head` are handled as for the int4 checkpoint. The GPTQ int4 checkpoint's paths are not touched: the config's
+`quantization_config` picks the route.
+
+Numerics are W8A16: int8 weights, bf16 activations, while generating (`dense_gemm`) and while reading the prompt
+(`pf_dense`). `XEN_PREFILL_GEMM=onednn` / `onednn-all` put the prompt's trunk GEMMs of `XEN_PREFILL_GEMM_ROWS` rows or
+more on oneDNN (the int8 codes widened to bf16 exactly, fp32 sums in the library's order); `esimd` keeps the engine's
+kernels. `XEN_PREFILL_W4`, `XEN_DECODE_W4` and `XEN_KV_LEND` are int4 settings and do nothing here.
+
+The preset `models/presets/muse-glimmer-30b-int8.env`:
+
+```bash
+XEN_MODEL_ENV=muse-glimmer-30b-int8 XEN_MODEL=/path/to/Muse-Glimmer-1.5-30B \
+XEN_DRAFTER_MODEL=/path/to/Muse-Glimmer-1.5-30B-assistant scripts/start-server.sh
+```
+
+The drafter is the same `DFlash2DraftModel` checkpoint as for the int4 trunk; `XEN_DRAFTER=0` serves without it.
+
+The int8 trunk is 12.4 GiB per card of two; this route was run on two cards only (one card is untested). The load
+took 23 to 26 s.
+
+`xenithium-bench --suite quick` (16 streams added to the sweep), 2 × Intel Arc Pro B70, TP2, 16 slots, vision on;
+189 requests per run, 0 failures in both:
+
+| Metric | No drafter | DFlash 2 drafter |
+|---|---:|---:|
+| Single-stream decode (benchmark mix) | 40.5 tok/s | 193 tok/s |
+| Agentic mix | 40.5 tok/s | 173 tok/s |
+| Throughput at 1 / 4 / 8 / 16 streams | 40 / 137 / 195 / 408 tok/s | 132 / 333 / 426 / 582 tok/s |
+| Prefill at 2K / 8K / 32K | 3,029 / 3,369 / 3,217 tok/s | 3,158 / 3,385 / 3,193 tok/s |
+| Decode at 32K context | 39.4 tok/s | 87.9 tok/s |
+| Accepted tokens per speculative step (single stream) | | 4.63 |
+
+A step reads the whole trunk once, 12.4 GiB per card in 24.8 ms, so one stream is bound by the cards' memory bandwidth
+at about 0.58 of the int4 checkpoint's 69 to 70 tok/s. The prompt GEMMs on the engine's own kernels (`esimd`) read
+2,785 / 2,831 / 2,745 tok/s at the same depths.
+
+| Memory | No drafter | DFlash 2 drafter |
+|---|---:|---:|
+| Trunk weights (int8), per card | 12.36 GiB | 12.36 GiB |
+| Vision tower and its rows, per card | 4.45 GiB | 4.45 GiB |
+| KV pool (auto, int8 KV), both cards | 3,696,704 tokens (12.77 GiB per card) | 3,161,984 tokens (11.06 GiB per card) |
+| VRAM in use after the load, per card | 31.0 of 31.25 GiB | 31.0 of 31.25 GiB |
+| Host memory peak (server, resident) | 6.8 GB | 6.8 GB |
+
+The auto KV pool takes the VRAM left down to the 0.25 GiB reserve, so the cards are full either way.
+
 ## Serving with the DFlash 2 drafter
 
 Muse has no MTP layer. Its block drafter is a separate `DFlash2DraftModel` checkpoint
