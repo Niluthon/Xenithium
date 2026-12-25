@@ -651,6 +651,18 @@ void w4a16_set_min_items(const sycl::device &d, int items) {
   rt::install_launch_profile(d, p);
 }
 
+namespace {
+// The W4A8 body's auto k split: the device's (w4a16_auto_ksplit), halved while the launch needs more threads than the
+// card has. An overflowing launch runs a second, nearly empty wave: Muse's down (416 tiles) in 4 parts is 1,664
+// threads on a B65's 1,280 slots, 0.146 ms against 0.124 ms in 2 parts.
+int a8_auto_ksplit(sycl::queue &q, int n, int k) {
+  int ks = w4a16_auto_ksplit(q, n, k);
+  const int64_t tiles = n / kW4Width, slots = rt::launch_profile(q.get_device()).thread_slots;
+  while (slots > 0 && ks > 1 && tiles * ks > slots) ks /= 2;
+  return ks;
+}
+}  // namespace
+
 sycl::event w4a16_gemm_rows(sycl::queue &q, int rows, const bf16 *a, const uint8_t *w_packed, const sycl::half *scales, float *c, int n, int k,
                             int ksplit) {
   if (rows < 1 || rows > kStepRows32) throw std::invalid_argument("w4a16_gemm_rows: rows 1..32");
@@ -658,7 +670,7 @@ sycl::event w4a16_gemm_rows(sycl::queue &q, int rows, const bf16 *a, const uint8
     int8_t *codes = nullptr;
     float *as = nullptr;
     w4a8_rows_scratch(q, k, &codes, &as);
-    if (ksplit <= 0) ksplit = w4a16_auto_ksplit(q, n, k);
+    if (ksplit <= 0) ksplit = a8_auto_ksplit(q, n, k);
     a8r::quant(q, rows, a, k, codes, as);
     return a8r::gemm(q, rows, reinterpret_cast<const uint8_t *>(codes), as, w_packed, scales, c, n, k, std::min(ksplit, k / kW4Group));
   }
