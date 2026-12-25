@@ -826,6 +826,11 @@ static bool gqa_weights_ok(const GqaShape &s, const GqaWeights &w) {
   return w.qkv.valid() && w.o.valid() && w.qkv.n >= s.qkv_n() && w.qkv.k == s.hidden && w.o.n == s.hidden && w.o.k == s.o_k();
 }
 
+sycl::event gqa_qkv_gemm_rows(sycl::queue &q, int m, const bf16 *x, int hidden, const GqaWeights &w, float *y) {
+  if (w.dense()) return pf_dense(q, m, w.qkv_d, x, hidden, PfOut{y, nullptr, w.qkv_d.n});
+  return w4a16_gemm_pf(q, m, x, hidden, w.qkv.w, w.qkv.scales, y, w.qkv.n, w.qkv.n, w.qkv.k);
+}
+
 GqaEvents gqa_kv_rows(sycl::queue &q, const GqaShape &s, int m, const bf16 *x, const GqaWeights &w, const GqaCache &c, const bf16 *rope,
                       const int32_t *pos4, int pos0, const GqaRowsScratch &sc) {
   if (m < 1 || pos0 < 0) throw std::invalid_argument("gqa_kv_rows: rows / position");
@@ -833,9 +838,7 @@ GqaEvents gqa_kv_rows(sycl::queue &q, const GqaShape &s, int m, const bf16 *x, c
   if (c.max_tokens % kPage || pos0 + m > c.max_tokens) throw std::invalid_argument("gqa_kv_rows: the rows run past the cache");
   if (qsa_kv_scaled(s.kv) && (!c.ks || !c.vs)) throw std::invalid_argument("gqa_kv_rows: int8 KV needs scale pools");
   GqaEvents e;
-  const int ldy = w.qkv_n();
-  if (w.dense()) e.qkv = pf_dense(q, m, w.qkv_d, x, s.hidden, PfOut{sc.y, nullptr, ldy});
-  else e.qkv = w4a16_gemm_pf(q, m, x, s.hidden, w.qkv.w, w.qkv.scales, sc.y, ldy, w.qkv.n, w.qkv.k);
+  e.qkv = gqa_qkv_gemm_rows(q, m, x, s.hidden, w, sc.y);
   if (w.lora && w.lora->qkv()) e.qkv = gqa_lora_qkv(q, m, x, w, sc.y);
   e.prep = prep_kv(q, s, m, w, c, rope, SegW{pos4, 0, 0}, GqaScratch{sc.y, sc.q, sc.part, sc.attn, sc.partial});
   if (c.kmin) gqa_bounds_range(q, s, c, pos0, m);
@@ -1298,17 +1301,17 @@ GqaEvents gqa_rows(sycl::queue &q, const GqaShape &s, int m, const bf16 *x, cons
   if (m < 1 || pos0 < 0) throw std::invalid_argument("gqa_rows: rows / position");
   if (s.q_heads % s.kv_heads || s.q_heads % s.cards || s.kv_heads % s.cards || s.hidden % 64)
     throw std::invalid_argument("gqa_rows: heads must split over the cards and kv heads, hidden % 64 == 0");
-  if (w.dense() || !gqa_weights_ok(s, w)) throw std::invalid_argument("gqa_rows: W4 weight shapes matching the shape");
+  if (!gqa_weights_ok(s, w)) throw std::invalid_argument("gqa_rows: weight shapes do not match the shape");
   if (c.max_tokens % kPage || pos0 + m > c.max_tokens) throw std::invalid_argument("gqa_rows: the rows run past the cache");
   if ((s.cards > 1) != (wire != nullptr)) throw std::invalid_argument("gqa_rows: a wire is needed exactly with two cards");
   if (qsa_kv_scaled(s.kv) && (!c.ks || !c.vs)) throw std::invalid_argument("gqa_rows: int8 KV needs scale pools");
   if (s.kv == QsaKv::i8v4 && (s.head_dim != kD || !s.gate)) throw std::invalid_argument("gqa_rows: int8-v4 KV (V rotated, vrot.hpp) is built for head_dim 256 with the gate");
   if (qsa_kv_v4(s.kv) && attn != kGqaAttnFa && attn != kGqaAttnBatch)  // the fa body and the decode-kernel batch path
     throw std::invalid_argument("gqa_rows: int8-v4 KV runs the fa body (attention 3) or the batch path (0)");
-  const int ldy = w.qkv.n, hq = s.hq(), ok = s.o_k();
+  const int ldy = w.qkv_n(), hq = s.hq(), ok = s.o_k();
   GqaEvents e;
   if (!sc.qkv_ready) {
-    e.qkv = w4a16_gemm_pf(q, m, x, s.hidden, w.qkv.w, w.qkv.scales, sc.y, ldy, w.qkv.n, w.qkv.k);
+    e.qkv = gqa_qkv_gemm_rows(q, m, x, s.hidden, w, sc.y);
     if (w.lora && w.lora->qkv()) e.qkv = gqa_lora_qkv(q, m, x, w, sc.y);  // before the norms / rope
   }
   const GqaScratch all{sc.y, sc.q, sc.part, sc.attn, sc.partial};
@@ -1358,6 +1361,8 @@ GqaEvents gqa_rows_o(sycl::queue &q, const GqaShape &s, int m, const GqaWeights 
   GqaEvents e;
   const bool o_lora = w.lora && w.lora->o.present();
   auto o_gemm = [&](int lo, int rows) {
+    if (w.dense())  // (a dense layer's o: the same row parts, on the dense many-row GEMM)
+      return pf_dense(q, rows, w.o_d, sc.attn + static_cast<size_t>(lo) * ok, ok, PfOut{sc.partial + static_cast<size_t>(lo) * s.hidden, nullptr, s.hidden});
     return w4a16_gemm_pf(q, rows, sc.attn + static_cast<size_t>(lo) * ok, ok, w.o.w, w.o.scales, sc.partial + static_cast<size_t>(lo) * s.hidden, s.hidden,
                          w.o.n, w.o.k);
   };

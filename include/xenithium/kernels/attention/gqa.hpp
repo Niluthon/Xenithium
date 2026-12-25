@@ -161,6 +161,8 @@ struct GqaWeights {
   bool dense() const { return qkv_d.valid(); }
   int qkv_n() const { return dense() ? qkv_d.n : qkv.n; }  // the projection's columns = its row stride in the scratch
   int qkv_k() const { return dense() ? qkv_d.k : qkv.k; }
+  int o_n() const { return dense() ? o_d.n : o.n; }
+  int o_k() const { return dense() ? o_d.k : o.k; }
 };
 
 struct GqaCache {
@@ -402,6 +404,10 @@ GqaEvents gqa_rows_o(sycl::queue &q, const GqaShape &s, int m, const GqaWeights 
 // of those rows (row stride w.qkv_n()): for a caller that ran the projection itself. Returns the last launch's event
 // (the default event when the layer has none).
 sycl::event gqa_lora_qkv(sycl::queue &q, int m, const gqa_bf16 *x, const GqaWeights &w, float *y);
+// The many-row q|k|v projection alone: y [m][w.qkv_n()] fp32 = x [m][hidden] . Wqkv^T (pf_dense for dense weights,
+// w4a16_gemm_pf for W4), without the layer's deltas (gqa_lora_qkv after it). gqa_rows' own, for a caller that runs the
+// projection itself in row parts (sc.qkv_ready).
+sycl::event gqa_qkv_gemm_rows(sycl::queue &q, int m, const gqa_bf16 *x, int hidden, const GqaWeights &w, float *y);
 // Only the K / V of m consecutive rows (the MTP drafter's prefill pass): the q|k|v projection over the rows
 // (pf_dense for dense weights, w4a16_gemm_pf for W4) and prep (norms, rope, the cache writes of every row; q to sc.q);
 // no attention. Slot 0, positions pos0 + r (pos4: gqa_rows' words). Returns the qkv and prep events.

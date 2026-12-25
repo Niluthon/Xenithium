@@ -163,9 +163,25 @@ ModelOptions arch_options(ModelOptions o, bool llama, bool flint, bool muse) {
 
 ModelOptions arch_options(ModelOptions o, bool llama, bool flint) { return arch_options(o, llama, flint, false); }
 
+// A dense trunk (Config::w_dense: the BF16 source's Linears as int8-per-row matrices): the many-row GEMMs are pf_dense
+// on the bf16 activations, so nothing of the W4A8 prefill applies (its quantised norms, codes-only inputs and owner's-rows
+// norms all hang on prefill_w4_a8), and gate | up runs unfused (its fp32 rows are allocated at the load).
+ModelOptions dense_trunk_options(ModelOptions o, const Config &cfg) {
+  o.dense_trunk = cfg.w_dense;
+  if (cfg.w_dense) {
+    o.prefill_w4_a8 = false;
+    o.prefill_w4_dequant = false;
+    o.prefill_a8_keep.clear();
+    o.kv_lend = false;  // (lends the pool's pages to the W4A8 oneDNN layouts)
+  }
+  return o;
+}
+
+ModelOptions arch_options(ModelOptions o, const Config &cfg) { return dense_trunk_options(arch_options(o, cfg.llama(), cfg.flint, cfg.muse), cfg); }
+
 void Model::apply_arch_options(bool llama, bool flint) {
-  opt_ = arch_options(opt_, llama, flint, cfg_.muse);
-  if (llama || flint) k::w4a16_pf_set_a8(false);  // (process-wide)
+  opt_ = arch_options(opt_, cfg_);
+  if (llama || flint || cfg_.w_dense) k::w4a16_pf_set_a8(false);  // (process-wide)
 }
 
 // The W4A8 body that auto picks: on one card (no two-card sums, so no sends hide the consumer GEMMs) the direct body;
@@ -282,7 +298,7 @@ std::optional<MlpRowsSetup> mlp_rows_setup(const ModelOptions &opt, int cards) {
   if (opt.prefill_slices) return std::nullopt;
   // h in the cards' stage arenas, the reduce on the mixers' wire (TP2); an adapter's gate / up deltas take the unfused
   // gate | up at every prompt call, so its fp32 rows are allocated at the load
-  return MlpRowsSetup{.lent_h = true, .lent_wire = cards > 1, .gate_up = !opt.lora_dir.empty()};
+  return MlpRowsSetup{.lent_h = true, .lent_wire = cards > 1, .gate_up = !opt.lora_dir.empty() || opt.dense_trunk};
 }
 
 int prefill_a8_max_k(const Config &cfg) { return std::max(cfg.hidden, cfg.inter); }
@@ -534,6 +550,10 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
     throw std::invalid_argument("qwen35 model: slots 1.." + std::to_string(std::min(step_rows_, k::kSegs16)) + " (arch " + std::string(arch->id()) + ")");
   if (opt.prefill_short < 0 || opt.prefill_short > k::kStepRows32) throw std::invalid_argument("qwen35 model: prefill_short 0..32 rows");
   rows_cap_ = dims.rows_cap;  // the step buffers' rows
+  // the dense decode GEMM runs a step at its row shape (4 / 8 / 16 / 32 rows of x and y): the step buffers hold whole shapes
+  if (cfg_.w_dense && k::row_shape(rows_cap_) != rows_cap_)
+    throw std::invalid_argument("qwen35 model: a dense int8 trunk runs step buffers of 16 or 32 rows, not " + std::to_string(rows_cap_) +
+                                " (prefill_short 0..16 or 32)");
   const size_t NS = static_cast<size_t>(opt.slots);
   std::vector<trained_qsa::Layer> qsa_bank;
   std::string qsa_layers;
@@ -1435,7 +1455,7 @@ size_t sliding_ring_bytes(const AttnSet &attn, int ring_rows, int slots, int car
 
 size_t sliding_ring_bytes(const Config &cfg, const ModelOptions &opt, int cards) {
   const bool eight_rows = cfg.llama() || cfg.flint;
-  const ModelOptions run = arch_options(opt, cfg.llama(), cfg.flint, cfg.muse);
+  const ModelOptions run = arch_options(opt, cfg);
   const ModelDims dims = model_dims(cfg, run, cards, eight_rows);
   const AttnSet attn = AttnSet::layout(cfg, cards, run.kv);
   size_t most = 0;
@@ -2863,7 +2883,7 @@ void Model::set_prefill_options(const ModelOptions &o) {
   opt_.prefill_select = o.prefill_select;
   opt_.prefill_w4_dequant = o.prefill_w4_dequant;
   k::w4a16_pf_set_dequant(o.prefill_w4_dequant);
-  if (o.prefill_w4_a8)  // the scratch is reserved at load when W4A8 was on then
+  if (o.prefill_w4_a8 && !cfg_.w_dense)  // the scratch is reserved at load when W4A8 was on then
     for (size_t c = 0; c < cards_.size(); ++c) k::w4a16_pf_a8_reserve(fab_.compute(c), opt_.prefill_chunk, prefill_a8_max_k(cfg_));
   apply_a8_keep(o.prefill_a8_keep);  // (throws before anything else changes)
   opt_.prefill_w4_a8 = o.prefill_w4_a8;
@@ -3536,9 +3556,8 @@ bool Model::pf_step(int layers) {
       if (pre_in && full) {
         const k::GqaWeights &w = attn_.w[c][l];
         proj = [&](int lo, int hi) {
-          k::w4a16_gemm_pf(q, hi - lo, cd.pf_xn + static_cast<size_t>(lo) * H, H, w.qkv.w, w.qkv.scales, cd.pf_gqa.y + static_cast<size_t>(lo) * w.qkv.n, w.qkv.n,
-                           w.qkv.n, w.qkv.k);
-          k::gqa_lora_qkv(q, hi - lo, cd.pf_xn + static_cast<size_t>(lo) * H, w, cd.pf_gqa.y + static_cast<size_t>(lo) * w.qkv.n);
+          k::gqa_qkv_gemm_rows(q, hi - lo, cd.pf_xn + static_cast<size_t>(lo) * H, H, w, cd.pf_gqa.y + static_cast<size_t>(lo) * w.qkv_n());
+          k::gqa_lora_qkv(q, hi - lo, cd.pf_xn + static_cast<size_t>(lo) * H, w, cd.pf_gqa.y + static_cast<size_t>(lo) * w.qkv_n());
         };
       } else if (pre_in) {
         const k::GdnWeights &w = gdn_.w[c][l];
@@ -3589,13 +3608,13 @@ bool Model::pf_step(int layers) {
         if (multi) {  // q|k|v and o over all rows, the K / V writes and the attention per segment
           auto &q = fab_.compute(c);
           const k::GqaWeights &w = attn_.w[c][l];
-          k::w4a16_gemm_pf(q, m, cd.pf_xn, H, w.qkv.w, w.qkv.scales, cd.pf_gqa.y, w.qkv.n, w.qkv.n, w.qkv.k);
+          k::gqa_qkv_gemm_rows(q, m, cd.pf_xn, H, w, cd.pf_gqa.y);
           k::gqa_lora_qkv(q, m, cd.pf_xn, w, cd.pf_gqa.y);
           for (const auto &sg : pf_.segs) {
             const size_t r0 = static_cast<size_t>(sg.row0);
             k::GqaRowsScratch ss = cd.pf_gqa;
             ss.qkv_ready = true, ss.o_later = true;
-            ss.y += r0 * static_cast<size_t>(w.qkv.n);
+            ss.y += r0 * static_cast<size_t>(w.qkv_n());
             ss.attn += r0 * static_cast<size_t>(ash.o_k());
             k::GqaShape as = ash;
             as.rope_rows = sg.rope ? cd.pf_rope + r0 * static_cast<size_t>(ash.rot) : nullptr;  // (a zero delta: the rope by position)
@@ -3640,7 +3659,7 @@ bool Model::pf_step(int layers) {
           if (lh == 1) {
             const int ci = static_cast<int>(c);
             const k::GqaShape ash = attn_.shape_of(ci, l);
-            const size_t qn = static_cast<size_t>(attn_.w[c][l].qkv.n), ok = static_cast<size_t>(ash.o_k()), M = static_cast<size_t>(m);
+            const size_t qn = static_cast<size_t>(attn_.w[c][l].qkv_n()), ok = static_cast<size_t>(ash.o_k()), M = static_cast<size_t>(m);
             lh_hash(ci, l, "attn.qkv", 1, cd.pf_gqa.y, M * qn * 4, qn * 4);
             lh_hash(ci, l, "attn.q", 0, cd.pf_gqa.q, M * ok * 2, ok * 2);
             lh_hash(ci, l, "attn.o", 0, cd.pf_gqa.attn, M * ok * 2, ok * 2);
