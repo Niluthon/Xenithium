@@ -10,6 +10,10 @@
 // for the existing schema typing and indexed tool deltas.
 #include "chat_internal.hpp"
 
+#include <algorithm>
+#include <string>
+#include <vector>
+
 namespace xenithium::text::chat::detail {
 
 namespace {
@@ -35,11 +39,47 @@ std::string name_attr(std::string_view tag) {
   return std::string(tag.substr(i, end - i));
 }
 
+// The request's callable names: each function tool's name, and `ns.fn` for a function of a namespace tool (the
+// template renders those namespaced).
+std::vector<std::string> tool_names(const Value *schemas) {
+  std::vector<std::string> names;
+  if (!schemas || !schemas->is_array()) return names;
+  const auto fn_name = [](const Value &t) -> const std::string * {
+    const Value *fn = t.get_object("function");
+    return fn ? fn->get_string("name") : t.get_string("name");
+  };
+  for (const auto &t : schemas->arr) {
+    const std::string *type = t.get_string("type");
+    if (type && *type == "namespace") {
+      const std::string *ns = t.get_string("name");
+      const Value *members = t.get_array("tools");
+      if (ns && members)
+        for (const auto &m : members->arr)
+          if (const std::string *n = fn_name(m); n && !n->empty()) names.push_back(*ns + "." + *n);
+      continue;
+    }
+    if (const std::string *n = fn_name(t); n && !n->empty()) names.push_back(*n);
+  }
+  return names;
+}
+
+// The template's call examples are all namespaced (`tool.function`), so for a plain function tool Muse sometimes
+// invents a namespace: `bash.bash`, `functions.bash`. A name the request does not offer whose part after the last
+// '.' is a plain tool it does offer is that tool. Offered names (namespaced ones too) are kept as they are.
+std::string resolve_name(std::string name, const std::vector<std::string> &names) {
+  if (names.empty() || std::find(names.begin(), names.end(), name) != names.end()) return name;
+  const size_t dot = name.rfind('.');
+  if (dot == npos || dot + 1 >= name.size()) return name;
+  std::string tail = name.substr(dot + 1);
+  if (tail.find('.') == npos && std::find(names.begin(), names.end(), tail) != names.end()) return tail;
+  return name;
+}
+
 // One `<atem:invoke ...>...</atem:invoke>` block -> qwen3_xml for the inner parser.
-std::string to_qwen_xml(std::string_view block) {
+std::string to_qwen_xml(std::string_view block, const std::vector<std::string> &names) {
   const size_t open_end = block.find('>');
   if (open_end == npos) return {};
-  const std::string name = name_attr(block.substr(0, open_end + 1));
+  const std::string name = resolve_name(name_attr(block.substr(0, open_end + 1)), names);
   if (name.empty()) return {};
 
   std::string out = "<tool_call><function=";
@@ -73,7 +113,7 @@ constexpr Literal kMuseMarkers[] = {
 class MuseParser final : public text::OutputParser {
  public:
   MuseParser(bool thinking, bool tools, const Value *schemas)
-      : thinking_(thinking), tools_(tools), inner_(make_qwen3_parser(thinking, tools, schemas)) {}
+      : thinking_(thinking), tools_(tools), names_(tool_names(schemas)), inner_(make_qwen3_parser(thinking, tools, schemas)) {}
 
   void feed(std::string_view text, std::vector<text::Delta> &out) override {
     lexer_.feed(text, [&](Lit k, std::string_view t) { consume(k, t, out); });
@@ -176,7 +216,7 @@ class MuseParser final : public text::OutputParser {
         const size_t close = buf_.find(kInvokeClose);
         if (close == npos) return;  // an unfinished block waits for the next chunk
         std::string block = buf_.substr(0, close + kInvokeClose.size());
-        std::string xml = to_qwen_xml(block);
+        std::string xml = to_qwen_xml(block, names_);
         if (xml.empty()) plain(block, out);
         else inner_->feed(xml, out);
         buf_.erase(0, close + kInvokeClose.size());
@@ -196,6 +236,7 @@ class MuseParser final : public text::OutputParser {
   Channel channel_ = Channel::initial;
   bool thinking_, tools_, first_ = true, seen_self_ = false, seen_visible_ = false;
   std::string header_;
+  std::vector<std::string> names_;  // the request's tool names (resolve_name)
   std::unique_ptr<text::OutputParser> inner_;
   std::string buf_;
 };
