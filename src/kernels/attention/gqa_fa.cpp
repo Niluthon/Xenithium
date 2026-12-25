@@ -689,47 +689,68 @@ sycl::event fa_flint(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c
               : attn_fa<QsaKv::bf16, 8, QB, false, 0, 128, true>(q, s, m, c, pos_word, y, ldy, qb, attn, sinks);
 }
 
-// S [2][16 rows][16] -> each row's maximum (MAX) or sum
-template <bool MAX>
-inline esimd::simd<float, 16> fold_rows(esimd::simd<float, 512> s) SYCL_ESIMD_FUNCTION {
+// S [2][R rows][16] -> each row's maximum (MAX) or sum
+template <bool MAX, int R>
+inline esimd::simd<float, R> fold_rows(esimd::simd<float, 2 * R * 16> s) SYCL_ESIMD_FUNCTION {
   auto op = [](auto a, auto b) SYCL_ESIMD_FUNCTION {
     if constexpr (MAX) return decltype(a)(esimd::max(a, b));
     else return decltype(a)(a + b);
   };
-  esimd::simd<float, 256> a = op(esimd::simd<float, 256>(s.template select<256, 1>(0).read()), esimd::simd<float, 256>(s.template select<256, 1>(256).read()));
-  auto a2 = a.template bit_cast_view<float, 16, 16>();
-  esimd::simd<float, 128> b = op(esimd::simd<float, 128>(a2.template select<16, 1, 8, 1>(0, 0)), esimd::simd<float, 128>(a2.template select<16, 1, 8, 1>(0, 8)));
-  auto b2 = b.template bit_cast_view<float, 16, 8>();
-  esimd::simd<float, 64> c = op(esimd::simd<float, 64>(b2.template select<16, 1, 4, 1>(0, 0)), esimd::simd<float, 64>(b2.template select<16, 1, 4, 1>(0, 4)));
-  auto c2 = c.template bit_cast_view<float, 16, 4>();
-  esimd::simd<float, 32> d = op(esimd::simd<float, 32>(c2.template select<16, 1, 2, 1>(0, 0)), esimd::simd<float, 32>(c2.template select<16, 1, 2, 1>(0, 2)));
-  return op(esimd::simd<float, 16>(d.template select<16, 2>(0).read()), esimd::simd<float, 16>(d.template select<16, 2>(1).read()));
+  esimd::simd<float, R * 16> a = op(esimd::simd<float, R * 16>(s.template select<R * 16, 1>(0).read()), esimd::simd<float, R * 16>(s.template select<R * 16, 1>(R * 16).read()));
+  auto a2 = a.template bit_cast_view<float, R, 16>();
+  esimd::simd<float, R * 8> b = op(esimd::simd<float, R * 8>(a2.template select<R, 1, 8, 1>(0, 0)), esimd::simd<float, R * 8>(a2.template select<R, 1, 8, 1>(0, 8)));
+  auto b2 = b.template bit_cast_view<float, R, 8>();
+  esimd::simd<float, R * 4> c = op(esimd::simd<float, R * 4>(b2.template select<R, 1, 4, 1>(0, 0)), esimd::simd<float, R * 4>(b2.template select<R, 1, 4, 1>(0, 4)));
+  auto c2 = c.template bit_cast_view<float, R, 4>();
+  esimd::simd<float, R * 2> d = op(esimd::simd<float, R * 2>(c2.template select<R, 1, 2, 1>(0, 0)), esimd::simd<float, R * 2>(c2.template select<R, 1, 2, 1>(0, 2)));
+  return op(esimd::simd<float, R>(d.template select<R, 2>(0).read()), esimd::simd<float, R>(d.template select<R, 2>(1).read()));
 }
-template <bool WIN>
+template <bool WIN, int R, bool DEC>
 class GqaAttnFaMuseWideK;
+constexpr int kMuseDecSplits = 20;  // a decode step's context splits per kv head: two 16-item groups on each of 20 Xe cores
+constexpr int kMusePart = 128 + 16;  // a partial: o [128] | max, sum
+// a decode step of the wide kernel (DEC): one segment of m <= R rows, a chain or a draft tree (rec: its record)
+struct MuseDec {
+  const int32_t *rec = nullptr;  // null: a bare position word
+  int slot_pages = 0;
+  bool tree = false;
+  float *part = nullptr;  // [split][hkv][q head][m rows][kMusePart]
+};
 // arch muse_glimmer's global layers and (WIN) its sliding-window layers, on a KV ring or not, on the int8 KV, int8 q.k, P hi only: attn_fa<i8, 16, .., QK 1>'s
 // arithmetic with 16 rows per item instead of 8, and the softmax of all 16 rows done as whole matrices: attn_fa folds each
 // row's maximum and sum in a chain of scalars, which took more than half of the time at long contexts. The registers hold S
 // for 32 tokens, so the online softmax merges per half tile (another order of merges and sums: fp32 rounding, not
 // bit-identical to attn_fa).
 // Work-group = 32 rows x one kv head: 32 items (16-row group, q head), 256 GRF.
-template <bool WIN>
+// DEC: a decode step's rows; work-group = (context split, kv head), 16 items (q heads); partials for muse_dec_merge.
+template <bool WIN, int R = 16, bool DEC = false>
 sycl::event attn_fa_muse_wide(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *pos_word, const float *y, int ldy, const bf16 *qb,
-                              bf16 *attn) {
-  constexpr int kD = 128, G = 16, QB = 32, R = 16, NI = 32, kDc = 8, kC8 = 4, kHalf = 32;
+                              bf16 *attn, const MuseDec &dec = {}) {
+  constexpr int kD = 128, G = 16, QB = 32, NI = DEC ? 16 : 32, kDc = 8, kC8 = 4, kHalf = 32;
   constexpr int kVOff8 = kC8 * kSubs * kOp8, kSlm8 = kVOff8 + kSubs * kDc * kOpBytes;  // K s8 [call][sub], V bf16 [sub][dc]
   constexpr int kUnits = kSubs * 2;  // 16 tokens x 64 dims
   constexpr float kmul = 0.08838834764831845f;  // 1 / sqrt(128)
-  const int hq = s.hq(), hkv = s.hkv(), blocks = (m + QB - 1) / QB;
+  const int hq = s.hq(), hkv = s.hkv(), blocks = DEC ? kMuseDecSplits : (m + QB - 1) / QB;
   const uint8_t *kp = c.k, *vp = c.v;
   const float *ksp = c.ks, *vsp = c.vs;
-  const int32_t *pages = c.pages;
+  const int32_t *pages0 = c.pages, *rec = dec.rec;
+  const int slot_pages = dec.slot_pages;
+  const bool tree = dec.tree;
+  float *part = dec.part;
   const int gate_base = s.gate_off(), win = s.window, ring = c.ring_pages;
-  return q.parallel_for<GqaAttnFaMuseWideK<WIN>>(sycl::nd_range<1>(static_cast<size_t>(blocks) * hkv * NI, NI), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+  return q.parallel_for<GqaAttnFaMuseWideK<WIN, R, DEC>>(sycl::nd_range<1>(static_cast<size_t>(blocks) * hkv * NI, NI), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     esimd::slm_init<kSlm8>();
     const int g = static_cast<int>(it.get_group(0)), i = static_cast<int>(it.get_local_id(0));
-    const int blk = g / hkv, kvh = g % hkv, r0 = blk * QB, rg = i / G, h = i % G;
+    const int blk = g / hkv, kvh = g % hkv, r0 = DEC ? 0 : blk * QB, rg = i / G, h = i % G;
     const int nrows = m - r0 < QB ? m - r0 : QB, p0 = pos_word[0] + r0, ntok = p0 + nrows, ntiles = (ntok + kTile - 1) / kTile;
+    const int32_t *pages = pages0;
+    uint64_t tw = 0;
+    if constexpr (DEC)
+      if (rec) {
+        pages += static_cast<size_t>(rec[kSegSlot]) * slot_pages;
+        if (tree) tw = rec_word(rec, kSegTree, kSegTreeHi);
+      }
+    esimd::simd<uint32_t, R> anc(0u);  // DEC: the step rows each row attends to (itself and those before it on its path)
     esimd::simd<int8_t, kC8 * R * 32> qa8;  // [call][row][32 dims]
     esimd::simd<float, R> sq;
     esimd::simd<int32_t, R> rpos;
@@ -737,6 +758,16 @@ sycl::event attn_fa_muse_wide(sycl::queue &q, const GqaShape &s, int m, const Gq
     for (int r = 0; r < R; ++r) {
       const int j = rg * R + r, jj = j < nrows ? j : 0;
       rpos[r] = p0 + jj;
+      if constexpr (DEC) {
+        anc[r] = (2u << jj) - 1u;
+        if (tw & kTreeFlag) {
+          int dd = 0;
+          const uint64_t path = tree_anc_word(tw, jj, &dd);
+          uint32_t am = 0;
+          for (int e = 0; e <= dd; ++e) am |= 1u << static_cast<uint32_t>((path >> (4 * e)) & 15u);
+          anc[r] = am, rpos[r] = p0 + dd;
+        }
+      }
       const esimd::simd<float, kD> f = esimd::block_load<bf16, kD>(qb + (static_cast<size_t>(r0 + jj) * hq + kvh * G + h) * kD);
       const float amax = esimd::hmax<float>(esimd::abs(f));
       float sv = 0.f, inv = 0.f;
@@ -749,15 +780,17 @@ sycl::event attn_fa_muse_wide(sycl::queue &q, const GqaShape &s, int m, const Gq
       sq[r] = sv * kmul;
     }
     esimd::simd<float, kDc * R * 16> oa(0.f);  // [dc][row][16 dims]
-    const int rlow = esimd::hmin<int32_t>(rpos), rhigh = esimd::hmax<int32_t>(rpos);
+    const int rlow = DEC ? p0 : esimd::hmin<int32_t>(rpos), rhigh = esimd::hmax<int32_t>(rpos);
     const int tlo = WIN && p0 + 1 > win ? (p0 + 1 - win) / kTile : 0;  // the first tile any row of the block attends to
+    int wb = tlo, we = ntiles;
+    if constexpr (DEC) wb = tlo + (ntiles - tlo) * blk / kMuseDecSplits, we = tlo + (ntiles - tlo) * (blk + 1) / kMuseDecSplits;
     auto page_of = [&](int t) SYCL_ESIMD_FUNCTION { return WIN && ring > 0 ? pages[t % ring] : pages[t]; };
     esimd::simd<float, R> m_run(-INFINITY), l_run(0.f);
     esimd::simd<int32_t, kHalf> ti(0, 1);
     const esimd::simd<int32_t, kOp> rowi = esimd::simd<int32_t, kOp>(0, 1) >> 4;
     constexpr auto pfp = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::cached>, esimd::cache_hint_L2<esimd::cache_hint::cached>};
 #pragma unroll 1
-    for (int w = tlo; w < ntiles; ++w) {
+    for (int w = wb; w < we; ++w) {
       const int t0 = w * kTile, nt = ntok - t0 < kTile ? ntok - t0 : kTile;
       const size_t slot = (static_cast<size_t>(page_of(w)) * hkv + kvh) * kPage;
       esimd::barrier();  // the previous tile's readers are done
@@ -787,7 +820,7 @@ sycl::event attn_fa_muse_wide(sycl::queue &q, const GqaShape &s, int m, const Gq
         }
       }
       esimd::barrier();  // the tile is staged
-      if (w + 1 < ntiles && i < 2 * kUnits) {
+      if (w + 1 < we && i < 2 * kUnits) {
         const size_t nslot = (static_cast<size_t>(page_of(w + 1)) * hkv + kvh) * kPage;
         const bool isv = i >= kUnits;
         const int uu = isv ? i - kUnits : i;
@@ -806,7 +839,7 @@ sycl::event attn_fa_muse_wide(sycl::queue &q, const GqaShape &s, int m, const Gq
           for (int c8 = 0; c8 < kC8; ++c8) {
             const esimd::simd<int8_t, kOp8> b = esimd::slm_block_load<int8_t, kOp8>(static_cast<uint32_t>((c8 * kSubs + hf * 2 + sb) * kOp8));
 #pragma unroll
-            for (int e = 0; e < 2; ++e) {
+            for (int e = 0; e < R / 8; ++e) {
               const esimd::simd<int32_t, 128> cur = cc.template select<128, 1>(e * 128);
               cc.template select<128, 1>(e * 128) =
                   xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::s8, 128, kOp8, 256>(
@@ -835,10 +868,21 @@ sycl::event attn_fa_muse_wide(sycl::queue &q, const GqaShape &s, int m, const Gq
 #pragma unroll
               for (int r = 0; r < R; ++r) past.template select<16, 1>((sb * R + r) * 16) = ti.template select<16, 1>(sb * 16).read() + (t0 + hf * kHalf) - static_cast<int>(rpos[r]);
             dead = past > 0;
+            if constexpr (DEC) {  // the step's own rows by the path, not by position
+              esimd::simd<int32_t, kHalf> off = ti + (t0 + hf * kHalf - p0);
+              esimd::simd<uint32_t, kHalf> sh = esimd::max(esimd::min(off, 31), 0);
+#pragma unroll
+              for (int sb = 0; sb < 2; ++sb) {
+                const esimd::simd<int32_t, 16> of = off.template select<16, 1>(sb * 16).read();
+                const esimd::simd<uint32_t, 16> s16 = sh.template select<16, 1>(sb * 16).read();
+#pragma unroll
+                for (int r = 0; r < R; ++r) dead.template select<16, 1>((sb * R + r) * 16) = (of >= 0) & (((esimd::simd<uint32_t, 16>(static_cast<uint32_t>(anc[r])) >> s16) & 1u) == 0u);
+              }
+            }
             if constexpr (WIN) dead |= past <= -win;  // before the row's window
             S.merge(esimd::simd<float, 2 * R * 16>(-INFINITY), dead);
           }
-          const esimd::simd<float, R> mt = fold_rows<true>(S), mo = m_run, mx = esimd::max(mo, mt);
+          const esimd::simd<float, R> mt = fold_rows<true, R>(S), mo = m_run, mx = esimd::max(mo, mt);
           esimd::simd<float, R> mn = mx;
           mn.merge(esimd::simd<float, R>(0.f), mx == -INFINITY);
           alv = esimd::exp(esimd::simd<float, R>(mo - mn));
@@ -850,7 +894,7 @@ sycl::event attn_fa_muse_wide(sycl::queue &q, const GqaShape &s, int m, const Gq
               S.template select<16, 1>((sb * R + r) * 16) = esimd::exp(d);
             }
           if constexpr (!kWhole) S.merge(esimd::simd<float, 2 * R * 16>(0.f), dead);
-          l_run = l_run * alv + fold_rows<false>(S);
+          l_run = l_run * alv + fold_rows<false, R>(S);
           m_run = mx;
 #pragma unroll
           for (int sb = 0; sb < 2; ++sb) {
@@ -876,7 +920,7 @@ sycl::event attn_fa_muse_wide(sycl::queue &q, const GqaShape &s, int m, const Gq
           for (int dc = 0; dc < kDc; ++dc) {
             const esimd::simd<bf16, kOp> b = esimd::slm_block_load<bf16, kOp>(static_cast<uint32_t>(kVOff8 + ((hf * 2 + sb) * kDc + dc) * kOpBytes));
 #pragma unroll
-            for (int e = 0; e < 2; ++e) {
+            for (int e = 0; e < R / 8; ++e) {
               const esimd::simd<float, 128> cur = oa.template select<128, 1>((dc * R + e * 8) * 16);
               oa.template select<128, 1>((dc * R + e * 8) * 16) =
                   xmx::dpas<8, 8, float, float, bf16, bf16>(cur, b, esimd::simd<bf16, 128>(ph.template select<128, 1>(e * 128)));
@@ -884,6 +928,21 @@ sycl::event attn_fa_muse_wide(sycl::queue &q, const GqaShape &s, int m, const Gq
           }
         }
       }
+    }
+    if constexpr (DEC) {
+#pragma unroll 1
+      for (int r = 0; r < R; ++r) {
+        if (r >= nrows) continue;
+        float *op = part + (static_cast<size_t>((blk * hkv + kvh) * G + h) * m + r) * kMusePart;
+        esimd::simd<float, kD> o;
+#pragma unroll
+        for (int dc = 0; dc < kDc; ++dc) o.template select<16, 1>(dc * 16) = oa.template select<16, 1>((dc * R + r) * 16);
+        esimd::simd<float, 4> ml(0.f);
+        ml[0] = m_run[r], ml[1] = l_run[r];
+        esimd::block_store<float, kD>(op, o);
+        esimd::block_store<float, 4>(op + kD, ml);
+      }
+      return;
     }
     // ---- finish: o / l, bf16, x the sigmoid gate (attn_fa's expressions) ----
 #pragma unroll 1
@@ -902,6 +961,42 @@ sycl::event attn_fa_muse_wide(sycl::queue &q, const GqaShape &s, int m, const Gq
         esimd::block_store<bf16, 16>(op + dc * 16, esimd::simd<bf16, 16>(a * sg));
       }
     }
+  });
+}
+
+class GqaMuseDecMergeK;
+// The decode step's partials to the gated attention output: one item per (row, q head), all 128 dims.
+sycl::event muse_dec_merge(sycl::queue &q, const GqaShape &s, int m, const float *part, const float *y, int ldy, bf16 *attn) {
+  constexpr int kD = 128, G = 16, kS = kMuseDecSplits, kB = 4;
+  static_assert(kS % kB == 0);
+  const int hq = s.hq(), hkv = s.hkv(), gate_base = s.gate_off();
+  return q.parallel_for<GqaMuseDecMergeK>(sycl::range<1>(static_cast<size_t>(m) * hq), [=](sycl::item<1> it) SYCL_ESIMD_KERNEL {
+    const int g = static_cast<int>(it[0]), row = g / hq, hh = g % hq;
+    const float *pb = part + (static_cast<size_t>(hh) * m + row) * kMusePart;
+    const size_t ts = static_cast<size_t>(hkv) * G * m * kMusePart;  // floats between splits
+    esimd::simd<float, kS> mv, lv;
+#pragma unroll
+    for (int t = 0; t < kS; ++t) {
+      const esimd::simd<float, 4> ml = esimd::block_load<float, 4>(pb + t * ts + kD);
+      mv[t] = ml[0], lv[t] = ml[1];
+    }
+    mv.merge(esimd::simd<float, kS>(-1e30f), lv == 0.f);  // a split without a token of this row
+    esimd::simd<float, kS> e = esimd::exp(esimd::max(mv - esimd::hmax<float>(mv), -200.f));
+    e.merge(esimd::simd<float, kS>(0.f), lv == 0.f);
+    const float L = esimd::reduce<float>(esimd::simd<float, kS>(lv * e), std::plus<>());
+    esimd::simd<float, kD> o(0.f);
+#pragma unroll 1
+    for (int t = 0; t < kS; t += kB) {
+      esimd::simd<float, kB * kD> ov;
+#pragma unroll
+      for (int j = 0; j < kB; ++j) ov.template select<kD, 1>(j * kD) = esimd::block_load<float, kD>(pb + (t + j) * ts);
+#pragma unroll
+      for (int j = 0; j < kB; ++j) o += ov.template select<kD, 1>(j * kD) * static_cast<float>(e[t + j]);
+    }
+    const esimd::simd<float, kD> a = esimd::simd<bf16, kD>(esimd::simd<float, kD>(o / L));
+    const esimd::simd<float, kD> gt = esimd::simd<bf16, kD>(esimd::block_load<float, kD>(y + static_cast<size_t>(row) * ldy + gate_base + hh * kD));
+    const esimd::simd<float, kD> sg = esimd::simd<bf16, kD>(esimd::simd<float, kD>(1.f) / (esimd::simd<float, kD>(1.f) + esimd::exp(-gt)));
+    esimd::block_store<bf16, kD>(attn + (static_cast<size_t>(row) * hq + hh) * kD, esimd::simd<bf16, kD>(a * sg));
   });
 }
 
@@ -996,6 +1091,21 @@ sycl::event gqa_attn_fa_trained(sycl::queue &q, const GqaShape &s, int m, const 
     case 40: return run.template operator()<40>();
   }
   throw std::invalid_argument("gqa_attn_fa_trained: expected 16, 32 or 40 rows per group");
+}
+
+sycl::event gqa_attn_muse_decode(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *rec, int stride, const float *y, int ldy,
+                                 const gqa_bf16 *qb, float *part, gqa_bf16 *attn, bool tree, sycl::event *merge) {
+  if (!s.muse || s.head_dim != 128 || s.grp() != 16 || s.kv != QsaKv::i8 || m < 1 || m > 16 || (tree && stride < kSegRec))
+    throw std::invalid_argument("gqa_attn_muse_decode: Muse on the int8 KV, 1..16 rows of one segment, a tree with its record");
+  const bool recs = stride >= kSegRec;
+  const MuseDec d{recs ? rec : nullptr, c.slot_pages, tree, part};
+  const int32_t *pos = recs ? rec + kSegPos : rec;
+  sycl::event e;
+  if (m <= 8) e = s.window > 0 ? attn_fa_muse_wide<true, 8, true>(q, s, m, c, pos, y, ldy, qb, attn, d) : attn_fa_muse_wide<false, 8, true>(q, s, m, c, pos, y, ldy, qb, attn, d);
+  else e = s.window > 0 ? attn_fa_muse_wide<true, 16, true>(q, s, m, c, pos, y, ldy, qb, attn, d) : attn_fa_muse_wide<false, 16, true>(q, s, m, c, pos, y, ldy, qb, attn, d);
+  const sycl::event me = muse_dec_merge(q, s, m, part, y, ldy, attn);
+  if (merge) *merge = me;
+  return e;
 }
 
 sycl::event gqa_attn_fa_decode(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *rec, int stride, const float *y, int ldy,
