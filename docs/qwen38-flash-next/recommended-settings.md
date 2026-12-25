@@ -56,6 +56,8 @@ xenithium-server --model ~/models/qwen38-w4a16-intel --served-model-name qwen38-
   --moe-cpu off --sample-threads 8 --host 0.0.0.0 --port 8000
 ```
 
+Number suffixes: All numeric options, such as `--context` or `XEN_CONTEXT` envvar, accept k/m/g suffix for 1000-based multiplier, or K/M/G for 1024-based multiplier. Eg, `1M` is 1048576.
+
 ### What each setting does here, and why this value
 
 | setting | value | why |

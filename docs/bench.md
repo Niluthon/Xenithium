@@ -50,14 +50,16 @@ same binary against the server it started ([launcher.md](launcher.md)).
 | `--temperature` `--top-p` `--top-k` | `0.7` `0.95` `20` | Sampling of the sampled scenarios. `--temperature 0` makes every scenario greedy. |
 | `--thinking default\|on\|off` | `default` | The model's thinking switch (`chat_template_kwargs.enable_thinking`), where the endpoint has one. |
 | `--reply-length natural\|fixed` | `natural` | The sampled scenarios' replies. `natural` lets the model end its reply, as a chat client sees it. `fixed` sends `ignore_eos`: every reply runs on to its `max_tokens` past the model's own end, so two builds generate the same number of tokens; the text past the end is no user's and drafts unlike real text (see [The method](#the-method)). Greedy checks stay fixed. Recorded in the run file; `compare` warns when two runs differ in it. |
-| `--context TOKENS` | the endpoint's `max_model_len` | The longest prompt to send. Depths past it are skipped and named in the report. An endpoint that does not report its context needs this, or every depth is tried. |
-| `--kv-pool TOKENS` | the endpoint's `kv_pool_tokens` | Tokens of context the endpoint holds for all requests at once. `long-agents` sizes its documents from it; this server reports it in `/v1/models`. |
+| `--context TOKENS` | the endpoint's `max_model_len` | The longest prompt to send. Accepts k/m/g/K/M/G suffix. Depths past it are skipped and named in the report. An endpoint that does not report its context needs this, or every depth is tried. |
+| `--kv-pool TOKENS` | the endpoint's `kv_pool_tokens` | Tokens of context the endpoint holds for all requests at once. Accepts k/m/g/K/M/G suffix. `long-agents` sizes its documents from it; this server reports it in `/v1/models`. |
 | `--gpu NAME` | the endpoint's `devices` | A card the endpoint runs on; give it once per card. Shown in the hardware row of the HTML report's facts, the "runs on" line of the text report, and recorded in the run file. This server lists its cards (name, memory as the driver reports it and the nominal GB from its card table, PCI address) in `/v1/models`; the report shows the nominal size (a B65: 32 GB). Other engines need this flag. |
 | `--tp N` | the endpoint's `tensor_parallel` (with `--gpu`: the number of cards) | The endpoint's tensor-parallel width, shown in the parallel row of the HTML report's facts. This server reports it in `/v1/models`. |
 | `--timeout SECONDS` | `1800` | Per request. |
 | `--corpus engine\|generic\|DIR` | `engine` | The text long prompts are cut from: `engine` = this engine's own code and documentation, `generic` = conventional template-made code and prose, `DIR` = another corpus (`DIR/<kind>/<files>`). The set, its version and hash are recorded; runs on different corpora do not compare. |
 | `--power auto\|on\|off` | `auto` | Sample the GPUs' board power and clock while the run goes (below). `auto` = on when the URL is this machine's loopback address; `on` for a server on this machine reached by another address. |
 | `--strict` | off | Send OpenAI fields only: no probing for the extensions below. |
+
+Number suffixes: All numeric options, such as `--context` or `--set prefill.depths`, accept k/m/g suffix for 1000-based multiplier, or K/M/G for 1024-based multiplier.
 
 Exit code: 0 = every request was answered, 1 = some failed (the report names the first error per scenario), 2 = a usage
 or setup error (no endpoint, unknown suite).
