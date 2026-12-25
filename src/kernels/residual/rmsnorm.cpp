@@ -1,3 +1,4 @@
+#include "xenithium/kernels/gemm/w4a16_gemm.hpp"
 #include "xenithium/kernels/residual/rmsnorm.hpp"
 
 #include <cmath>
@@ -30,6 +31,7 @@ sycl::event launch(sycl::queue &q, int rows, int H, rn_bf16 *res, const rn_bf16 
   static_assert(!POST || (A == Add::bf16 && PLAIN == 0), "the folded norm of the add: a bf16 add, (1 + w) gains");
   const int ni = H / kC;
   const float inv_h = 1.f / static_cast<float>(H);
+  const bool pairs = Q8 && ni % 2 == 0 && w4_a8_pairs();
   return q.parallel_for<RmsNormK<A, PLAIN, Q8, POST>>(sycl::nd_range<1>(static_cast<size_t>(rows) * ni, ni), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     esimd::slm_init<kSlots * 4>();
     const int r = static_cast<int>(it.get_group(0)), i = static_cast<int>(it.get_local_id(0));
@@ -82,7 +84,14 @@ sycl::event launch(sycl::queue &q, int rows, int H, rn_bf16 *res, const rn_bf16 
     }
     if constexpr (Q8) {  // w4a16_rows.cpp quant_2d16's rule on the bf16 xn
       const esimd::simd<float, kC> v8 = o;
-      const float amax = esimd::hmax<float>(esimd::abs(v8));
+      float amax = esimd::hmax<float>(esimd::abs(v8));
+      if (pairs) {  // one scale per 256 columns
+        esimd::barrier();  // every item has read the row's sums before the amax words go over them
+        esimd::slm_scalar_store<float>(static_cast<uint32_t>(i) * 4, amax);
+        esimd::barrier();
+        const float o2 = esimd::slm_scalar_load<float>(static_cast<uint32_t>(i ^ 1) * 4);
+        amax = o2 > amax ? o2 : amax;
+      }
       esimd::simd<int8_t, kC> qv(0);
       float sv = 0.f;
       if (amax > 0.f) {

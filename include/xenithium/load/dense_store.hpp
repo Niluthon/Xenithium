@@ -85,6 +85,7 @@ class DenseStore {
   std::vector<std::map<std::string, DeviceTensor>> t_;  // [card] name -> tensor
   std::vector<void *> dev_blocks_, host_blocks_;
   std::vector<const uint8_t *> zp_registered_;  // w4 ct_zp matrices registered with kernels:w4_set_zero_points (cleared at destruction)
+  std::vector<const uint8_t *> off_registered_;  // w4 gptq matrices with fractional offsets (kernels::w4_set_offsets)
   std::vector<const uint8_t *> aff_registered_;  // w4 affine matrices registered with kernels:w4_set_affine
   DenseStoreStats stats_;
 };
