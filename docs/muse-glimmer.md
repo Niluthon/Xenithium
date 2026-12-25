@@ -83,9 +83,15 @@ at about 0.58 of the int4 checkpoint's 69 to 70 tok/s. The prompt GEMMs on the e
 | Vision tower and its rows, per card | 4.45 GiB | 4.45 GiB |
 | KV pool (auto, int8 KV), both cards | 3,696,704 tokens (12.77 GiB per card) | 3,161,984 tokens (11.06 GiB per card) |
 | VRAM in use after the load, per card | 31.0 of 31.25 GiB | 31.0 of 31.25 GiB |
-| Host memory peak (server, resident) | 6.8 GB | 6.8 GB |
+| Host RAM peak (whole machine, during the load) | 13.0 GiB | 12.5 GiB |
+| Host RAM while serving (whole machine) | 13.0 GiB | 11.3 GiB |
 
 The auto KV pool takes the VRAM left down to the 0.25 GiB reserve, so the cards are full either way.
+
+Host RAM is the machine's used memory over what it was before the server started, sampled every 0.5 s (one run
+each; runs differ by 1 to 2 GiB). The server's own resident memory peaks at 6.5 GiB while it quantises and falls to
+0.6 to 0.7 GiB once loaded; the rest is pinned through the GPU driver: the prefix cache (8 GiB, `XEN_PREFIX_CACHE_GIB`)
+and the embedding table (2.5 GiB), as for the int4 checkpoint.
 
 ## Serving with the DFlash 2 drafter
 
