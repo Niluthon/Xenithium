@@ -1079,6 +1079,12 @@ GqaEvents gqa_decode(sycl::queue &q, const GqaShape &s, int rows, const bf16 *x,
       e.merge = e.attn;
       goto dec_o;
     }
+    static const int muse_dec_rows = util::env_int_or("XEN_DEC_MUSE_WIDE", 2);  // fewest rows that take it, 0 = never
+    if (muse_dec_rows > 0 && rows >= muse_dec_rows && rows <= 16 && seg == rows && s.muse && s.grp() == 16 && s.head_dim == 128 && s.kv == QsaKv::i8 &&
+        s.dec_qk == 1 && !s.dec_p_lo && !sel && !trained && !w.sinks && step.attn_rows == 0 && step.attn_grf == 0 && (step.stride == 0 || step.stride >= kSegRec)) {
+      e.attn = gqa_attn_muse_decode(q, s, rows, c, step.pos, step.stride, sc.y, w.qkv_n(), sc.q, sc.part, sc.attn, step.tree, &e.merge);
+      goto dec_o;
+    }
     if (trained) e.attn = gqa_attn_seg_trained_xl(q, s, rows, c, step, sc.q, sc.part, ns);
     else if (sel) e.attn = attn_sel(q, s, rows, c, sw, sc, ns, gg);
     else if (gg.rows < 0) e.attn = attn_kv(q, s, rows, c, sw, sc, ns);

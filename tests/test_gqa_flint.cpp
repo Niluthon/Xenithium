@@ -509,14 +509,27 @@ void run_muse(Ctx &cx, bool sliding, int m, int pos0) {
   const int p = pos0 + m;
   for (const bool fast : {false, true}) {
     r.s.dec_qk = fast ? 1 : 0, r.s.dec_p_lo = !fast;
-    const auto a = step(cx, r, 8, p);
+    const auto a = step(cx, r, 8, p, 1);
     bool same = true;
     for (int i = 0; i < 8; ++i) {
-      const auto one = step(cx, r, 1, p + i, 0, 0, r.x + static_cast<size_t>(i) * H);
+      const auto one = step(cx, r, 1, p + i, 1, 0, r.x + static_cast<size_t>(i) * H);
       same &= std::equal(one.begin(), one.end(), a.begin() + static_cast<size_t>(i) * r.s.o_k());
     }
     expect(same, std::string("group 16 ") + (sliding ? "sliding" : "full") + " decode (" + (fast ? "int8-fast" : "exact") + "): 8 rows at " + std::to_string(p) +
                      " == 8 one-row steps bit for bit");
+  }
+  // the shared-read decode kernel (gqa_attn_muse_decode, the default from 2 rows on) against the segment kernels
+  for (const int n : {2, 5, 8}) {
+    const auto a = step(cx, r, n, p, 1), b = step(cx, r, n, p);
+    double err = 0, ref = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+      const double u = k::bf16_value(a[i]), v = k::bf16_value(b[i]);
+      err += (u - v) * (u - v), ref += u * u;
+    }
+    const double rel = std::sqrt(err / ref);
+    char lab[200];
+    std::snprintf(lab, sizeof lab, "group 16 %s shared-read decode: %d rows at %d vs the segment kernels, relative rms %.5f", sliding ? "sliding" : "full", n, p, rel);
+    expect(rel < 0.01, lab);  // (a NaN fails)
   }
   cx.clear();
 }

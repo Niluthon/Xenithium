@@ -478,6 +478,11 @@ int gqa_attn_fa_tail();
 void gqa_decode_fa_set(bool on);
 [[nodiscard]] bool gqa_decode_fa();
 
+// Muse's decode attention + merge for one segment of 1..16 rows (int8 KV, int8 q.k, P hi): every row shares one read of the
+// context, split over the Xe cores (gqa_fa.cpp attn_fa_muse_wide). part: gqa_part_floats. tree: the record may be a draft tree.
+sycl::event gqa_attn_muse_decode(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *rec, int stride, const float *y, int ldy,
+                                 const gqa_bf16 *qb, float *part, gqa_bf16 *attn, bool tree, sycl::event *merge);
+
 // page_sets (null = every page): each row block walks its pages of gqa_select_rows instead of the
 // whole context (the SEL instances: grp 6 at head_dim 256, 16 / 32 / 40 rows per group; exact numerics on either KV,
 // int8 q.k + P hi only on the int8 KV, P hi only on the bf16 KV). A block whose count is 0 walks every page. The tail
