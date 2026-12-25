@@ -434,6 +434,17 @@ sycl::event onednn_i8_pf(sycl::queue &q, int m, int n, int k, const int8_t *w_pa
   return sycl_interop::execute(mm, d.st, args);
 }
 
+void onednn_dense_reserve(sycl::queue &q, size_t matrix_bytes) {
+  std::lock_guard<std::mutex> lk(g_mu);
+  Dev &d = dev_of(q);
+  for (int i = 0; i < d.dslots; ++i)
+    if (d.dcap[i] < matrix_bytes) {
+      q.wait();  // (grow frees the old scratch)
+      grow(q, d.dscr[i], d.dcap[i], matrix_bytes);
+      d.dkey[i] = nullptr, d.dstamp[i] = 0;
+    }
+}
+
 void onednn_dense_forget(sycl::queue &q, const int8_t *w_packed) {
   std::lock_guard<std::mutex> lk(g_mu);
   Dev &d = dev_of(q);

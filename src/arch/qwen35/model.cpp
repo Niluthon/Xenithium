@@ -30,6 +30,7 @@
 #include "xenithium/kernels/linear_attention/gdn.hpp"
 #include "xenithium/kernels/linear_attention/gdn_rows.hpp"
 #include "xenithium/kernels/gemm/onednn_pf.hpp"
+#include "xenithium/kernels/gemm/pf_dense.hpp"
 #include "xenithium/kernels/gemm/w4a16_gemm.hpp"
 #include "xenithium/kernels/linear_attention/gdn_scan.hpp"
 #include "xenithium/kernels/head/head.hpp"
@@ -339,6 +340,15 @@ int decode_a8_max_k(const Config &cfg, const util::CardSpans &mlp_columns) {
   const int cards = mlp_columns.cards;
   // qkv and gate | up read the hidden width; o, the GDN out projection and down read this card's heads / columns
   return std::max({cfg.hidden, cfg.q_heads / cards * cfg.head_dim, cfg.lin_v_heads / cards * cfg.lin_v_dim, util::widest_card_span(mlp_columns)});
+}
+
+size_t dense_trunk_matrix_bytes(const Config &cfg, const util::CardSpans &mlp_columns) {
+  return static_cast<size_t>(2) * util::widest_card_span(mlp_columns) * cfg.hidden;
+}
+
+size_t dense_trunk_onednn_bytes(const Config &cfg, const ModelOptions &opt) {
+  if (!cfg.w_dense || opt.dense_trunk_onednn <= 0 || opt.prefill_slices) return 0;
+  return k::onednn_dense_scratch_bytes(dense_trunk_matrix_bytes(cfg, opt.mlp_columns));
 }
 
 ModelDims model_dims(const Config &cfg, const ModelOptions &opt, int cards, bool eight_rows) {
@@ -674,6 +684,13 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
   cands_ = std::make_unique<HeadCands>(fab, head_->vocab_per_card(), rows_cap_);  // device scratch before any VRAM fit
   if (opt.head_rescore > 0) head_->set_mode(HeadMode::rescore, opt.head_rescore);
   mlp_ = std::make_unique<Mlp>(fab, cfg_, opt_.mlp_columns, rows_cap_);
+  if (dense_trunk_onednn_bytes(cfg_, opt_)) {  // (process-wide; before the KV pool is sized from the VRAM left)
+    const size_t mb = dense_trunk_matrix_bytes(cfg_, opt_.mlp_columns);
+    k::pf_dense_set_onednn(opt_.dense_trunk_onednn);
+    k::pf_dense_set_onednn_unchecked(true);
+    k::pf_dense_set_onednn_cap(mb);
+    for (size_t c = 0; c < fab_.size(); ++c) k::onednn_dense_reserve(fab_.compute(c), mb);
+  }
   // (its many-row scratch after the cards' stage arenas, h inside them)
   if (cfg_.flint) moe_ = std::make_unique<arch::flint::MoeSet>(fab, ck, *dense_, cfg_, opt.threads);
   if (cfg_.flint && !opt_.prefill_slices) {  // the many-row MoE's scratch and the affine GEMMs' row sums

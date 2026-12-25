@@ -161,6 +161,11 @@ struct ModelOptions {
   // The trunk Linears are dense matrices (Config::w_dense: int8 per row / bf16 on the cards, the dense GEMMs). Not a
   // caller's switch: arch_options sets it from the checkpoint's Config, with the W4-only paths off.
   bool dense_trunk = false;
+  // A dense int8 trunk's prompt GEMMs of this many rows or more per card on oneDNN's matmul (W8A16: bf16 activations,
+  // the int8 codes widened exactly, fp32 sums in oneDNN's order - a numerics setting, as the W4A8 library route is);
+  // 0 = the engine's bodies. The server sets it from --prefill-gemm onednn / onednn-all and --prefill-gemm-rows; read
+  // only with dense_trunk. Its repack slots are reserved at the load (dense_trunk_onednn_bytes).
+  int dense_trunk_onednn = 0;
   bool prefill_embed_chunk = true;   // one embedding gather over the chunk (false: per 4-row slice through the head)
   int prefill_chunk_run = 0;         // rows per chunk at run time (multiple of 4, <= prefill_chunk; 0 = prefill_chunk)
   bool gdn_scan = true;  // prefill GDN: full 64-row chunks at absolute multiples of 64 on the chunked scan (gdn_rows.hpp)
@@ -384,6 +389,10 @@ namespace trained_qsa { class Device; }
 [[nodiscard]] ModelOptions arch_options(ModelOptions opt, const Config &cfg);
 // The dense-trunk part alone, over options a caller already ran through arch_options (a no-op for every other trunk).
 [[nodiscard]] ModelOptions dense_trunk_options(ModelOptions opt, const Config &cfg);
+// The largest trunk matrix a card holds (gate | up: its int8 codes' bytes), which sizes the oneDNN route's repack slots
+// and caps the route (the lm_head never takes it); and the VRAM those slots hold per card (0 = route off).
+[[nodiscard]] size_t dense_trunk_matrix_bytes(const Config &cfg, const util::CardSpans &mlp_columns);
+[[nodiscard]] size_t dense_trunk_onednn_bytes(const Config &cfg, const ModelOptions &opt);
 // Whether a load builds the checkpoint's MTP layer (alone, or beside a block drafter from mtp_from sequences), and the
 // options it builds it with.
 [[nodiscard]] bool loads_mtp(const ModelOptions &opt);
