@@ -166,7 +166,8 @@ Config Config::parse(const model::ModelConfig &mc) {
   r.w_bits = c.w_bits;
   r.w_group = c.w_group;
   r.w_sym = c.w_sym;
-  r.w_zero = !c.w_sym;
+  r.w_zero = c.quantized && !c.w_sym;
+  r.w_dense = !c.quantized;  // the BF16 source: every trunk Linear a dense matrix, int8 per row on the cards
   c.bos = model::ModelConfig::int_or(t, "bos_token_id", -1);
   if (const json::Value *e = t.get("eos_token_id")) {
     if (e->is_array())
