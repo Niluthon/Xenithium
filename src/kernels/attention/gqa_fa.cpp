@@ -689,6 +689,222 @@ sycl::event fa_flint(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c
               : attn_fa<QsaKv::bf16, 8, QB, false, 0, 128, true>(q, s, m, c, pos_word, y, ldy, qb, attn, sinks);
 }
 
+// S [2][16 rows][16] -> each row's maximum (MAX) or sum
+template <bool MAX>
+inline esimd::simd<float, 16> fold_rows(esimd::simd<float, 512> s) SYCL_ESIMD_FUNCTION {
+  auto op = [](auto a, auto b) SYCL_ESIMD_FUNCTION {
+    if constexpr (MAX) return decltype(a)(esimd::max(a, b));
+    else return decltype(a)(a + b);
+  };
+  esimd::simd<float, 256> a = op(esimd::simd<float, 256>(s.template select<256, 1>(0).read()), esimd::simd<float, 256>(s.template select<256, 1>(256).read()));
+  auto a2 = a.template bit_cast_view<float, 16, 16>();
+  esimd::simd<float, 128> b = op(esimd::simd<float, 128>(a2.template select<16, 1, 8, 1>(0, 0)), esimd::simd<float, 128>(a2.template select<16, 1, 8, 1>(0, 8)));
+  auto b2 = b.template bit_cast_view<float, 16, 8>();
+  esimd::simd<float, 64> c = op(esimd::simd<float, 64>(b2.template select<16, 1, 4, 1>(0, 0)), esimd::simd<float, 64>(b2.template select<16, 1, 4, 1>(0, 4)));
+  auto c2 = c.template bit_cast_view<float, 16, 4>();
+  esimd::simd<float, 32> d = op(esimd::simd<float, 32>(c2.template select<16, 1, 2, 1>(0, 0)), esimd::simd<float, 32>(c2.template select<16, 1, 2, 1>(0, 2)));
+  return op(esimd::simd<float, 16>(d.template select<16, 2>(0).read()), esimd::simd<float, 16>(d.template select<16, 2>(1).read()));
+}
+template <bool WIN>
+class GqaAttnFaMuseWideK;
+// arch muse_glimmer's global layers and (WIN) its sliding-window layers, on a KV ring or not, on the int8 KV, int8 q.k, P hi only: attn_fa<i8, 16, .., QK 1>'s
+// arithmetic with 16 rows per item instead of 8, and the softmax of all 16 rows done as whole matrices: attn_fa folds each
+// row's maximum and sum in a chain of scalars, which took more than half of the time at long contexts. The registers hold S
+// for 32 tokens, so the online softmax merges per half tile (another order of merges and sums: fp32 rounding, not
+// bit-identical to attn_fa).
+// Work-group = 32 rows x one kv head: 32 items (16-row group, q head), 256 GRF.
+template <bool WIN>
+sycl::event attn_fa_muse_wide(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *pos_word, const float *y, int ldy, const bf16 *qb,
+                              bf16 *attn) {
+  constexpr int kD = 128, G = 16, QB = 32, R = 16, NI = 32, kDc = 8, kC8 = 4, kHalf = 32;
+  constexpr int kVOff8 = kC8 * kSubs * kOp8, kSlm8 = kVOff8 + kSubs * kDc * kOpBytes;  // K s8 [call][sub], V bf16 [sub][dc]
+  constexpr int kUnits = kSubs * 2;  // 16 tokens x 64 dims
+  constexpr float kmul = 0.08838834764831845f;  // 1 / sqrt(128)
+  const int hq = s.hq(), hkv = s.hkv(), blocks = (m + QB - 1) / QB;
+  const uint8_t *kp = c.k, *vp = c.v;
+  const float *ksp = c.ks, *vsp = c.vs;
+  const int32_t *pages = c.pages;
+  const int gate_base = s.gate_off(), win = s.window, ring = c.ring_pages;
+  return q.parallel_for<GqaAttnFaMuseWideK<WIN>>(sycl::nd_range<1>(static_cast<size_t>(blocks) * hkv * NI, NI), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    esimd::slm_init<kSlm8>();
+    const int g = static_cast<int>(it.get_group(0)), i = static_cast<int>(it.get_local_id(0));
+    const int blk = g / hkv, kvh = g % hkv, r0 = blk * QB, rg = i / G, h = i % G;
+    const int nrows = m - r0 < QB ? m - r0 : QB, p0 = pos_word[0] + r0, ntok = p0 + nrows, ntiles = (ntok + kTile - 1) / kTile;
+    esimd::simd<int8_t, kC8 * R * 32> qa8;  // [call][row][32 dims]
+    esimd::simd<float, R> sq;
+    esimd::simd<int32_t, R> rpos;
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+      const int j = rg * R + r, jj = j < nrows ? j : 0;
+      rpos[r] = p0 + jj;
+      const esimd::simd<float, kD> f = esimd::block_load<bf16, kD>(qb + (static_cast<size_t>(r0 + jj) * hq + kvh * G + h) * kD);
+      const float amax = esimd::hmax<float>(esimd::abs(f));
+      float sv = 0.f, inv = 0.f;
+      if (amax > 0.f) inv = esimd::div_ieee(127.f, amax), sv = esimd::div_ieee(amax, 127.f);
+      esimd::simd<float, kD> th = esimd::rnde<float, kD>(f * inv);
+      th = esimd::max(esimd::min(th, 127.f), -127.f);
+      esimd::simd<int8_t, kD> qv = th;
+#pragma unroll
+      for (int cc = 0; cc < kC8; ++cc) qa8.template select<32, 1>((cc * R + r) * 32) = qv.template select<32, 1>(cc * 32);
+      sq[r] = sv * kmul;
+    }
+    esimd::simd<float, kDc * R * 16> oa(0.f);  // [dc][row][16 dims]
+    const int rlow = esimd::hmin<int32_t>(rpos), rhigh = esimd::hmax<int32_t>(rpos);
+    const int tlo = WIN && p0 + 1 > win ? (p0 + 1 - win) / kTile : 0;  // the first tile any row of the block attends to
+    auto page_of = [&](int t) SYCL_ESIMD_FUNCTION { return WIN && ring > 0 ? pages[t % ring] : pages[t]; };
+    esimd::simd<float, R> m_run(-INFINITY), l_run(0.f);
+    esimd::simd<int32_t, kHalf> ti(0, 1);
+    const esimd::simd<int32_t, kOp> rowi = esimd::simd<int32_t, kOp>(0, 1) >> 4;
+    constexpr auto pfp = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::cached>, esimd::cache_hint_L2<esimd::cache_hint::cached>};
+#pragma unroll 1
+    for (int w = tlo; w < ntiles; ++w) {
+      const int t0 = w * kTile, nt = ntok - t0 < kTile ? ntok - t0 : kTile;
+      const size_t slot = (static_cast<size_t>(page_of(w)) * hkv + kvh) * kPage;
+      esimd::barrier();  // the previous tile's readers are done
+      if (i < 2 * kUnits) {
+        const bool isv = i >= kUnits;
+        const int uu = isv ? i - kUnits : i, sub = uu / 2, gw = uu % 2, live = nt - sub * 16;
+        esimd::simd<uint8_t, 1024> raw = esimd::load_2d<uint8_t, 64, 16>((isv ? vp : kp) + slot * kD, kD - 1, kPage - 1, kD - 1, gw * 64, sub * 16);
+        if (!isv) {
+          auto r32 = raw.template bit_cast_view<uint32_t, 16, 16>();
+#pragma unroll
+          for (int c2 = 0; c2 < 2; ++c2) {
+            esimd::simd<uint32_t, 128> kd = r32.template select<16, 1, 8, 1>(0, c2 * 8), bd;
+#pragma unroll
+            for (int pp = 0; pp < 8; ++pp) bd.template select<16, 1>(pp * 16) = kd.template select<16, 8>(pp);
+            esimd::slm_block_store<uint32_t, 128>(static_cast<uint32_t>(((gw * 2 + c2) * kSubs + sub) * kOp8), bd);
+          }
+        } else {
+          auto r2 = raw.template bit_cast_view<int8_t, 16, 64>();
+#pragma unroll
+          for (int d4 = 0; d4 < 4; ++d4) {
+            const esimd::simd<int8_t, kOp> sb = r2.template select<16, 1, 16, 1>(0, d4 * 16);
+            const esimd::simd<float, kOp> f = sb;
+            esimd::simd<bf16, kOp> b = f;
+            b.merge(esimd::simd<bf16, kOp>(0.f), rowi >= live);
+            esimd::slm_block_store<bf16, kOp>(static_cast<uint32_t>(kVOff8 + (sub * kDc + gw * 4 + d4) * kOpBytes), v_operand(b));
+          }
+        }
+      }
+      esimd::barrier();  // the tile is staged
+      if (w + 1 < ntiles && i < 2 * kUnits) {
+        const size_t nslot = (static_cast<size_t>(page_of(w + 1)) * hkv + kvh) * kPage;
+        const bool isv = i >= kUnits;
+        const int uu = isv ? i - kUnits : i;
+        esimd::prefetch_2d<uint8_t, 64, 16>((isv ? vp : kp) + nslot * kD, kD - 1, kPage - 1, kD - 1, (uu % 2) * 64, (uu / 2) * 16, pfp);
+      }
+      const bool whole = nt == kTile && t0 + kTile - 1 <= rlow && (!WIN || t0 > rhigh - win);
+#pragma unroll 1
+      for (int hf = 0; hf < 2; ++hf) {
+        if (hf * kHalf >= nt) break;
+        // ---- q.k: S [sub][row][16 tokens] ----
+        esimd::simd<float, 2 * R * 16> S;
+#pragma unroll
+        for (int sb = 0; sb < 2; ++sb) {
+          esimd::simd<int32_t, R * 16> cc(0);
+#pragma unroll
+          for (int c8 = 0; c8 < kC8; ++c8) {
+            const esimd::simd<int8_t, kOp8> b = esimd::slm_block_load<int8_t, kOp8>(static_cast<uint32_t>((c8 * kSubs + hf * 2 + sb) * kOp8));
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+              const esimd::simd<int32_t, 128> cur = cc.template select<128, 1>(e * 128);
+              cc.template select<128, 1>(e * 128) =
+                  xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::s8, 128, kOp8, 256>(
+                      cur, b, esimd::simd<int8_t, 256>(qa8.template select<256, 1>((c8 * R + e * 8) * 32)));
+            }
+          }
+          S.template select<R * 16, 1>(sb * R * 16) = cc;
+        }
+        // ---- online softmax per row over the half tile; P x the V scale back into S ----
+        esimd::simd<float, kHalf> ks = esimd::block_load<float, kHalf>(ksp + slot + hf * kHalf), vs = esimd::block_load<float, kHalf>(vsp + slot + hf * kHalf);
+        esimd::simd<float, R> alv;
+        // all 16 rows at once: S [sub][row][16], the maxima and sums folded as whole matrices (no chain of per-row scalars)
+        auto softmax_rows = [&](auto WHOLE) SYCL_ESIMD_FUNCTION {
+          constexpr bool kWhole = decltype(WHOLE)::value;
+#pragma unroll
+          for (int sb = 0; sb < 2; ++sb) {
+            const esimd::simd<float, 16> k16 = ks.template select<16, 1>(sb * 16).read();
+#pragma unroll
+            for (int r = 0; r < R; ++r) S.template select<16, 1>((sb * R + r) * 16) *= k16 * static_cast<float>(sq[r]);
+          }
+          esimd::simd_mask<2 * R * 16> dead;
+          if constexpr (!kWhole) {
+            esimd::simd<int32_t, 2 * R * 16> past;
+#pragma unroll
+            for (int sb = 0; sb < 2; ++sb)
+#pragma unroll
+              for (int r = 0; r < R; ++r) past.template select<16, 1>((sb * R + r) * 16) = ti.template select<16, 1>(sb * 16).read() + (t0 + hf * kHalf) - static_cast<int>(rpos[r]);
+            dead = past > 0;
+            if constexpr (WIN) dead |= past <= -win;  // before the row's window
+            S.merge(esimd::simd<float, 2 * R * 16>(-INFINITY), dead);
+          }
+          const esimd::simd<float, R> mt = fold_rows<true>(S), mo = m_run, mx = esimd::max(mo, mt);
+          esimd::simd<float, R> mn = mx;
+          mn.merge(esimd::simd<float, R>(0.f), mx == -INFINITY);
+          alv = esimd::exp(esimd::simd<float, R>(mo - mn));
+#pragma unroll
+          for (int sb = 0; sb < 2; ++sb)
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+              const esimd::simd<float, 16> d = S.template select<16, 1>((sb * R + r) * 16).read() - static_cast<float>(mn[r]);
+              S.template select<16, 1>((sb * R + r) * 16) = esimd::exp(d);
+            }
+          if constexpr (!kWhole) S.merge(esimd::simd<float, 2 * R * 16>(0.f), dead);
+          l_run = l_run * alv + fold_rows<false>(S);
+          m_run = mx;
+#pragma unroll
+          for (int sb = 0; sb < 2; ++sb) {
+            const esimd::simd<float, 16> v16 = vs.template select<16, 1>(sb * 16).read();
+#pragma unroll
+            for (int r = 0; r < R; ++r) S.template select<16, 1>((sb * R + r) * 16) *= v16;
+          }
+          if constexpr (!kWhole) S.merge(esimd::simd<float, 2 * R * 16>(0.f), dead);  // an unwritten slot's scale may be anything
+        };
+        if (whole) softmax_rows(std::true_type{});
+        else softmax_rows(std::false_type{});
+        if ((alv != 1.f).any()) {
+#pragma unroll 1
+          for (int dc = 0; dc < kDc; ++dc)
+#pragma unroll
+            for (int r = 0; r < R; ++r) oa.template select<16, 1>((dc * R + r) * 16) *= static_cast<float>(alv[r]);
+        }
+        // ---- P.V ----
+#pragma unroll
+        for (int sb = 0; sb < 2; ++sb) {
+          esimd::simd<bf16, R * 16> ph = S.template select<R * 16, 1>(sb * R * 16);
+#pragma unroll
+          for (int dc = 0; dc < kDc; ++dc) {
+            const esimd::simd<bf16, kOp> b = esimd::slm_block_load<bf16, kOp>(static_cast<uint32_t>(kVOff8 + ((hf * 2 + sb) * kDc + dc) * kOpBytes));
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+              const esimd::simd<float, 128> cur = oa.template select<128, 1>((dc * R + e * 8) * 16);
+              oa.template select<128, 1>((dc * R + e * 8) * 16) =
+                  xmx::dpas<8, 8, float, float, bf16, bf16>(cur, b, esimd::simd<bf16, 128>(ph.template select<128, 1>(e * 128)));
+            }
+          }
+        }
+      }
+    }
+    // ---- finish: o / l, bf16, x the sigmoid gate (attn_fa's expressions) ----
+#pragma unroll 1
+    for (int r = 0; r < R; ++r) {
+      const int j = rg * R + r;
+      if (j >= nrows) continue;
+      const int row = r0 + j, hh = kvh * G + h;
+      const float L = l_run[r];
+      bf16 *op = attn + (static_cast<size_t>(row) * hq + hh) * kD;
+      const float *gp = y + static_cast<size_t>(row) * ldy + gate_base + hh * kD;
+#pragma unroll
+      for (int dc = 0; dc < kDc; ++dc) {
+        const esimd::simd<float, 16> a = esimd::simd<bf16, 16>(esimd::simd<float, 16>(oa.template select<16, 1>((dc * R + r) * 16)) / L);
+        const esimd::simd<float, 16> gt = esimd::simd<bf16, 16>(esimd::block_load<float, 16>(gp + dc * 16));
+        const esimd::simd<float, 16> sg = esimd::simd<bf16, 16>(esimd::simd<float, 16>(1.f) / (esimd::simd<float, 16>(1.f) + esimd::exp(-gt)));
+        esimd::block_store<bf16, 16>(op + dc * 16, esimd::simd<bf16, 16>(a * sg));
+      }
+    }
+  });
+}
+
 // arch muse_glimmer (grp 16, D 128, FL): the sliding window / ring (FL), the Muse sigmoid gate (at G 16) and the int8
 // KV; P hi + lo or hi only, and int8 q.k on the int8 KV (QK 1: one int8 code per element, the auto's int8-fast).
 // No sinks: the FL branch's sink term is skipped when sinks is null.
@@ -833,6 +1049,9 @@ sycl::event gqa_attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache
     if (qk && !qsa_kv_scaled(s.kv)) throw std::invalid_argument("gqa_attn_fa: int8 q.k needs the int8 KV");
     if (c.ring_pages > 0 && (s.window <= 0 || c.ring_pages < (s.window + m - 2) / kTile + 2))
       throw std::invalid_argument("gqa_attn_fa: the KV ring must hold the window and the call's rows");
+    static const bool wide = util::env_int_or("XEN_FA_MUSE_WIDE", 1) != 0;
+    if (wide && rows_per_group == 0 && s.kv == QsaKv::i8 && qk == 1 && !p_lo && !g_fa_dec.on && m >= 256)
+      return s.window > 0 ? attn_fa_muse_wide<true>(q, s, m, c, pos_word, y, ldy, qb, attn) : attn_fa_muse_wide<false>(q, s, m, c, pos_word, y, ldy, qb, attn);
     if (rows_per_group == 0 || rows_per_group == 16) return fa_muse<16>(q, s, m, c, pos_word, y, ldy, qb, attn, p_lo, qk);
     if (rows_per_group == 8) return fa_muse<8>(q, s, m, c, pos_word, y, ldy, qb, attn, p_lo, qk);
     throw std::invalid_argument("gqa_attn_fa: grp 16 runs 8 / 16 rows per group");
