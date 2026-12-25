@@ -279,6 +279,18 @@ void muse_cases() {
   recovery_case(*fmt, "muse/tool_example", true, &tools, " to=user<|message|>" + call, want_of("", call, {}));
   recovery_case(*fmt, "muse/legacy", true, &tools, "plan" + call, want_of("plan\n", "", {{"shell", args}}));
   recovery_case(*fmt, "muse/truncated", true, &tools, plan + "<|start|>assistant to=she", want_of("Check.", "", {}));
+  // an invented namespace on a plain tool (the template's examples are all `tool.function`) calls the tool itself
+  const auto invoke = [&](const std::string &name) {
+    return "<|start|>assistant to=" + name + "<|message|><atem:function_calls>\n<atem:invoke name=\"" + name + "\">\n"
+           "<atem:parameter name=\"cmd\">echo assistant to=self</atem:parameter>\n"
+           "<atem:parameter name=\"n\">3</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|>";
+  };
+  for (const std::string invented : {"shell.shell", "functions.shell"})
+    recovery_case(*fmt, "muse/namespace_" + invented, true, &tools, plan + invoke(invented),
+                  want_of("Check.", "", {{"shell", args}}));
+  // a name the request does not offer at all stays as the model wrote it (no schema types its arguments)
+  recovery_case(*fmt, "muse/namespace_unknown", true, &tools, plan + invoke("tools.grep"),
+                want_of("Check.", "", {{"tools.grep", R"({"cmd": "echo assistant to=self", "n": "3"})"}}));
 
   recovery_case(*fmt, "muse/cutoff", true, &tools, " to=self", want_of("", "", {}));
   recovery_case(*fmt, "muse/no_tools", true, nullptr, shell + "<|eom|>" + answer, want_of("", "Done.", {}));
