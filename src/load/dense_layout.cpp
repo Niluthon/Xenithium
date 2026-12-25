@@ -27,6 +27,14 @@ std::string w4_scale_name(const std::string &packed_name, W4L layout) {
 std::string w4_zeros_name(const std::string &packed_name, W4L layout = W4L::gptq) {
   return w4_sibling(packed_name, layout, layout == W4L::gptq ? ".qzeros" : layout == W4L::mlx ? ".biases" : ".weight_zero_point");
 }
+// gptq: the optional fractional offsets o of a matrix with w = (q + o) s (F16 [k/256][n], groups of 256 k); nullptr: symmetric.
+const model::TensorInfo *w4_offsets_of(const model::Checkpoint &ck, const std::string &name, int64_t n, int64_t k) {
+  const std::string on = w4_sibling(name, W4L::gptq, ".qoffset");
+  const model::TensorInfo *o = ck.find(on);
+  if (o && (k % kernels::kW4OffGroup || n % 16 || o->dtype != model::DType::f16 || o->shape != std::vector<int64_t>{k / kernels::kW4OffGroup, n}))
+    throw std::runtime_error("dense store: " + on + " is not F16 [k/256, n]");
+  return o;
+}
 // The logical n of a packed tensor in its layout.
 int64_t w4_n(const model::TensorInfo &t, W4L layout) { return layout == W4L::gptq ? t.dim(1) : t.dim(0); }
 void w4_check(const model::Checkpoint &ck, const std::string &name, const model::TensorInfo &t, int64_t n, int64_t k, W4L layout) {
@@ -143,6 +151,11 @@ void place_rows(const model::Checkpoint &ck, const DenseSpec &sp, int64_t d0, in
   it.src_t.assign(it.src_rows.size(), &t);
   if (w4 || w4d) it.src_s.assign(it.src_rows.size(), &ck.at(w4_scale_name(sp.name, layout)));
   if ((w4 || w4d) && layout == W4L::gptq) it.src_z.assign(it.src_rows.size(), &ck.at(w4_zeros_name(sp.name)));
+  if (w4 && layout == W4L::gptq)
+    if (const model::TensorInfo *o = w4_offsets_of(ck, sp.name, w4_n(t, layout), cols_all)) {
+      if (it.col0 % kernels::kW4OffGroup || it.cols % kernels::kW4OffGroup) throw std::runtime_error("dense store: " + sp.name + ": a column split cuts a 256-k offset group");
+      it.src_o.assign(it.src_rows.size(), o);
+    }
   if (layout == W4L::ct_zp) {
     if (!w4 || sp.w4_group != kernels::kW4ZpGroup) throw std::runtime_error("dense store: " + sp.name + ": ct_zp needs Store::w4 with group 32");
     it.src_z.assign(it.src_rows.size(), &ck.at(w4_zeros_name(sp.name, layout)));
@@ -165,6 +178,11 @@ void place_rows(const model::Checkpoint &ck, const DenseSpec &sp, int64_t d0, in
       w4_check(ck, an, a, a_n, cols_all, layout);
       it.src_s.push_back(&ck.at(w4_scale_name(an, layout)));
       if (layout == W4L::gptq) it.src_z.push_back(&ck.at(w4_zeros_name(an)));
+      if (w4 && layout == W4L::gptq) {
+        const model::TensorInfo *o = w4_offsets_of(ck, an, a_n, cols_all);
+        if ((o != nullptr) != !it.src_o.empty()) throw std::runtime_error("dense store: " + an + " and " + sp.name + " do not both have offsets");
+        if (o) it.src_o.push_back(o);
+      }
       if (layout == W4L::ct_zp || layout == W4L::mlx) it.src_z.push_back(&ck.at(w4_zeros_name(an, layout)));
     }
     if (sp.split == DenseSpec::Split::rows && sp.append_heads > 0 && sp.append_heads < C) {
@@ -205,6 +223,11 @@ void size_slice(const DenseSpec &sp, DenseSlice &it) {
       it.zero_off = it.bytes;
       it.bytes += dense_align_up(static_cast<size_t>(it.rows_pad * (it.cols / it.G) / 2));
       it.payload += static_cast<size_t>(it.rows * (it.cols / it.G) / 2);
+    }
+    if (!it.src_o.empty()) {  // + the fp16 fractional offsets, group 256
+      it.zero_off = it.bytes;
+      it.bytes += dense_align_up(static_cast<size_t>(it.rows_pad * (it.cols / kernels::kW4OffGroup)) * 2);
+      it.payload += static_cast<size_t>(it.rows * (it.cols / kernels::kW4OffGroup)) * 2;
     }
     if (sp.w4_layout == W4L::mlx) {  // + the bf16 biases
       it.zero_off = it.bytes;

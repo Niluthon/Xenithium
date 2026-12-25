@@ -36,6 +36,20 @@ with `bits=4`, `group_size=128`, `sym=true`, `format="gptq"`, `pack_dtype="int32
 The verified bake is published as
 [`muni501/Muse-Glimmer-1.5-30B-GPTQ-Int4-G128`](https://huggingface.co/muni501/Muse-Glimmer-1.5-30B-GPTQ-Int4-G128).
 
+## Meta's own int4 checkpoint
+
+`meta-models/Muse-Glimmer-1.5-30B-INT4` is trained for int4 (QAT): `w = (q + o) s` with a scale `s` and a fractional offset `o`
+per 256 columns. Convert it once (numpy, no GPU, about 25 GB):
+
+```bash
+tools/quant/convert_muse_qat.py /path/to/Muse-Glimmer-1.5-30B-INT4 /path/to/muse-glimmer-1.5-30b-int4-xen
+XEN_MODEL=/path/to/muse-glimmer-1.5-30b-int4-xen XEN_PREFILL_W4=a8 scripts/start-server.sh
+```
+
+The trunk's codes, scales and offsets are copied exactly; the offsets become `.qoffset` tensors (F16, `[k/256][n]`) beside the GPTQ
+ones. The embedding, the `lm_head` and the vision tower are dequantised to bf16. The prompt GEMMs of such a checkpoint need
+`XEN_PREFILL_W4=a8` (oneDNN); with W4A16 prompts the server stops with an error. A checkpoint without `.qoffset` runs as before.
+
 ## Serving with the DFlash 2 drafter
 
 Muse has no MTP layer. Its block drafter is a separate `DFlash2DraftModel` checkpoint
