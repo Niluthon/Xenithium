@@ -82,6 +82,14 @@ serve::Options resolve(serve::Options o, std::string_view arch_id) {
       o.lm_head = "int8";  // an unreadable directory fails the load with its own message
     }
   }
+  // the two-stage head of a checkpoint without int4 rows makes them at load, but a draft vocabulary's rows are read from
+  // the checkpoint: int8 there
+  if (!flint && o.lm_head == "int4-rescore" && o.draft_head == "auto" && o.draft_vocab > 0) {
+    try {
+      if (!model::Checkpoint::open(o.model_dir).find("lm_head.qweight")) o.draft_head = "int8";
+    } catch (const std::exception &) {  // (as above)
+    }
+  }
   if (!llama && !flint) return o;
   const char *name = llama ? "llama" : "flint";
   if (llama && o.drafter != 0 && !o.drafter_model.empty())  // a launcher env shared with qwen35 may carry one: ignored, said once

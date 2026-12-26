@@ -68,6 +68,18 @@ prompt calls of 128 rows or more then take one GEMM route (oneDNN's rounding und
 continued prompt still gives the reply of one read from the start. The rounding of shorter calls changes against the
 preset, which is why it is off by default.
 
+`XEN_LM_HEAD=int4-rescore` shortens the decode steps with the same greedy picks: an int4 output layer scores the
+vocabulary and the int8 one rescores the best candidates. The GPTQ checkpoint has no int4 output layer, so the server
+makes one from the bf16 rows at load. One stream with the drafter, 3K to 32K of context, Arc Pro B70:
+
+| Cards | Step, int8 | Step, int4-rescore | Writing speed |
+|---|---:|---:|---:|
+| 1 | 36.9 to 38.0 ms | 34.1 to 35.0 ms | 6 to 7 % faster |
+| 2 | 23.4 to 24.3 ms | 22.2 to 22.9 ms | 0 to 4 % faster |
+
+Slightly fewer drafts are accepted, because the drafter picks from the int4 rows alone. On one card it takes about
+0.65 GiB more VRAM (the auto KV pool went from 987,000 to 885,000 tokens), and the load takes longer. It is off by default.
+
 The server accepts top-level `enable_thinking` and `thinking.type` as well as
 `chat_template_kwargs`. Disabling thinking also drops `reasoning_effort`. A request without tools (or with `tool_choice: "none"`) then starts
 the answer to the user at once. With tools the prompt already holds an empty message to itself, so the

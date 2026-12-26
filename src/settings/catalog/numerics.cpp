@@ -416,6 +416,7 @@ constexpr Setting kEntries[] = {
          "Takes (int4): - quality: the 4-bit scores pick differently.\n"
          "Gives (int4-rescore): + decode speed at int8's quality.\n"
          "Takes (int4-rescore): - VRAM: it keeps both heads, 0.1 GiB per card more than `int8`.\n"
+         "Note: `int4-rescore` works without a 4-bit head in the folder (such as Muse's): the int4 copy is then made at load.\n"
          "Note: qwen38 takes auto (int8), int8 and int4-rescore; its int4 copy is made at load (about 0.27 GiB per card for "
          "Qwen4-35B-A3B's vocabulary) and it rescores 16 tiles per card."},
     {.key = "XEN_LM_HEAD_TILES", .flag = "--lm-head-tiles", .label = "Two-stage head: tiles per card", .group = Group::numerics, .kind = Kind::integer,
