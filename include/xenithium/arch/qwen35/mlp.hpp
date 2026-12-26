@@ -16,6 +16,7 @@
 #include "xenithium/arch/qwen35/arch.hpp"
 #include "xenithium/arch/qwen35/mlp_columns.hpp"
 #include "xenithium/arch/qwen35/runtime_vram.hpp"
+#include "xenithium/kernels/gemm/dense.hpp"
 #include "xenithium/kernels/gemm/mlp.hpp"
 #include "xenithium/kernels/gemm/lora.hpp"
 #include "xenithium/kernels/rows.hpp"
@@ -37,6 +38,9 @@ struct MlpLora {
 struct MlpWeights {
   load::W4Weights gate_up;  // [2 ipc][H]
   load::W4Weights down;     // [H][ipc]
+  // Dense trunk (XEN_MUSE_TRUNK=int8): int8/bf16 gate | up and down in place of the W4 matrices.
+  kernels::DenseWeights gate_up_d, down_d;
+  bool dense() const { return gate_up_d.valid(); }
   // The layer's adapter deltas (null: none, the layer runs exactly as without the field). gate / up deltas take the
   // gate | up -> swiglu path: the fused epilogue has no fp32 gate | up to add to.
   const MlpLora *lora = nullptr;

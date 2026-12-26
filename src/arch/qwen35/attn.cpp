@@ -65,15 +65,21 @@ AttnSet AttnSet::from(const load::DenseStore &dense, const Config &cfg, int card
         return m;
       };
       kernels::GqaWeights w;
-      w.qkv = w4("q_proj");
-      w.o = w4("o_proj");
+      if (cfg.dense_trunk) {
+        w.qkv_d = dense.at(c, L + "q_proj.weight").dense();
+        w.o_d = dense.at(c, L + "o_proj.weight").dense();
+      } else {
+        w.qkv = w4("q_proj");
+        w.o = w4("o_proj");
+      }
       if (cfg.qk_norm && !cfg.muse) {  // Muse's q / k norms are weightless: no norm tensors in the checkpoint
         w.q_norm = reinterpret_cast<const kernels::gqa_bf16 *>(dense.at(c, L + "q_norm.weight").ptr);
         w.k_norm = reinterpret_cast<const kernels::gqa_bf16 *>(dense.at(c, L + "k_norm.weight").ptr);
       }
       if (flint)  // the replicated [q_heads] sinks: this card's heads
         w.sinks = reinterpret_cast<const kernels::gqa_bf16 *>(dense.at(c, L + "softmax_offset").ptr) + static_cast<size_t>(c) * s.hq();
-      if (w.qkv.n != s.qkv_n() || w.qkv.k != s.hidden || w.o.n != s.hidden || w.o.k != s.o_k())
+      if (w.qkv_n() != s.qkv_n() || w.qkv_k() != s.hidden || (w.dense() ? w.o_d.n : w.o.n) != s.hidden ||
+          (w.dense() ? w.o_d.k : w.o.k) != s.o_k())
         throw std::runtime_error("qwen35 attention: unexpected shapes for layer " + std::to_string(l) + " (q_proj needs k | v appended)");
       a.w[c][l] = w;
     }

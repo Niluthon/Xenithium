@@ -97,6 +97,9 @@ struct Config {
   float muse_logit_cap = 0.f;  // 20 * tanh(logits / 20) after the Muse lm_head
   float muse_out_mult = 1.f;   // logit multiplier before the cap (0.196116...)
   float muse_final_eps = 0.f;  // the plain final norm's eps (1e-8)
+  // Muse int8 trunk (XEN_MUSE_TRUNK_INT8=1): load the BF16 source with every trunk Linear as a dense int8
+  // per-row matrix (Store::i8, quantized at load) instead of GPTQ int4 g128 W4; vision stays BF16.
+  bool dense_trunk = false;
   std::vector<bool> sliding, moe;
   int window = 0;
   int experts = 0, topk = 0, moe_inter = 0, shared_inter = 0;

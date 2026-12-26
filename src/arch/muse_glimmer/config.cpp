@@ -3,6 +3,7 @@
 #include "xenithium/arch/muse_glimmer/arch.hpp"
 
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -68,6 +69,10 @@ Config Config::parse(const model::ModelConfig &mc) {
   c.runtime.muse_logit_cap = static_cast<float>(softcap);
   c.runtime.muse_out_mult = static_cast<float>(multiplier);
   c.runtime.muse_final_eps = static_cast<float>(post_eps);
+  {
+    const char *trunk = std::getenv("XEN_MUSE_TRUNK");
+    c.runtime.dense_trunk = trunk && std::string(trunk) == "int8";
+  }
   for (int l = 0; l < layers; ++l) {
     const auto &kind = types->arr[static_cast<size_t>(l)];
     const auto &theta = thetas->arr[static_cast<size_t>(l)];
