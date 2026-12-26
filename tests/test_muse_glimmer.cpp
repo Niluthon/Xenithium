@@ -10,6 +10,7 @@
 #include <string>
 
 #include "xenithium/arch/muse_glimmer/arch.hpp"
+#include "xenithium/arch/qwen35/arch.hpp"
 #include "xenithium/model/arch.hpp"
 #include "xenithium/model/checkpoint.hpp"
 
@@ -141,6 +142,38 @@ int main() {
     throws([&] { arch->budget(empty, p); }, "dense_bytes", "budget refuses dense_bytes 3");
     p.dense_bytes = 1;
     throws([&] { arch->dense_plan(empty, p); }, "missing", "dense_plan refuses an empty checkpoint");
+
+    // --lm-head int4-rescore on a bf16 head (the GPTQ export's): int4 rows made at load, the int8 rows beside them.
+    // With the checkpoint's own int4 rows, those.
+    using S = m::DenseSpec;
+    const auto head_plan = [&](const std::vector<std::string> &tensors, bool rescore) {
+      std::string hdr = "{", data(2 * tensors.size(), '\0');
+      for (size_t i = 0; i < tensors.size(); ++i)
+        hdr += (i ? ",\"" : "\"") + tensors[i] + "\":{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[" + std::to_string(2 * i) + "," + std::to_string(2 * i + 2) + "]}";
+      hdr += "}";
+      const uint64_t len = hdr.size();
+      std::ofstream f(d.path / "model.safetensors", std::ios::binary);
+      f.write(reinterpret_cast<const char *>(&len), sizeof len);
+      f << hdr << data;
+      f.close();
+      S norm, head;
+      norm.name = "model.language_model.norm.weight";
+      head.name = "lm_head.weight", head.split = S::Split::rows, head.store = S::Store::i8, head.w4_layout = S::W4Layout::gptq;
+      std::vector<S> plan = {norm, head};
+      xenithium::arch::qwen35::set_int4_lm_head(plan, m::Checkpoint::open(d.path.string()), rescore);
+      return plan;
+    };
+    const auto made = head_plan({"lm_head.weight"}, true);
+    expect(made.size() == 3 && made[0].name == "model.language_model.norm.weight" && made[0].store == S::Store::raw, "int4 head: the other tensors stay");
+    expect(made[1].name == "lm_head.weight" && made[1].key == "lm_head.weight" && made[1].store == S::Store::w4r && made[1].w4_mse && made[1].w4_layout == S::W4Layout::ct &&
+               made[1].split == S::Split::rows, "int4-rescore without lm_head.qweight: int4 rows from lm_head.weight at load");
+    expect(made[2].name == "lm_head.weight" && made[2].key == xenithium::arch::qwen35::kHeadI8Key && made[2].store == S::Store::i8 && made[2].split == S::Split::rows,
+           "int4-rescore without lm_head.qweight: the int8 rows beside them");
+    const auto own = head_plan({"lm_head.weight", "lm_head.qweight"}, true);
+    expect(own.size() == 3 && own[1].name == "lm_head.qweight" && own[1].store == S::Store::w4 && own[1].w4_layout == S::W4Layout::gptq && !own[1].w4_mse &&
+               own[2].name == "lm_head.weight" && own[2].store == S::Store::i8, "int4-rescore with lm_head.qweight: the checkpoint's int4 rows");
+    const auto plain = head_plan({"lm_head.weight", "lm_head.qweight"}, false);
+    expect(plain.size() == 2 && plain[1].name == "lm_head.qweight" && plain[1].key == "lm_head.weight" && plain[1].store == S::Store::w4, "int4: one head, the checkpoint's int4 rows");
 
     // A served checkpoint must be a plain GPTQ int4 g128 symmetric export. quantization_config lives at the
     // top level (sibling of text_config), so anchor the insertion on the root model_type, not bos_token_id.

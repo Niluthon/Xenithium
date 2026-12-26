@@ -117,7 +117,8 @@ struct ModelOptions {
   bool head_w4 = false;
   // head_rescore: with head_w4, also load the int8 rows (Head's kHeadI8Key: +636 MB per card) and run the two-stage head:
   //   the int4 rows score the vocabulary, each row's top head_rescore 16-column tiles per card get the int8 rows' logits
-  //   (the int8 head's bits there; picks == the int8 head's whenever its pick lies in those tiles). 0 = the plain int4
+  //   (the int8 head's bits there; picks == the int8 head's whenever its pick lies in those tiles). A checkpoint without
+  //   lm_head.qweight gets its int4 rows from lm_head.weight at load (set_int4_lm_head). 0 = the plain int4
   //   head. StepOptions::head switches int8 / int4 / rescore at run time.
   // draft_head: the drafters' draft-vocabulary rows: -1 = as the target (head_w4), 0 = int8 rows, 1 = the int4
   //   lm_head.qweight rows (a draft pick only steers acceptance, never the output).

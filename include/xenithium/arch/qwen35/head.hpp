@@ -35,7 +35,6 @@ namespace xenithium::arch::qwen35 {
 // pick, the sampler's logits copy and the device logprobs then read the patched rows. int8 needs the int8 rows (the
 // plain head or the second copy), int4 / rescore the int4 rows, rescore both. Run-time switchable (set_mode).
 enum class HeadMode : uint8_t { int8, int4, rescore };
-inline constexpr const char *kHeadI8Key = "lm_head.weight#i8";  // the store key of the int8 copy beside an int4 head
 inline constexpr int kHeadTilesDefault = 32;  // the two-stage head's tiles per row and card (set_mode's default)
 inline constexpr size_t kPickWireInboxBytes = 4096;  // the pick's mailbox on each card (TP2): one page of kMailEmpty words
 
