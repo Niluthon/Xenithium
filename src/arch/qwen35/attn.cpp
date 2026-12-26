@@ -65,7 +65,7 @@ AttnSet AttnSet::from(const load::DenseStore &dense, const Config &cfg, int card
         return m;
       };
       kernels::GqaWeights w;
-      if (cfg.dense_trunk) {
+      if (cfg.dense_attn_layer(l)) {
         w.qkv_d = dense.at(c, L + "q_proj.weight").dense();
         w.o_d = dense.at(c, L + "o_proj.weight").dense();
       } else {

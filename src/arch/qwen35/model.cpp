@@ -192,10 +192,12 @@ ModelOptions arch_options(ModelOptions o, bool llama, bool flint) { return arch_
 
 void Model::apply_arch_options(bool llama, bool flint) {
   opt_ = arch_options(opt_, llama, flint, cfg_.muse);
-  // The dense int8 trunk (XEN_MUSE_TRUNK=int8) reads bf16 activations (pf_dense / dense_gemm): W4A8's codes-only
-  // prefill norms would leave pf_xn unwritten for chunks over ~72 rows. No W4 matrices exist on that trunk.
-  if (cfg_.dense_trunk) opt_.prefill_w4_a8 = false;
-  if (llama || flint || cfg_.dense_trunk) k::w4a16_pf_set_a8(false);  // (process-wide)
+  // The dense int8 trunk / hybrid (XEN_MUSE_TRUNK=int8) reads bf16 activations (pf_dense / dense_gemm): W4A8's
+  // codes-only prefill norms would leave pf_xn unwritten. A hybrid keeps W4A8 on for its W4 matrices (pf_codes_only
+  // then runs the norms in full, writing xn and the codes); a fully dense trunk has no W4 matrix left, so turn it off.
+  const bool all_dense = cfg_.dense_trunk && cfg_.dense_all_layers();
+  if (all_dense) opt_.prefill_w4_a8 = false;
+  if (llama || flint || all_dense) k::w4a16_pf_set_a8(false);  // (process-wide)
 }
 
 // The W4A8 body that auto picks: on one card (no two-card sums, so no sends hide the consumer GEMMs) the direct body;
@@ -3064,7 +3066,8 @@ bool Model::pf_codes_only(int m) const {
   // past the short-call rows
   const bool split_cards = cards() == 2 || cards() == k::kWireCardsMax;
   const int part = cards() == k::kWireCardsMax ? m / 4 : m / 2;
-  return k::w4a16_pf_a8() && opt_.prefill_a8_keep.empty() && part > std::max(opt_.prefill_short, 0) + 4 &&
+  // A dense trunk / hybrid matrix reads the bf16 xn (pf_dense): the norms must write it, so no codes-only norms.
+  return k::w4a16_pf_a8() && !cfg_.dense_trunk && opt_.prefill_a8_keep.empty() && part > std::max(opt_.prefill_short, 0) + 4 &&
          (!split_cards || k::pair_split_aligned(cards_[0]->pf_split, m, 4));
 }
 
