@@ -109,6 +109,76 @@ int main(int argc, char **argv) {
   }
   check(checked > 20, "decoded a meaningful set of tensors (" + std::to_string(checked) + ")");
 
+  // Signed int8 + epilogue must reproduce the float reference, and the VNNI pack
+  // must be the layout gemm_int8_m4 reads (round-trips on every DPAS-legal matrix).
+  size_t i8_checked = 0, vnni_checked = 0;
+  for (const auto &kv : manifest.tensors) {
+    const auto &t = kv.second;
+    if (t.kind != "packed" && t.kind != "plain8") continue;
+    const auto ref = fitq2::decode_matrix_rotated(manifest, ck, t);
+    const auto i8 = fitq2::decode_matrix_i8(manifest, ck, t);
+    bool recon = i8.n == t.shape[0] && i8.k == t.shape[1] && ref.size() == i8.w.size();
+    double worst = 0;
+    const float shift = static_cast<float>(i8.centre) - 128.f;
+    for (int64_t r = 0; recon && r < i8.n; ++r) {
+      const float sc = i8.scale[static_cast<size_t>(r)];
+      for (int64_t c = 0; c < i8.k; ++c) {
+        const float got = sc * (static_cast<float>(i8.w[static_cast<size_t>(r * i8.k + c)]) - shift);
+        const float want = ref[static_cast<size_t>(r * i8.k + c)];
+        const double rel = std::fabs(static_cast<double>(got) - want) / std::max(1.0, std::fabs(static_cast<double>(want)));
+        worst = std::max(worst, rel);
+      }
+    }
+    // scale*(q-centre) versus (q-centre)*unit*s_row: same value, one multiply reassociated.
+    check(recon && worst < 1e-6, "int8 reconstructs " + t.name);
+
+    constexpr int m = 4;
+    std::vector<int8_t> a(static_cast<size_t>(m) * static_cast<size_t>(i8.k));
+    for (int r = 0; r < m; ++r)
+      for (int64_t c = 0; c < i8.k; ++c)
+        a[static_cast<size_t>(r) * i8.k + c] = static_cast<int8_t>(((r * 17 + static_cast<int>(c) * 3) % 251) - 120);
+    std::vector<float> y(static_cast<size_t>(m) * static_cast<size_t>(i8.n));
+    fitq2::gemm_i8_epilogue(a.data(), m, i8, y.data());
+    bool gemm_ok = true;
+    for (int r = 0; gemm_ok && r < m; ++r) {
+      for (int64_t col = 0; col < i8.n; ++col) {
+        double acc = 0;
+        for (int64_t c = 0; c < i8.k; ++c)
+          acc += static_cast<double>(a[static_cast<size_t>(r) * i8.k + c]) * static_cast<double>(ref[static_cast<size_t>(col) * i8.k + c]);
+        const double g = y[static_cast<size_t>(r) * i8.n + col];
+        const double tol = 1e-5 * std::max(1.0, std::fabs(acc));
+        if (std::fabs(g - acc) > tol) gemm_ok = false;
+      }
+    }
+    check(gemm_ok, "int8 epilogue gemm " + t.name);
+
+    if (i8.dp_ready()) {
+      const auto packed = fitq2::pack_matrix_vnni(i8);
+      const int ntiles = static_cast<int>(i8.n / 16);
+      const int chunks = static_cast<int>(i8.k / 32);
+      bool round = packed.size() == static_cast<size_t>(chunks) * ntiles * 512;
+      for (int chunk = 0; round && chunk < chunks; ++chunk) {
+        for (int tile = 0; tile < ntiles; ++tile) {
+          const int8_t *block = packed.data() + (static_cast<size_t>(chunk) * ntiles + tile) * 512;
+          for (int lane = 0; lane < 16; ++lane) {
+            const int row = tile * 16 + lane;
+            for (int kk = 0; kk < 32; ++kk) {
+              const int dword = (kk / 4) * 16 + lane;
+              const int8_t got = block[dword * 4 + (kk % 4)];
+              const int8_t want = i8.w[static_cast<size_t>(row) * i8.k + chunk * 32 + kk];
+              if (got != want) round = false;
+            }
+          }
+        }
+      }
+      check(round, "vnni pack " + t.name);
+      ++vnni_checked;
+    }
+    ++i8_checked;
+  }
+  check(i8_checked >= 16, "int8 path covered the code ladder (" + std::to_string(i8_checked) + ")");
+  check(vnni_checked >= 1, "at least one matrix packed for gemm_int8_m4");
+
   // Sharded folder must decode the same logical tensor identically.
   if (fs::exists(vec / "sharded" / "fitq_manifest.json")) {
     const auto sm = fitq2::Manifest::open((vec / "sharded").string());

@@ -7,6 +7,8 @@
 #include <stdexcept>
 #include <string>
 
+#include "xenithium/kernels/pack.hpp"
+
 namespace xenithium::fitq2 {
 
 namespace {
@@ -189,30 +191,40 @@ std::vector<int8_t> decode_signs(const Manifest &m, const model::Checkpoint &ck,
   return out;
 }
 
-std::vector<float> decode_matrix_rotated(const Manifest &m, const model::Checkpoint &ck, const TensorRecord &t) {
+struct Codes {
+  int64_t n = 0, k = 0;
+  double centre = 128.0;
+  double unit = 1.0;
+  std::vector<uint8_t> q;  // [n, k]
+  std::vector<float> s_row;
+};
+
+Codes decode_codes(const Manifest &m, const model::Checkpoint &ck, const TensorRecord &t) {
   if (t.shape.size() != 2) fail(t.name + ": matrix shape is not 2-D");
   const int64_t N = t.shape[0], K = t.shape[1];
   if (N <= 0 || K <= 0 || N % 16 || K % 16) fail(t.name + ": N/K not positive multiples of 16");
   const auto sraw = read_part(m, ck, t, "s_row");
   if (sraw.size() != static_cast<size_t>(N) * 4) fail(t.name + ".s_row is not FP32 [N]");
-  std::vector<float> out(static_cast<size_t>(N * K));
+  Codes out;
+  out.n = N;
+  out.k = K;
+  out.s_row.resize(static_cast<size_t>(N));
+  for (int64_t r = 0; r < N; ++r) out.s_row[static_cast<size_t>(r)] = load_f32(sraw.data() + 4 * r);
+  out.q.resize(static_cast<size_t>(N * K));
   if (t.kind == "plain8") {
     const auto u8 = read_part(m, ck, t, "u8");
     if (u8.size() != static_cast<size_t>(N * K)) fail(t.name + ".u8 size mismatch");
-    for (int64_t r = 0; r < N; ++r) {
-      const float sr = load_f32(sraw.data() + 4 * r);
-      for (int64_t c = 0; c < K; ++c)
-        out[static_cast<size_t>(r * K + c)] = (static_cast<float>(u8[static_cast<size_t>(r * K + c)]) - 128.0f) * sr;
-    }
+    out.q = u8;
+    out.centre = 128.0;
+    out.unit = 1.0;
     return out;
   }
-  if (t.kind != "packed") fail(t.name + ": decode_matrix_rotated needs packed/plain8");
+  if (t.kind != "packed") fail(t.name + ": decode_codes needs packed/plain8");
   const auto ci = code_info(t.code);
   const auto raw = read_part(m, ck, t, "streams");
   const int tiles_n = static_cast<int>(N / 16), tiles_k = static_cast<int>(K / 16);
   const size_t need = static_cast<size_t>(tiles_n) * tiles_k * ci.W * 4;
   if (raw.size() != need) fail(t.name + ".streams size mismatch");
-  std::vector<uint8_t> q(static_cast<size_t>(N * K));
   for (int kt = 0; kt < tiles_k; ++kt) {
     for (int nt = 0; nt < tiles_n; ++nt) {
       const size_t tile = static_cast<size_t>(kt) * tiles_n + nt;
@@ -222,16 +234,25 @@ std::vector<float> decode_matrix_rotated(const Manifest &m, const model::Checkpo
       for (int idx = 0; idx < 256; ++idx) {
         const int row = nt * 16 + idx / 16;
         const int col = kt * 16 + idx % 16;
-        q[static_cast<size_t>(row * K + col)] = qt[static_cast<size_t>(idx)];
+        out.q[static_cast<size_t>(row * K + col)] = qt[static_cast<size_t>(idx)];
       }
     }
   }
-  const float centre = static_cast<float>(ci.centre());
-  for (int64_t r = 0; r < N; ++r) {
-    const float sr = load_f32(sraw.data() + 4 * r);
-    for (int64_t c = 0; c < K; ++c)
-      out[static_cast<size_t>(r * K + c)] =
-          (static_cast<float>(q[static_cast<size_t>(r * K + c)]) - centre) * static_cast<float>(t.unit) * sr;
+  out.centre = ci.centre();
+  out.unit = t.unit;
+  return out;
+}
+
+std::vector<float> decode_matrix_rotated(const Manifest &m, const model::Checkpoint &ck, const TensorRecord &t) {
+  const Codes c = decode_codes(m, ck, t);
+  std::vector<float> out(static_cast<size_t>(c.n * c.k));
+  const float centre = static_cast<float>(c.centre);
+  const float unit = static_cast<float>(c.unit);
+  for (int64_t r = 0; r < c.n; ++r) {
+    const float sr = c.s_row[static_cast<size_t>(r)];
+    for (int64_t col = 0; col < c.k; ++col)
+      out[static_cast<size_t>(r * c.k + col)] =
+          (static_cast<float>(c.q[static_cast<size_t>(r * c.k + col)]) - centre) * unit * sr;
   }
   return out;
 }
@@ -286,6 +307,52 @@ std::vector<float> decode_rows(const Manifest &m, const model::Checkpoint &ck, c
           (static_cast<float>(q[static_cast<size_t>(c)]) - centre) * static_cast<float>(t.unit) * scale[static_cast<size_t>(r)];
   }
   return out;
+}
+
+Int8Matrix decode_matrix_i8(const Manifest &m, const model::Checkpoint &ck, const TensorRecord &t) {
+  const Codes c = decode_codes(m, ck, t);
+  Int8Matrix mat;
+  mat.n = c.n;
+  mat.k = c.k;
+  mat.centre = c.centre;
+  mat.w.resize(c.q.size());
+  mat.scale.resize(static_cast<size_t>(c.n));
+  for (int64_t r = 0; r < c.n; ++r)
+    mat.scale[static_cast<size_t>(r)] = static_cast<float>(c.unit) * c.s_row[static_cast<size_t>(r)];
+  for (size_t i = 0; i < c.q.size(); ++i)
+    mat.w[i] = static_cast<int8_t>(static_cast<int>(c.q[i]) - 128);
+  return mat;
+}
+
+std::vector<int8_t> pack_matrix_vnni(const Int8Matrix &mat) {
+  if (!mat.dp_ready())
+    fail("pack_matrix_vnni needs n % 16 == 0 and k % 32 == 0, got " + std::to_string(mat.n) + "x" +
+         std::to_string(mat.k));
+  std::vector<int8_t> out(static_cast<size_t>(mat.k / 32) * static_cast<size_t>(mat.n / 16) * 512);
+  kernels::pack_weights_vnni(mat.w.data(), static_cast<int>(mat.n), static_cast<int>(mat.k), out.data());
+  return out;
+}
+
+void gemm_i8_epilogue(const int8_t *a, int m, const Int8Matrix &mat, float *y) {
+  if (m < 0) fail("gemm_i8_epilogue: negative m");
+  const int n = static_cast<int>(mat.n), k = static_cast<int>(mat.k);
+  std::vector<int32_t> c(static_cast<size_t>(m) * static_cast<size_t>(n));
+  if (m > 0 && n > 0 && k > 0) kernels::gemm_int8_ref(a, mat.w.data(), m, n, k, c.data());
+  const float shift = static_cast<float>(mat.centre) - 128.f;
+  std::vector<int32_t> sum(static_cast<size_t>(std::max(m, 0)));
+  for (int r = 0; r < m; ++r) {
+    int32_t s = 0;
+    const int8_t *ar = a + static_cast<size_t>(r) * mat.k;
+    for (int64_t col = 0; col < mat.k; ++col) s += ar[col];
+    sum[static_cast<size_t>(r)] = s;
+  }
+  for (int r = 0; r < m; ++r) {
+    const float rs = static_cast<float>(sum[static_cast<size_t>(r)]);
+    for (int col = 0; col < n; ++col) {
+      const float acc = static_cast<float>(c[static_cast<size_t>(r) * n + col]);
+      y[static_cast<size_t>(r) * n + col] = mat.scale[static_cast<size_t>(col)] * (acc - shift * rs);
+    }
+  }
 }
 
 }  // namespace xenithium::fitq2
