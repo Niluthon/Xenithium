@@ -54,7 +54,7 @@ class Checkpoint {
   // Every *.safetensors file in `dir` (sorted by name). When `cross_check_index` and a
   // model.safetensors.index.json exists, every weight_map entry must name a tensor that is
   // in the shard it says (tensors absent from the index, such as side tables, are allowed).
-  static Checkpoint open(const std::string &dir, bool cross_check_index = true);
+  static Checkpoint open(const std::string &dir, bool cross_check_index = true, bool skip_fitq_pads = false);
 
   const std::string &dir() const { return dir_; }
   const std::vector<ShardInfo> &shards() const { return shards_; }

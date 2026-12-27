@@ -16,6 +16,8 @@
 #
 # Archs contribute their sources through src/arch/<id>/sources.cmake (cmake/Xenithium.cmake: xenithium_arch_sources).
 
+option(XENITHIUM_EXPERIMENTAL_FITQ2 "Build the experimental FITQ 2.0 manifest/decoder backend" OFF)
+
 set(XENITHIUM_ARCHS common qwen38 qwen35 llama flint CACHE INTERNAL "arch modules under src/arch/")
 foreach(arch IN LISTS XENITHIUM_ARCHS)
   include(arch/${arch}/sources.cmake)
@@ -63,6 +65,12 @@ add_library(xenithium_model STATIC
   ${XENITHIUM_ARCH_HOST})
 xenithium_host(xenithium_model)
 target_link_libraries(xenithium_model PUBLIC xenithium_util xenithium_settings xenithium_pack Threads::Threads)
+
+if(XENITHIUM_EXPERIMENTAL_FITQ2)
+  add_library(xenithium_fitq2 STATIC fitq2/manifest.cpp fitq2/decode.cpp)
+  xenithium_host(xenithium_fitq2)
+  target_link_libraries(xenithium_fitq2 PUBLIC xenithium_model xenithium_util)
+endif()
 
 # The memory calculator: the memory a machine has (sysman, loaded with dlopen; /proc/meminfo), a load's demand fitted
 # into it, the plan's findings, words and JSON. The server's --plan and every front end use it.
