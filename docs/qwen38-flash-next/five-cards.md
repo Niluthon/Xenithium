@@ -790,6 +790,14 @@ What ran on this branch's head (oneAPI DPC++ 2026.2.0, compute runtime 26.35.397
   bit against a cold run cut there: with MTP on five and four cards, and with DFlash and int8-v4 on five. On a server
   (MTP, 8K chunks), six second turns after images give the same text and log-probabilities from the cache as without
   it (none of the six did before), and the requests that stopped the old build all get their answer.
+- **A segfault in the SYCL runtime from the snapshot inside a call** (2026-12-28): the server stopped with SIGSEGV after
+  3 h 45 min of batches at up to 16 requests, in the runtime's thread pool (`DispatchHostTask` ->
+  `Scheduler::cleanupCommands` -> `GraphBuilder::cleanupCommand`, a command that was freed already). The snapshot's PLE
+  copies named the owners' events, which belong to other cards' queues and so to other SYCL contexts, in their wait
+  lists; oneAPI 2026.2 orders such a pair with a host task on a thread of its own, and that task's cleanup races with
+  the submitting thread's. The call now waits for these events itself; they are done by then. **An event must not cross
+  the cards' contexts.** To count such pairs on a running server: uprobes on libsycl's `Command::connectDepEvent` and
+  `DispatchHostTask::operator()`; both have to stay at 0.
 
 The half conversion in the `wire` gate's host reference is written out (ties to even, subnormals): this host library's
 `sycl::half(float)` is off by one step for about 3 values in 100,000, and the cards' kernels match IEEE.

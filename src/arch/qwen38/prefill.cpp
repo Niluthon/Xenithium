@@ -2305,7 +2305,12 @@ void Model::pf_finish() {
   // order: the position is a multiple of the ring) into every card's buffer; snap_take() stores it.
   if (R.snap >= 0 && R.snap_ple_rows == k::kPleRing && (!mtp_ || R.snap_mtp) && (!dflash_ || R.snap_df)) {
     const size_t ring_bytes = static_cast<size_t>(k::kPleRing) * ps_.shape.width() * sizeof(bf16);
-    for (int c = 0; c < nc_; ++c) cap_ev_[c] = fab_.compute(c).memcpy(cap_piece(c, 4, -1), cap_ple_host_, ring_bytes, R.snap_ple_ev);
+    // The owners' copies to the host are waited for here, not named in the copies' wait lists: an event of another card's
+    // queue is one of another SYCL context, and the runtime (oneAPI 2026.2) orders such a pair with a host task on a
+    // thread of its own, whose cleanup races with this thread's next launches (GraphBuilder::cleanupCommand reads a freed
+    // command: the server's segfault of 2026-12-27). They are done by now: the head's wait above drained every queue.
+    for (sycl::event &e : R.snap_ple_ev) e.wait();
+    for (int c = 0; c < nc_; ++c) cap_ev_[c] = fab_.compute(c).memcpy(cap_piece(c, 4, -1), cap_ple_host_, ring_bytes);
     capt_ = Capture{true, R.slot, R.snap_par, R.snap, sq.rope_delta, R.snap_ple, sq.df_from, R.mr_snap};
   }
   if (steer_ && next_after < 0) steer_->track.prompt_row(R.slot, {steer_->route_pin, static_cast<size_t>(W)});  // (the head's wait is behind)
