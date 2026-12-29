@@ -14,8 +14,9 @@
 
 namespace xenithium::bench {
 
-// What a parameter's value looks like, as its default is written: a number ("2", "1.5"), numbers separated by commas
+// What a parameter's value looks like, as its default is written: a number ("2", "1.5", "30k"), numbers separated by commas
 // ("1,4,8"), or text ("code", "auto", "" for a list of names).
+// Optional suffix: accepts k/m/g suffix for 1000-based multiplier, or K/M/G for 1024-based multiplier.
 enum class ParamForm { number, numbers, text };
 
 // Whether a number (or a list of numbers) may have a fractional part: a rate, a duration or a percentage says so; every

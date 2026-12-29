@@ -5,6 +5,10 @@ exists). The server reads the file itself (plain `KEY=value` lines, no shell: qu
 `~` and `$HOME` are understood) and uses the defaults below for anything not set there. Arguments given to the script
 are appended to the server's command line, so a flag passed by hand wins over the file.
 
+Numbers in flags, the environment and the file may carry a suffix: `k`/`m`/`g` are 1000-based (1k = 1000, 1m = 1,000,000,
+1g = 1,000,000,000) and `K`/`M`/`G` are 1024-based (1K = 1024, 1M = 1,048,576, 1G = 1,073,741,824): `--context 256K` is
+262144, `--kv-pool-tokens 4M` is 4194304, and reals take them too (`1.5K` = 1536).
+
 - `SERVE_DRY_RUN=1 scripts/start-server.sh` prints the command without starting anything (`xenithium-server --settings
   FILE --print-command`): every flag at its resolved value, in the order of the tables below.
 - `xenithium-server --settings FILE --explain` prints where each value that is not its default comes from (a file and

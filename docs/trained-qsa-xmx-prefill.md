@@ -34,6 +34,8 @@ build/xenithium-server --model /path/to/compatible/swift --drafter 1 \
   --prefix-live 0 --prefill-select 0 --attn-select 0
 ```
 
+Note: large numbers can be specified with k/m/g/K/M/G suffixes, eg 32K instead of 32768; 256K instead of 262144.
+
 Use the same frozen native prompt IDs, greedy settings and output limit in both arms. An eligible chunk emits `trained QSA prefill submitted:` per rank and trained layer with `scorer=bf16-xmx8x16` and `fa=k8v4-i8-fast-masked-union`. Measure model-call prefill separately from HTTP time to first token. Check actual cached-token counts; enabling a cache does not make a cold request a hit.
 
 ## Evidence and limits
