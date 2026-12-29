@@ -97,6 +97,22 @@ struct Config {
   float muse_logit_cap = 0.f;  // 20 * tanh(logits / 20) after the Muse lm_head
   float muse_out_mult = 1.f;   // logit multiplier before the cap (0.196116...)
   float muse_final_eps = 0.f;  // the plain final norm's eps (1e-8)
+  // Muse int8 trunk / hybrid (XEN_MUSE_TRUNK=int8[:sel]): the selected trunk Linears load as dense int8 per-row
+  // matrices (Store::i8, quantized at load from the BF16 .weight tensors) instead of GPTQ int4 g128 W4; the rest stay
+  // W4 from the same checkpoint (a hybrid checkpoint carries both). Vision stays BF16. dense_layer[l] bits: 1 attention
+  // (q/k/v/gate/o), 2 MLP gate|up, 4 MLP down.
+  static constexpr uint8_t kDenseAttn = 1, kDenseMlpGu = 2, kDenseMlpDown = 4;
+  bool dense_trunk = false;            // any dense bit is set
+  std::vector<uint8_t> dense_layer;    // one mask per layer
+  bool dense_attn_layer(int l) const { return l >= 0 && l < static_cast<int>(dense_layer.size()) && (dense_layer[static_cast<size_t>(l)] & kDenseAttn); }
+  bool dense_mlp_gu_layer(int l) const { return l >= 0 && l < static_cast<int>(dense_layer.size()) && (dense_layer[static_cast<size_t>(l)] & kDenseMlpGu); }
+  bool dense_mlp_down_layer(int l) const { return l >= 0 && l < static_cast<int>(dense_layer.size()) && (dense_layer[static_cast<size_t>(l)] & kDenseMlpDown); }
+  bool dense_all_layers() const {  // every trunk matrix dense: no W4 trunk matrices left
+    if (!dense_trunk) return false;
+    for (const uint8_t b : dense_layer)
+      if ((b & (kDenseAttn | kDenseMlpGu | kDenseMlpDown)) != (kDenseAttn | kDenseMlpGu | kDenseMlpDown)) return false;
+    return true;
+  }
   std::vector<bool> sliding, moe;
   int window = 0;
   int experts = 0, topk = 0, moe_inter = 0, shared_inter = 0;

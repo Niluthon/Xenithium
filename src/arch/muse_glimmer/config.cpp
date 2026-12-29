@@ -3,6 +3,7 @@
 #include "xenithium/arch/muse_glimmer/arch.hpp"
 
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -68,6 +69,62 @@ Config Config::parse(const model::ModelConfig &mc) {
   c.runtime.muse_logit_cap = static_cast<float>(softcap);
   c.runtime.muse_out_mult = static_cast<float>(multiplier);
   c.runtime.muse_final_eps = static_cast<float>(post_eps);
+  {
+    // XEN_MUSE_TRUNK=int8[:sel], sel = '+' separated: attn (q/k/v/gate/o), mlp (gate|up + down), gateup, down, all,
+    // layers=A-B,C (default all layers). "int8" / "int8:all" = every trunk matrix dense. Family tokens default to all
+    // when only layers= is given.
+    const char *trunk = std::getenv("XEN_MUSE_TRUNK");
+    const std::string tv = trunk ? trunk : "";
+    if (tv == "int8" || tv.rfind("int8:", 0) == 0) {
+      bool attn = false, gu = false, dn = false, family_given = false;
+      std::vector<bool> sel(static_cast<size_t>(layers), true);
+      if (tv.rfind("int8:", 0) == 0) {
+        bool layers_given = false;
+        const std::string s = tv.substr(5);
+        size_t p = 0;
+        while (p <= s.size()) {
+          const size_t q = s.find('+', p);
+          const std::string tok = s.substr(p, q == std::string::npos ? std::string::npos : q - p);
+          if (tok == "all") attn = gu = dn = family_given = true;
+          else if (tok == "attn") attn = family_given = true;
+          else if (tok == "mlp") gu = dn = family_given = true;
+          else if (tok == "gateup") gu = family_given = true;
+          else if (tok == "down") dn = family_given = true;
+          else if (tok.rfind("layers=", 0) == 0) {
+            sel.assign(static_cast<size_t>(layers), false);
+            layers_given = true;
+            const std::string ls = tok.substr(7);
+            size_t a = 0;
+            while (a <= ls.size()) {
+              const size_t b = ls.find(',', a);
+              const std::string r = ls.substr(a, b == std::string::npos ? std::string::npos : b - a);
+              if (!r.empty()) {
+                const size_t dash = r.find('-');
+                const int lo = std::stoi(dash == std::string::npos ? r : r.substr(0, dash));
+                const int hi = dash == std::string::npos ? lo : std::stoi(r.substr(dash + 1));
+                if (lo < 0 || hi < lo || hi >= layers) invariant("XEN_MUSE_TRUNK layers range " + r);
+                for (int l = lo; l <= hi; ++l) sel[static_cast<size_t>(l)] = true;
+              }
+              if (b == std::string::npos) break;
+              a = b + 1;
+            }
+          } else if (!tok.empty()) {
+            invariant("XEN_MUSE_TRUNK: unknown selector '" + tok + "'");
+          }
+          if (q == std::string::npos) break;
+          p = q + 1;
+        }
+        if (!layers_given) sel.assign(static_cast<size_t>(layers), true);
+      }
+      if (!family_given) attn = gu = dn = true;
+      const uint8_t bits = static_cast<uint8_t>((attn ? c.runtime.kDenseAttn : 0) | (gu ? c.runtime.kDenseMlpGu : 0) |
+                                                (dn ? c.runtime.kDenseMlpDown : 0));
+      c.runtime.dense_layer.assign(static_cast<size_t>(layers), 0);
+      for (int l = 0; l < layers; ++l)
+        if (sel[static_cast<size_t>(l)]) c.runtime.dense_layer[static_cast<size_t>(l)] = bits;
+      for (const uint8_t v : c.runtime.dense_layer) c.runtime.dense_trunk = c.runtime.dense_trunk || v != 0;
+    }
+  }
   for (int l = 0; l < layers; ++l) {
     const auto &kind = types->arr[static_cast<size_t>(l)];
     const auto &theta = thetas->arr[static_cast<size_t>(l)];

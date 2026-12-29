@@ -5,6 +5,7 @@
 #include <string>
 
 #include "xenithium/kernels/gemm/onednn_pf.hpp"
+#include "xenithium/kernels/gemm/pf_dense.hpp"
 #include "xenithium/kernels/gemm/w4a16_gemm.hpp"
 
 namespace xenithium::arch::qwen35 {
@@ -181,7 +182,8 @@ void Mlp::gate_up_unfused(int c, int lo, int rows, const bf16 *x, const MlpWeigh
   if (!r.gu) r.gu = alloc_rows_gate_up(c);
   const bf16 *xr = x + static_cast<size_t>(lo) * hidden_;
   float *gu = r.gu + static_cast<size_t>(lo) * gate_up_n;
-  ev.gu = kernels::w4a16_gemm_pf(q, rows, xr, hidden_, w.gate_up.w, w.gate_up.scales, gu, gate_up_n, gate_up_n, hidden_);
+  if (w.gate_up_dense()) ev.gu = kernels::pf_dense(q, rows, w.gate_up_d, xr, hidden_, kernels::PfOut{gu, nullptr, gate_up_n});
+  else ev.gu = kernels::w4a16_gemm_pf(q, rows, xr, hidden_, w.gate_up.w, w.gate_up.scales, gu, gate_up_n, gate_up_n, hidden_);
   if (w.lora)
     for (const kernels::LoraModule *lm : {&w.lora->gate, &w.lora->up})  // up's out_off is ipc: its half of the row
       if (lm->present()) ev.gu = kernels::lora_apply(q, rows, xr, *lm, gu, gate_up_n, *w.lora->scratch);
@@ -191,7 +193,7 @@ void Mlp::gate_up_unfused(int c, int lo, int rows, const bf16 *x, const MlpWeigh
 
 void Mlp::gate_up_rows(int c, int lo, int rows, const bf16 *x, const MlpWeights &w) {
   if (lo < 0 || rows < 1 || lo + rows > rows_max_) throw std::invalid_argument("qwen35 mlp: gate_up_rows past reserve_rows");
-  if (w.lora && w.lora->gate_up()) return gate_up_unfused(c, lo, rows, x, w);  // the deltas need the fp32 gate | up
+  if (w.gate_up_dense() || (w.lora && w.lora->gate_up())) return gate_up_unfused(c, lo, rows, x, w);  // the dense path / the deltas need the fp32 gate | up
   Rows &r = rows_[static_cast<size_t>(c)];
   const int ipc = this->ipc(c);
   // h's only reader is down (run_rows): on W4A8 it takes the codes. A down delta reads the bf16 h: written in full then.
@@ -221,6 +223,8 @@ void Mlp::run_rows(int m, const std::vector<const bf16 *> &x, const std::vector<
     const bool dn_lora = lora && lora->down.present();
     if (gu_ready) {
       // h filled by gate_up_rows (its gate | up deltas applied there)
+    } else if (w[c].gate_up_dense()) {
+      gate_up_unfused(static_cast<int>(c), 0, m, x[c], w[c]);
     } else if (fused && !gu_lora) {
       // h's only reader is down below; on W4A8 it takes the codes (a split down starts at the cards' boundaries: codes are
       // found from a row that is a multiple of 4). A down delta reads the bf16 h: written in full then.
@@ -234,6 +238,9 @@ void Mlp::run_rows(int m, const std::vector<const bf16 *> &x, const std::vector<
     }
     float *const part = r.part + static_cast<size_t>(rows_off_) * hidden_;  // (a prefill lane's rows: set_rows_offset)
     auto down = [&](int lo, int rows) {
+      if (w[c].down_dense())
+        return kernels::pf_dense(q, rows, w[c].down_d, r.h + static_cast<size_t>(lo) * ipc, ipc,
+                                 kernels::PfOut{part + static_cast<size_t>(lo) * hidden_, nullptr, hidden_});
       return kernels::w4a16_gemm_pf(q, rows, r.h + static_cast<size_t>(lo) * ipc, ipc, w[c].down.w, w[c].down.scales, part + static_cast<size_t>(lo) * hidden_,
                                     hidden_, hidden_, ipc);
     };
@@ -274,17 +281,25 @@ void Mlp::run_rows(int m, const std::vector<const bf16 *> &x, const std::vector<
 MlpWeights Mlp::weights(const load::DenseStore &dense, int card, int layer) const {
   const std::string P = cfg_.prefix + "layers." + std::to_string(layer) + ".mlp.";
   MlpWeights w;
-  w.gate_up = dense.at(card, cfg_.packed_name(P + "gate_proj")).w4();
-  w.down = dense.at(card, cfg_.packed_name(P + "down_proj")).w4();
+  if (cfg_.dense_mlp_gu_layer(layer)) w.gate_up_d = dense.at(card, P + "gate_proj.weight").dense();
+  else w.gate_up = dense.at(card, cfg_.packed_name(P + "gate_proj")).w4();
+  if (cfg_.dense_mlp_down_layer(layer)) w.down_d = dense.at(card, P + "down_proj.weight").dense();
+  else w.down = dense.at(card, cfg_.packed_name(P + "down_proj")).w4();
   return w;
 }
 
 void Mlp::check_slices(const std::vector<MlpWeights> &w) const {
   for (size_t c = 0; c < w.size(); ++c) {
     const int ipc = this->ipc(static_cast<int>(c));
-    if (w[c].gate_up.n == 2 * ipc && w[c].gate_up.k == hidden_ && w[c].down.n == hidden_ && w[c].down.k == ipc) continue;
-    throw std::invalid_argument("qwen35 mlp: card " + std::to_string(c) + " holds gate | up " + shape_text(w[c].gate_up.n, w[c].gate_up.k) + " and down " +
-                                shape_text(w[c].down.n, w[c].down.k) + ", its " + std::to_string(ipc) + " columns of " + mlp_columns_text(columns_) + " need " +
+    const bool gu_ok = w[c].gate_up_dense() ? (w[c].gate_up_d.n == 2 * ipc && w[c].gate_up_d.k == hidden_)
+                                            : (w[c].gate_up.n == 2 * ipc && w[c].gate_up.k == hidden_);
+    const bool dn_ok = w[c].down_dense() ? (w[c].down_d.n == hidden_ && w[c].down_d.k == ipc)
+                                         : (w[c].down.n == hidden_ && w[c].down.k == ipc);
+    if (gu_ok && dn_ok) continue;
+    const int gn = w[c].gate_up_dense() ? w[c].gate_up_d.n : w[c].gate_up.n, gk = w[c].gate_up_dense() ? w[c].gate_up_d.k : w[c].gate_up.k;
+    const int dn = w[c].down_dense() ? w[c].down_d.n : w[c].down.n, dk = w[c].down_dense() ? w[c].down_d.k : w[c].down.k;
+    throw std::invalid_argument("qwen35 mlp: card " + std::to_string(c) + " holds gate | up " + shape_text(gn, gk) + " and down " +
+                                shape_text(dn, dk) + ", its " + std::to_string(ipc) + " columns of " + mlp_columns_text(columns_) + " need " +
                                 shape_text(2 * ipc, hidden_) + " and " + shape_text(hidden_, ipc) + " (load the store's plan with the same columns: stamp_mlp_columns)");
   }
 }
@@ -300,7 +315,10 @@ void Mlp::run(int rows, const std::vector<const bf16 *> &x, const std::vector<Ml
     const int ipc = this->ipc(static_cast<int>(c));
     const int gate_up_ks = gu_ksplit > 0 ? gu_ksplit : gate_up_step_ksplit(static_cast<int>(c));
     const MlpLora *lora = w[c].lora;
-    if (fused_ && !(lora && lora->gate_up())) {  // swiglu in the gate|up epilogue (same bits); a LoRA gate | up needs the fp32 gu
+    if (w[c].gate_up_dense()) {
+      ev_[c].gu = kernels::dense_gemm(q, rows, x[c], w[c].gate_up_d, k.gu, gate_up_ks);
+      ev_[c].silu = kernels::swiglu(q, rows, ipc, k.gu, k.h);
+    } else if (fused_ && !(lora && lora->gate_up())) {  // swiglu in the gate|up epilogue (same bits); a LoRA gate | up needs the fp32 gu
       ev_[c].gu = ev_[c].silu = kernels::w4a16_gemm_rows_swiglu(q, rows, x[c], w[c].gate_up.w, w[c].gate_up.scales, k.silu, k.h, ipc, hidden_, gate_up_ks);
     } else {
       ev_[c].gu = kernels::w4a16_gemm_rows(q, rows, x[c], w[c].gate_up.w, w[c].gate_up.scales, k.gu, 2 * ipc, hidden_, gate_up_ks);
@@ -309,8 +327,12 @@ void Mlp::run(int rows, const std::vector<const bf16 *> &x, const std::vector<Ml
           if (lm->present()) ev_[c].gu = kernels::lora_apply(q, rows, x[c], *lm, k.gu, 2 * ipc, *lora->scratch);
       ev_[c].silu = kernels::swiglu(q, rows, ipc, k.gu, k.h);
     }
-    ev_[c].down = kernels::w4a16_gemm_rows(q, rows, k.h, w[c].down.w, w[c].down.scales, k.part, hidden_, ipc, dn_ksplit);
-    if (lora && lora->down.present()) ev_[c].down = kernels::lora_apply(q, rows, k.h, lora->down, k.part, hidden_, *lora->scratch);  // before the reduce
+    if (w[c].down_dense())
+      ev_[c].down = kernels::dense_gemm(q, rows, k.h, w[c].down_d, k.part, dn_ksplit);
+    else {
+      ev_[c].down = kernels::w4a16_gemm_rows(q, rows, k.h, w[c].down.w, w[c].down.scales, k.part, hidden_, ipc, dn_ksplit);
+      if (lora && lora->down.present()) ev_[c].down = kernels::lora_apply(q, rows, k.h, lora->down, k.part, hidden_, *lora->scratch);  // before the reduce
+    }
     ev_[c].reduce = kernels::pair_reduce(q, rows, hidden_, k.part, C > 1 ? &k.wire : nullptr, parity_, k.out);
   }
   parity_ ^= 1;

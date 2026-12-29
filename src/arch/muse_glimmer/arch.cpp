@@ -94,30 +94,36 @@ class Muse final : public model::Arch {
       for (int64_t n : shape)
         if (t->shape[i++] != n) bad.push_back(name + ": unexpected shape");
     };
-    if (!c_.quantized) bad.push_back("checkpoint has no quantization_config (need GPTQ int4 g128 symmetric)");
+    const bool dense = c_.runtime.dense_trunk;
+    if (!c_.quantized && !dense) bad.push_back("checkpoint has no quantization_config (need GPTQ int4 g128 symmetric, or XEN_MUSE_TRUNK=int8 on the BF16 source)");
     const auto &r = c_.runtime;
     const int64_t H = r.hidden, I = r.inter, QD = static_cast<int64_t>(r.q_heads) * r.head_dim,
                   KD = static_cast<int64_t>(r.kv_heads) * r.head_dim;
     want("model.language_model.embed_tokens.weight", {DType::f16, DType::bf16}, {r.vocab, H});
     want("model.language_model.norm.weight", {DType::f16, DType::bf16}, {H});
     want("lm_head.weight", {DType::f16, DType::bf16}, {r.vocab, H});
-    auto want_w4 = [&](const std::string &module, int64_t n, int64_t k) {
+    auto want_w4 = [&](const std::string &module, int64_t n, int64_t k, bool is_dense) {
+      if (is_dense) {
+        want(module + ".weight", {DType::f16, DType::bf16}, {n, k});
+        return;
+      }
       want(module + ".qweight", {DType::i32}, {k / 8, n});
       want(module + ".scales", {DType::f16}, {k / 128, n});
       want(module + ".qzeros", {DType::i32}, {k / 128, n / 8});
     };
     for (int l = 0; l < r.layers; ++l) {
+      const bool da = r.dense_attn_layer(l), dgu = r.dense_mlp_gu_layer(l), ddn = r.dense_mlp_down_layer(l);
       for (const char *norm : {"input_layernorm.weight", "post_attention_layernorm.weight",
                                "pre_feedforward_layernorm.weight", "post_feedforward_layernorm.weight"})
         want(L(l, norm), {DType::f16, DType::bf16}, {H});
-      want_w4(L(l, "self_attn.q_proj"), QD, H);
-      want_w4(L(l, "self_attn.k_proj"), KD, H);
-      want_w4(L(l, "self_attn.v_proj"), KD, H);
-      want_w4(L(l, "self_attn.o_proj"), H, QD);
-      want_w4(L(l, "self_attn.gate_proj"), QD, H);  // separate per-head output gate
-      want_w4(L(l, "mlp.gate_proj"), I, H);
-      want_w4(L(l, "mlp.up_proj"), I, H);
-      want_w4(L(l, "mlp.down_proj"), H, I);
+      want_w4(L(l, "self_attn.q_proj"), QD, H, da);
+      want_w4(L(l, "self_attn.k_proj"), KD, H, da);
+      want_w4(L(l, "self_attn.v_proj"), KD, H, da);
+      want_w4(L(l, "self_attn.o_proj"), H, QD, da);
+      want_w4(L(l, "self_attn.gate_proj"), QD, H, da);  // separate per-head output gate
+      want_w4(L(l, "mlp.gate_proj"), I, H, dgu);
+      want_w4(L(l, "mlp.up_proj"), I, H, dgu);
+      want_w4(L(l, "mlp.down_proj"), H, I, ddn);
     }
     if (c_.vision_layers) {
       want("model.vision_tower.patch_embedder.patch_embedding.weight", {DType::f16, DType::bf16},
@@ -162,7 +168,8 @@ class Muse final : public model::Arch {
                       "every dense Linear is read each step (TP over the cards)"});
     b.rows.push_back({"KV cache", kv_resident, kv_resident,
                       "13 full-attention pool + 39 sliding rings of 2048; dense attention reads every held token"});
-    b.notes.push_back("int4 g128 symmetric GPTQ weights; vision tower resident on card 0 / last card");
+    b.notes.push_back(c_.runtime.dense_trunk ? "int8 per-row dense trunk (BF16 source, quantized at load); vision tower resident on card 0 / last card"
+                                             : "int4 g128 symmetric GPTQ weights; vision tower resident on card 0 / last card");
     b.notes.push_back("sliding-window rings are separate from the full-attention pool (phase 3)");
     double resident = 0, step = 0;
     for (const auto &row : b.rows) {
@@ -202,17 +209,34 @@ class Muse final : public model::Arch {
       for (const char *norm : {"input_layernorm.weight", "post_attention_layernorm.weight",
                                "pre_feedforward_layernorm.weight", "post_feedforward_layernorm.weight"})
         add(L(l, norm), S::Split::replicate, S::Store::raw, Component::norm, l);
-      // The kernels read one W4 matrix per attention layer: q | k | v | gate rows. Append k / v / gate to
-      // q_proj (as qwen35 appends k / v) so the separate gate_proj needs no second GEMM or scratch area.
-      add(L(l, "self_attn.q_proj.qweight"), S::Split::rows, S::Store::w4, Component::attention, l);
-      append({L(l, "self_attn.k_proj.qweight"), L(l, "self_attn.v_proj.qweight"), L(l, "self_attn.gate_proj.qweight")});
-      // on more cards than kv heads (TP4) k and v go by kv head (cards 2h, 2h + 1: kv head h whole), the gate as q: the
-      // card's q heads
-      out.back().append_heads_each = {c_.runtime.kv_heads, c_.runtime.kv_heads, 0};
-      add(L(l, "self_attn.o_proj.qweight"), S::Split::cols, S::Store::w4, Component::attention, l);
-      add(L(l, "mlp.gate_proj.qweight"), S::Split::rows, S::Store::w4, Component::dense_mlp, l);
-      append({L(l, "mlp.up_proj.qweight")});
-      add(L(l, "mlp.down_proj.qweight"), S::Split::cols, S::Store::w4, Component::dense_mlp, l);
+      // Per-layer hybrid: selected matrices are dense int8 per-row from the checkpoint's BF16 .weight tensors, the
+      // rest the GPTQ int4 g128 W4 matrices. The row layouts are the same: q | k | v | gate (attn) and gate | up (MLP).
+      // The kernels read one matrix per attention layer: append k / v / gate to q_proj (as qwen35 appends k / v) so the
+      // separate gate_proj needs no second GEMM or scratch area.
+      if (c_.runtime.dense_attn_layer(l)) {
+        add(L(l, "self_attn.q_proj.weight"), S::Split::rows, S::Store::i8, Component::attention, l);
+        append({L(l, "self_attn.k_proj.weight"), L(l, "self_attn.v_proj.weight"), L(l, "self_attn.gate_proj.weight")});
+        // on more cards than kv heads (TP4) k and v go by kv head (cards 2h, 2h + 1: kv head h whole), the gate as q:
+        // the card's q heads
+        out.back().append_heads_each = {c_.runtime.kv_heads, c_.runtime.kv_heads, 0};
+        add(L(l, "self_attn.o_proj.weight"), S::Split::cols, S::Store::i8, Component::attention, l);
+      } else {
+        add(L(l, "self_attn.q_proj.qweight"), S::Split::rows, S::Store::w4, Component::attention, l);
+        append({L(l, "self_attn.k_proj.qweight"), L(l, "self_attn.v_proj.qweight"), L(l, "self_attn.gate_proj.qweight")});
+        out.back().append_heads_each = {c_.runtime.kv_heads, c_.runtime.kv_heads, 0};
+        add(L(l, "self_attn.o_proj.qweight"), S::Split::cols, S::Store::w4, Component::attention, l);
+      }
+      if (c_.runtime.dense_mlp_gu_layer(l)) {
+        add(L(l, "mlp.gate_proj.weight"), S::Split::rows, S::Store::i8, Component::dense_mlp, l);
+        append({L(l, "mlp.up_proj.weight")});
+      } else {
+        add(L(l, "mlp.gate_proj.qweight"), S::Split::rows, S::Store::w4, Component::dense_mlp, l);
+        append({L(l, "mlp.up_proj.qweight")});
+      }
+      if (c_.runtime.dense_mlp_down_layer(l))
+        add(L(l, "mlp.down_proj.weight"), S::Split::cols, S::Store::i8, Component::dense_mlp, l);
+      else
+        add(L(l, "mlp.down_proj.qweight"), S::Split::cols, S::Store::w4, Component::dense_mlp, l);
     }
     return out;
   }

@@ -192,7 +192,12 @@ ModelOptions arch_options(ModelOptions o, bool llama, bool flint) { return arch_
 
 void Model::apply_arch_options(bool llama, bool flint) {
   opt_ = arch_options(opt_, llama, flint, cfg_.muse);
-  if (llama || flint) k::w4a16_pf_set_a8(false);  // (process-wide)
+  // The dense int8 trunk / hybrid (XEN_MUSE_TRUNK=int8) reads bf16 activations (pf_dense / dense_gemm): W4A8's
+  // codes-only prefill norms would leave pf_xn unwritten. A hybrid keeps W4A8 on for its W4 matrices (pf_codes_only
+  // then runs the norms in full, writing xn and the codes); a fully dense trunk has no W4 matrix left, so turn it off.
+  const bool all_dense = cfg_.dense_trunk && cfg_.dense_all_layers();
+  if (all_dense) opt_.prefill_w4_a8 = false;
+  if (llama || flint || all_dense) k::w4a16_pf_set_a8(false);  // (process-wide)
 }
 
 // The W4A8 body that auto picks: on one card (no two-card sums, so no sends hide the consumer GEMMs) the direct body;
@@ -3061,7 +3066,8 @@ bool Model::pf_codes_only(int m) const {
   // past the short-call rows
   const bool split_cards = cards() == 2 || cards() == k::kWireCardsMax;
   const int part = cards() == k::kWireCardsMax ? m / 4 : m / 2;
-  return k::w4a16_pf_a8() && opt_.prefill_a8_keep.empty() && part > std::max(opt_.prefill_short, 0) + 4 &&
+  // A dense trunk / hybrid matrix reads the bf16 xn (pf_dense): the norms must write it, so no codes-only norms.
+  return k::w4a16_pf_a8() && !cfg_.dense_trunk && opt_.prefill_a8_keep.empty() && part > std::max(opt_.prefill_short, 0) + 4 &&
          (!split_cards || k::pair_split_aligned(cards_[0]->pf_split, m, 4));
 }
 
@@ -3824,9 +3830,14 @@ bool Model::pf_step(int layers) {
       if (pre_in && full) {
         const k::GqaWeights &w = attn_.w[c][l];
         proj = [&](int lo, int hi) {
-          k::w4a16_gemm_pf(q, hi - lo, cd.pf_xn + static_cast<size_t>(lo) * H, H, w.qkv.w, w.qkv.scales, cd.pf_gqa.y + static_cast<size_t>(lo) * w.qkv.n, w.qkv.n,
-                           w.qkv.n, w.qkv.k);
-          k::gqa_lora_qkv(q, hi - lo, cd.pf_xn + static_cast<size_t>(lo) * H, w, cd.pf_gqa.y + static_cast<size_t>(lo) * w.qkv.n);
+          const int qn = w.qkv_n();
+          if (w.dense())
+            k::pf_dense(q, hi - lo, w.qkv_d, cd.pf_xn + static_cast<size_t>(lo) * H, H,
+                        k::PfOut{cd.pf_gqa.y + static_cast<size_t>(lo) * qn, nullptr, qn});
+          else
+            k::w4a16_gemm_pf(q, hi - lo, cd.pf_xn + static_cast<size_t>(lo) * H, H, w.qkv.w, w.qkv.scales, cd.pf_gqa.y + static_cast<size_t>(lo) * w.qkv.n,
+                             w.qkv.n, w.qkv.n, w.qkv.k);
+          k::gqa_lora_qkv(q, hi - lo, cd.pf_xn + static_cast<size_t>(lo) * H, w, cd.pf_gqa.y + static_cast<size_t>(lo) * qn);
           if (prep_early) {
             k::GqaShape as = attn_.shape_of(static_cast<int>(c), l);
             if (pf_.rope_rows) as.rope_rows = cd.pf_rope;
@@ -3881,13 +3892,15 @@ bool Model::pf_step(int layers) {
         if (multi) {  // q|k|v and o over all rows, the K / V writes and the attention per segment
           auto &q = fab_.compute(c);
           const k::GqaWeights &w = attn_.w[c][l];
-          k::w4a16_gemm_pf(q, m, cd.pf_xn, H, w.qkv.w, w.qkv.scales, cd.pf_gqa.y, w.qkv.n, w.qkv.n, w.qkv.k);
+          const int qn = w.qkv_n();
+          if (w.dense()) k::pf_dense(q, m, w.qkv_d, cd.pf_xn, H, k::PfOut{cd.pf_gqa.y, nullptr, qn});
+          else k::w4a16_gemm_pf(q, m, cd.pf_xn, H, w.qkv.w, w.qkv.scales, cd.pf_gqa.y, w.qkv.n, w.qkv.n, w.qkv.k);
           k::gqa_lora_qkv(q, m, cd.pf_xn, w, cd.pf_gqa.y);
           for (const auto &sg : pf_.segs) {
             const size_t r0 = static_cast<size_t>(sg.row0);
             k::GqaRowsScratch ss = cd.pf_gqa;
             ss.qkv_ready = true, ss.o_later = true;
-            ss.y += r0 * static_cast<size_t>(w.qkv.n);
+            ss.y += r0 * static_cast<size_t>(qn);
             ss.attn += r0 * static_cast<size_t>(ash.o_k());
             k::GqaShape as = ash;
             as.rope_rows = sg.rope ? cd.pf_rope + r0 * static_cast<size_t>(ash.rot) : nullptr;  // (a zero delta: the rope by position)
@@ -3937,7 +3950,7 @@ bool Model::pf_step(int layers) {
           if (lh == 1) {
             const int ci = static_cast<int>(c);
             const k::GqaShape ash = attn_.shape_of(ci, l);
-            const size_t qn = static_cast<size_t>(attn_.w[c][l].qkv.n), ok = static_cast<size_t>(ash.o_k()), M = static_cast<size_t>(m);
+            const size_t qn = static_cast<size_t>(attn_.w[c][l].qkv_n()), ok = static_cast<size_t>(ash.o_k()), M = static_cast<size_t>(m);
             lh_hash(ci, l, "attn.qkv", 1, cd.pf_gqa.y, M * qn * 4, qn * 4);
             lh_hash(ci, l, "attn.q", 0, cd.pf_gqa.q, M * ok * 2, ok * 2);
             lh_hash(ci, l, "attn.o", 0, cd.pf_gqa.attn, M * ok * 2, ok * 2);
