@@ -854,6 +854,36 @@ int main(int argc, char **argv) {
     }
   }
 
+  // Gemma 4 (arch gemma4): its parser, and each checkpoint's own template (the 26B-A4B and the 31B ship different ones).
+  size_t g4_parser = 0;
+  {
+    json::Value g;
+    auto fg = text::open_chat_format("gemma4");
+    if (check(fg != nullptr, "open_chat_format(gemma4)") && load_golden(default_golden("chat_golden_gemma4.json"), g)) {
+      for (const auto &c : g.get_array("parser")->arr) parser_case(*fg, c), ++g4_parser;
+      g_no_tool_calls = false;
+      std::string note;
+      check(text::open_chat_format("gemma4", "/nonexistent", "auto", &note) == nullptr, "gemma4 without a chat template is refused: " + note);
+      check(text::open_chat_format("gemma4", "/nonexistent", "builtin", &note) == nullptr, "gemma4 has no built-in renderer: " + note);
+      check(fg->exclude_tools_on_none(), "gemma4: tool_choice none renders no tools");
+      const char *home = std::getenv("HOME");
+      const std::string models = std::getenv("XENITHIUM_MODELS") ? std::getenv("XENITHIUM_MODELS") : std::string(home ? home : "") + "/models";
+      for (const auto &[which, sub] : {std::pair<std::string, std::string>{"26b", "gemma4-26b-a4b-qat-w4a16"}, {"31b", "gemma4-31b-qat-w4a16"}}) {
+        const std::string dir = models + "/" + sub;
+        if (!std::ifstream(dir + "/chat_template.jinja")) {
+          std::printf("chat: [SKIP] jinja gemma4: %s not present\n", dir.c_str());
+          continue;
+        }
+        auto jf = text::open_chat_format("gemma4", dir, "auto", &note);
+        if (!check(jf != nullptr, "jinja gemma4 " + which + ": " + note)) continue;
+        for (const auto &c : g.get_array("render")->arr)
+          if (*c.get_string("template") == which) render_case(*jf, c), ++jinja_cases;
+      }
+    } else {
+      check(false, "chat_golden_gemma4.json");
+    }
+  }
+
   // Qwen4 (the arch-independent format of a qwen4_moe checkpoint); the tokenizer and the compatibility template come
   // from its folder: XENITHIUM_TOKENIZER_MODEL_QWEN4, else XENITHIUM_MODELS (~/models)/qwen4-35b-a3b-fp8 when present.
   Qwen4Counts q4;
@@ -997,8 +1027,8 @@ int main(int argc, char **argv) {
   }
 
   std::printf("chat: %zu render cases, %zu parser cases, %d leading-whitespace deviations; nanbeige43 %zu render cases; flint %zu render, %zu parser; "
-              "jinja %zu render cases\n",
-              render.size(), parser.size(), g_deviations, nb_render, fl_render, fl_parser, jinja_cases);
+              "gemma4 %zu parser; jinja %zu render cases\n",
+              render.size(), parser.size(), g_deviations, nb_render, fl_render, fl_parser, g4_parser, jinja_cases);
   std::printf("chat: %d tool-call recovery cases\n", g_recovery);
   std::printf("chat: qwen4 %zu render cases (%zu with ids), %zu parser cases; its Jinja template %zu of %zu renders identical\n", q4.render, q4.ids,
               q4.parser, q4.jinja_same, q4.jinja);

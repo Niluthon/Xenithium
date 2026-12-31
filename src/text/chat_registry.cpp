@@ -46,6 +46,8 @@ std::unique_ptr<ChatFormat> open_chat_format(std::string_view format_id) {
   if (format_id == "muse_glimmer") return make_chat_format(ChatTemplate::muse_glimmer);
   // Mistral 5 NemoChonk (Tekken v15): segmented [SYSTEM_PROMPT]/[MODEL_SETTINGS]/[INST] + [THINK]/[/THINK]
   if (format_id == "nemochonk" || format_id == "mistral_v15") return make_chat_format(ChatTemplate::mistral_v15);
+  // Gemma 4: thought channels, <|tool_call> calls; the prompts from the checkpoint's chat_template.jinja
+  if (format_id == "gemma4") return make_chat_format(ChatTemplate::gemma4);
   return nullptr;
 }
 
@@ -59,6 +61,10 @@ std::unique_ptr<ChatFormat> open_chat_format(std::string_view format_id, const s
     return nullptr;
   }
   if (source == "builtin") {
+    if (!base->built_in()) {
+      say(std::string(format_id) + " has no built-in renderer: its prompts are the checkpoint's chat template");
+      return nullptr;
+    }
     say("built-in renderer (" + std::string(format_id) + ")");
     return base;
   }
@@ -83,7 +89,7 @@ std::unique_ptr<ChatFormat> open_chat_format(std::string_view format_id, const s
     from = std::string(source);
   }
   if (tpl.empty()) {
-    if (source == "jinja") {
+    if (source == "jinja" || !base->built_in()) {
       say("the checkpoint ships no chat template");
       return nullptr;
     }
@@ -93,7 +99,7 @@ std::unique_ptr<ChatFormat> open_chat_format(std::string_view format_id, const s
   std::string err;
   auto t = jinja::Template::parse(tpl, &err);
   if (!t) {
-    if (source != "auto") {
+    if (source != "auto" || !base->built_in()) {
       say(from + " does not parse: " + err);
       return nullptr;
     }

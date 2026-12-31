@@ -3,6 +3,7 @@
 #include <stdexcept>
 
 #include "xenithium/arch/flint/arch.hpp"
+#include "xenithium/arch/gemma4/arch.hpp"
 #include "xenithium/arch/llama/arch.hpp"
 #include "xenithium/arch/muse_glimmer/arch.hpp"
 #include "xenithium/arch/nemochonk/arch.hpp"
@@ -74,6 +75,7 @@ const std::vector<ArchEntry> &arch_registry() {
       arch::flint::entry(),
       arch::muse_glimmer::entry(),
       arch::nemochonk::entry(),
+      arch::gemma4::entry(),
   };
   return entries;
 }

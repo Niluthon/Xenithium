@@ -36,18 +36,14 @@
 #include "xenithium/util/video.hpp"
 
 namespace {
-// a block drafter directory's config.json names its architecture (DFlashConfig::is_dflash's test): DFlash 2 or DSpine
+// a block drafter directory's config.json names its architecture: DFlash 2 or DSpine (another arch's own drafter, which
+// XEN_DRAFTER_MODEL also takes, is not offered as one)
 bool is_dflash_dir(const std::string &dir) {
   std::ifstream f(dir + "/config.json");
   if (!f) return false;
   std::stringstream ss;
   ss << f.rdbuf();
-  const std::string s = ss.str();
-  const auto names = [&](std::string_view n) { return s.find("\"" + std::string(n) + "\"") != std::string::npos; };
-  if (names(xenithium::arch::kDFlash2Arch)) return true;
-  for (const auto n : xenithium::arch::kDSpineArchs)
-    if (names(n)) return true;
-  return false;
+  return xenithium::arch::names_block_drafter(ss.str());
 }
 }  // namespace
 

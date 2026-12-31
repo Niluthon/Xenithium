@@ -192,6 +192,7 @@ bool content_parts(const Value &m, const std::string &role, const std::string &w
   }
   if (c->is_string()) {
     out.parts.push_back(c->str);
+    out.plain = true;
     return true;
   }
   if (!c->is_array()) return fail(err, where + ".content: Input should be a valid string or list");

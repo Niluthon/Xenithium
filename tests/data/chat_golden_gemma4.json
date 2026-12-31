@@ -1,0 +1,8419 @@
+{
+"about": "Gemma 4 chat format golden. render: transformers' apply_chat_template over each checkpoint's chat_template.jinja (template = whose: the 26B-A4B and the 31B ship different revisions). parser: written by hand after the template's own markup.",
+"render": [
+{
+"name": "26b/plain",
+"template": "26b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "Hello"
+}
+]
+},
+"options": {
+"add_generation_prompt": true
+},
+"prompt": "<bos><|turn>user\nHello<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+},
+{
+"name": "26b/trim",
+"template": "26b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "  Hello \n"
+}
+]
+},
+"options": {
+"add_generation_prompt": true
+},
+"prompt": "<bos><|turn>user\nHello<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+},
+{
+"name": "26b/system",
+"template": "26b",
+"request": {
+"messages": [
+{
+"role": "system",
+"content": "  Be terse. "
+},
+{
+"role": "user",
+"content": "Hi"
+}
+]
+},
+"options": {
+"add_generation_prompt": true
+},
+"prompt": "<bos><|turn>system\nBe terse.<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+},
+{
+"name": "26b/developer",
+"template": "26b",
+"request": {
+"messages": [
+{
+"role": "developer",
+"content": "Be terse."
+},
+{
+"role": "user",
+"content": "Hi"
+}
+]
+},
+"options": {
+"add_generation_prompt": true
+},
+"prompt": "<bos><|turn>system\nBe terse.<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+},
+{
+"name": "26b/system_parts",
+"template": "26b",
+"request": {
+"messages": [
+{
+"role": "system",
+"content": [
+{
+"type": "text",
+"text": "One."
+},
+{
+"type": "text",
+"text": " Two. "
+}
+]
+},
+{
+"role": "user",
+"content": "Hi"
+}
+]
+},
+"options": {
+"add_generation_prompt": true
+},
+"prompt": "<bos><|turn>system\nOne. Two. <turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+},
+{
+"name": "26b/user_parts",
+"template": "26b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": [
+{
+"type": "text",
+"text": "One."
+},
+{
+"type": "text",
+"text": " Two. "
+}
+]
+}
+]
+},
+"options": {
+"add_generation_prompt": true
+},
+"prompt": "<bos><|turn>user\nOne.Two.<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+},
+{
+"name": "26b/turns",
+"template": "26b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "1"
+},
+{
+"role": "assistant",
+"content": "one"
+},
+{
+"role": "user",
+"content": "2"
+},
+{
+"role": "assistant",
+"content": " two "
+},
+{
+"role": "user",
+"content": "3"
+}
+]
+},
+"options": {
+"add_generation_prompt": true
+},
+"prompt": "<bos><|turn>user\n1<turn|>\n<|turn>model\none<turn|>\n<|turn>user\n2<turn|>\n<|turn>model\ntwo<turn|>\n<|turn>user\n3<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+},
+{
+"name": "26b/thinking_on",
+"template": "26b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "Hi"
+}
+]
+},
+"options": {
+"add_generation_prompt": true,
+"enable_thinking": true
+},
+"prompt": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n"
+},
+{
+"name": "26b/thinking_off",
+"template": "26b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "Hi"
+}
+]
+},
+"options": {
+"add_generation_prompt": true,
+"enable_thinking": false
+},
+"prompt": "<bos><|turn>user\nHi<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+},
+{
+"name": "26b/thinking_on_system",
+"template": "26b",
+"request": {
+"messages": [
+{
+"role": "system",
+"content": "Be terse."
+},
+{
+"role": "user",
+"content": "Hi"
+}
+]
+},
+"options": {
+"add_generation_prompt": true,
+"enable_thinking": true
+},
+"prompt": "<bos><|turn>system\n<|think|>\nBe terse.<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n"
+},
+{
+"name": "26b/history_reasoning",
+"template": "26b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "1"
+},
+{
+"role": "assistant",
+"content": "one",
+"reasoning_content": "hm"
+},
+{
+"role": "user",
+"content": "2"
+}
+]
+},
+"options": {
+"add_generation_prompt": true
+},
+"prompt": "<bos><|turn>user\n1<turn|>\n<|turn>model\none<turn|>\n<|turn>user\n2<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+},
+{
+"name": "26b/history_reasoning_in_text",
+"template": "26b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "1"
+},
+{
+"role": "assistant",
+"content": "<|channel>thought\nhm\n<channel|>one"
+},
+{
+"role": "user",
+"content": "2"
+}
+]
+},
+"options": {
+"add_generation_prompt": true
+},
+"prompt": "<bos><|turn>user\n1<turn|>\n<|turn>model\none<turn|>\n<|turn>user\n2<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+},
+{
+"name": "26b/unicode",
+"template": "26b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "naïve 日本語 🙂 x\ttab"
+}
+]
+},
+"options": {
+"add_generation_prompt": true
+},
+"prompt": "<bos><|turn>user\nnaïve 日本語 🙂 x\ttab<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+},
+{
+"name": "26b/markers_in_text",
+"template": "26b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "what is <|turn> and <turn|>?"
+}
+]
+},
+"options": {
+"add_generation_prompt": true
+},
+"prompt": "<bos><|turn>user\nwhat is <|turn> and <turn|>?<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+},
+{
+"name": "26b/empty_assistant",
+"template": "26b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "1"
+},
+{
+"role": "assistant",
+"content": ""
+},
+{
+"role": "user",
+"content": "2"
+}
+]
+},
+"options": {
+"add_generation_prompt": true
+},
+"prompt": "<bos><|turn>user\n1<turn|>\n<|turn>model\n<turn|>\n<|turn>user\n2<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+},
+{
+"name": "26b/no_prompt",
+"template": "26b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "1"
+},
+{
+"role": "assistant",
+"content": "one"
+}
+]
+},
+"options": {
+"add_generation_prompt": false
+},
+"prompt": "<bos><|turn>user\n1<turn|>\n<|turn>model\none<turn|>\n"
+},
+{
+"name": "26b/assistant_last",
+"template": "26b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "1"
+},
+{
+"role": "assistant",
+"content": "one"
+}
+]
+},
+"options": {
+"add_generation_prompt": true
+},
+"prompt": "<bos><|turn>user\n1<turn|>\n<|turn>model\none<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+},
+{
+"name": "26b/two_assistants",
+"template": "26b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "1"
+},
+{
+"role": "assistant",
+"content": "one"
+},
+{
+"role": "assistant",
+"content": "more"
+},
+{
+"role": "user",
+"content": "2"
+}
+]
+},
+"options": {
+"add_generation_prompt": true
+},
+"prompt": "<bos><|turn>user\n1<turn|>\n<|turn>model\none<turn|>\nmore<turn|>\n<|turn>user\n2<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+},
+{
+"name": "26b/tools",
+"template": "26b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "Weather in Paris?"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+}
+]
+},
+"options": {
+"add_generation_prompt": true
+},
+"prompt": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Current weather for a city.<|\"|>,parameters:{properties:{city:{description:<|\"|>City name<|\"|>,type:<|\"|>STRING<|\"|>},days:{nullable:true,type:<|\"|>INTEGER<|\"|>},unit:{enum:[<|\"|>c<|\"|>,<|\"|>f<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather in Paris?<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+},
+{
+"name": "26b/tools_system_thinking",
+"template": "26b",
+"request": {
+"messages": [
+{
+"role": "system",
+"content": "Be terse."
+},
+{
+"role": "user",
+"content": "Weather?"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+}
+]
+},
+"options": {
+"add_generation_prompt": true,
+"enable_thinking": true
+},
+"prompt": "<bos><|turn>system\n<|think|>\nBe terse.<|tool>declaration:get_weather{description:<|\"|>Current weather for a city.<|\"|>,parameters:{properties:{city:{description:<|\"|>City name<|\"|>,type:<|\"|>STRING<|\"|>},days:{nullable:true,type:<|\"|>INTEGER<|\"|>},unit:{enum:[<|\"|>c<|\"|>,<|\"|>f<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:ping{description:<|\"|>No arguments.<|\"|>,parameters:{type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather?<turn|>\n<|turn>model\n"
+},
+{
+"name": "26b/tools_nested",
+"template": "26b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "go"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+]
+},
+"options": {
+"add_generation_prompt": true
+},
+"prompt": "<bos><|turn>system\n<|tool>declaration:plan{description:<|\"|>Plan \"a\" trip\n(all legs)<|\"|>,parameters:{properties:{any:{type:<|\"|>['STRING', 'NULL']<|\"|>},legs:{description:<|\"|>the legs<|\"|>,items:{properties:{from:{type:<|\"|>STRING<|\"|>},km:{type:<|\"|>NUMBER<|\"|>},to:{type:<|\"|>STRING<|\"|>}},required:[<|\"|>from<|\"|>,<|\"|>to<|\"|>],type:<|\"|>OBJECT<|\"|>},type:<|\"|>ARRAY<|\"|>},opts:{description:<|\"|>options<|\"|>,properties:{fast:{description:<|\"|>x<|\"|>,type:<|\"|>BOOLEAN<|\"|>},tags:{items:{type:<|\"|>STRING<|\"|>},type:<|\"|>ARRAY<|\"|>}},required:[<|\"|>fast<|\"|>],type:<|\"|>OBJECT<|\"|>}},required:[<|\"|>legs<|\"|>,<|\"|>opts<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\ngo<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+},
+{
+"name": "26b/call",
+"template": "26b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "Weather?"
+},
+{
+"role": "assistant",
+"content": null,
+"tool_calls": [
+{
+"id": "c1",
+"type": "function",
+"function": {
+"name": "get_weather",
+"arguments": "{\"city\": \"Paris\", \"days\": 2}"
+}
+}
+]
+},
+{
+"role": "tool",
+"tool_call_id": "c1",
+"content": "{\"t\": 21}"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+}
+]
+},
+"options": {
+"add_generation_prompt": true
+},
+"prompt": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Current weather for a city.<|\"|>,parameters:{properties:{city:{description:<|\"|>City name<|\"|>,type:<|\"|>STRING<|\"|>},days:{nullable:true,type:<|\"|>INTEGER<|\"|>},unit:{enum:[<|\"|>c<|\"|>,<|\"|>f<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>,days:2}<tool_call|><|tool_response>response:get_weather{value:<|\"|>{\"t\": 21}<|\"|>}<tool_response|>"
+},
+{
+"name": "26b/call_answered",
+"template": "26b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "Weather?"
+},
+{
+"role": "assistant",
+"content": null,
+"tool_calls": [
+{
+"id": "c1",
+"type": "function",
+"function": {
+"name": "get_weather",
+"arguments": "{\"city\": \"Paris\"}"
+}
+}
+]
+},
+{
+"role": "tool",
+"tool_call_id": "c1",
+"content": "21 C"
+},
+{
+"role": "assistant",
+"content": "It is 21 C."
+},
+{
+"role": "user",
+"content": "And Rome?"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+}
+]
+},
+"options": {
+"add_generation_prompt": true
+},
+"prompt": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Current weather for a city.<|\"|>,parameters:{properties:{city:{description:<|\"|>City name<|\"|>,type:<|\"|>STRING<|\"|>},days:{nullable:true,type:<|\"|>INTEGER<|\"|>},unit:{enum:[<|\"|>c<|\"|>,<|\"|>f<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>21 C<|\"|>}<tool_response|>It is 21 C.<turn|>\n<|turn>user\nAnd Rome?<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+},
+{
+"name": "26b/call_text",
+"template": "26b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "Weather?"
+},
+{
+"role": "assistant",
+"content": "Let me look.",
+"tool_calls": [
+{
+"id": "c1",
+"type": "function",
+"function": {
+"name": "get_weather",
+"arguments": "{\"city\": \"Paris\"}"
+}
+}
+]
+},
+{
+"role": "tool",
+"tool_call_id": "c1",
+"content": "21 C"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+}
+]
+},
+"options": {
+"add_generation_prompt": true
+},
+"prompt": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Current weather for a city.<|\"|>,parameters:{properties:{city:{description:<|\"|>City name<|\"|>,type:<|\"|>STRING<|\"|>},days:{nullable:true,type:<|\"|>INTEGER<|\"|>},unit:{enum:[<|\"|>c<|\"|>,<|\"|>f<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>21 C<|\"|>}<tool_response|>Let me look.<turn|>\n"
+},
+{
+"name": "26b/call_reasoning",
+"template": "26b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "Weather?"
+},
+{
+"role": "assistant",
+"content": null,
+"reasoning_content": "need the tool",
+"tool_calls": [
+{
+"id": "c1",
+"type": "function",
+"function": {
+"name": "get_weather",
+"arguments": "{\"city\": \"Paris\"}"
+}
+}
+]
+},
+{
+"role": "tool",
+"tool_call_id": "c1",
+"content": "21 C"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+}
+]
+},
+"options": {
+"add_generation_prompt": true,
+"enable_thinking": true
+},
+"prompt": "<bos><|turn>system\n<|think|>\n<|tool>declaration:get_weather{description:<|\"|>Current weather for a city.<|\"|>,parameters:{properties:{city:{description:<|\"|>City name<|\"|>,type:<|\"|>STRING<|\"|>},days:{nullable:true,type:<|\"|>INTEGER<|\"|>},unit:{enum:[<|\"|>c<|\"|>,<|\"|>f<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather?<turn|>\n<|turn>model\n<|channel>thought\nneed the tool\n<channel|><|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>21 C<|\"|>}<tool_response|>"
+},
+{
+"name": "26b/call_parallel",
+"template": "26b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "Weather?"
+},
+{
+"role": "assistant",
+"content": null,
+"tool_calls": [
+{
+"id": "c1",
+"type": "function",
+"function": {
+"name": "get_weather",
+"arguments": "{\"city\": \"Paris\"}"
+}
+},
+{
+"id": "c2",
+"type": "function",
+"function": {
+"name": "ping",
+"arguments": "{}"
+}
+}
+]
+},
+{
+"role": "tool",
+"tool_call_id": "c1",
+"content": "21 C"
+},
+{
+"role": "tool",
+"tool_call_id": "c2",
+"content": "pong"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+}
+]
+},
+"options": {
+"add_generation_prompt": true
+},
+"prompt": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Current weather for a city.<|\"|>,parameters:{properties:{city:{description:<|\"|>City name<|\"|>,type:<|\"|>STRING<|\"|>},days:{nullable:true,type:<|\"|>INTEGER<|\"|>},unit:{enum:[<|\"|>c<|\"|>,<|\"|>f<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:ping{description:<|\"|>No arguments.<|\"|>,parameters:{type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|><|tool_call>call:ping{}<tool_call|><|tool_response>response:get_weather{value:<|\"|>21 C<|\"|>}<tool_response|><|tool_response>response:ping{value:<|\"|>pong<|\"|>}<tool_response|>"
+},
+{
+"name": "26b/call_parallel_swapped",
+"template": "26b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "Weather?"
+},
+{
+"role": "assistant",
+"content": null,
+"tool_calls": [
+{
+"id": "c1",
+"type": "function",
+"function": {
+"name": "get_weather",
+"arguments": "{\"city\": \"Paris\"}"
+}
+},
+{
+"id": "c2",
+"type": "function",
+"function": {
+"name": "ping",
+"arguments": "{}"
+}
+}
+]
+},
+{
+"role": "tool",
+"tool_call_id": "c2",
+"content": "pong"
+},
+{
+"role": "tool",
+"tool_call_id": "c1",
+"content": "21 C"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+}
+]
+},
+"options": {
+"add_generation_prompt": true
+},
+"prompt": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Current weather for a city.<|\"|>,parameters:{properties:{city:{description:<|\"|>City name<|\"|>,type:<|\"|>STRING<|\"|>},days:{nullable:true,type:<|\"|>INTEGER<|\"|>},unit:{enum:[<|\"|>c<|\"|>,<|\"|>f<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:ping{description:<|\"|>No arguments.<|\"|>,parameters:{type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|><|tool_call>call:ping{}<tool_call|><|tool_response>response:ping{value:<|\"|>pong<|\"|>}<tool_response|><|tool_response>response:get_weather{value:<|\"|>21 C<|\"|>}<tool_response|>"
+},
+{
+"name": "26b/call_chain",
+"template": "26b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "Weather?"
+},
+{
+"role": "assistant",
+"content": null,
+"tool_calls": [
+{
+"id": "c1",
+"type": "function",
+"function": {
+"name": "get_weather",
+"arguments": "{\"city\": \"Paris\"}"
+}
+}
+]
+},
+{
+"role": "tool",
+"tool_call_id": "c1",
+"content": "21 C"
+},
+{
+"role": "assistant",
+"content": null,
+"tool_calls": [
+{
+"id": "c2",
+"type": "function",
+"function": {
+"name": "ping",
+"arguments": "{}"
+}
+}
+]
+},
+{
+"role": "tool",
+"tool_call_id": "c2",
+"content": "pong"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+}
+]
+},
+"options": {
+"add_generation_prompt": true
+},
+"prompt": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Current weather for a city.<|\"|>,parameters:{properties:{city:{description:<|\"|>City name<|\"|>,type:<|\"|>STRING<|\"|>},days:{nullable:true,type:<|\"|>INTEGER<|\"|>},unit:{enum:[<|\"|>c<|\"|>,<|\"|>f<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:ping{description:<|\"|>No arguments.<|\"|>,parameters:{type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>21 C<|\"|>}<tool_response|><|tool_call>call:ping{}<tool_call|><|tool_response>response:ping{value:<|\"|>pong<|\"|>}<tool_response|>"
+},
+{
+"name": "26b/call_nested",
+"template": "26b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "go"
+},
+{
+"role": "assistant",
+"content": null,
+"tool_calls": [
+{
+"id": "c1",
+"type": "function",
+"function": {
+"name": "plan",
+"arguments": "{\"opts\": {\"tags\": [\"a\", \"b\"], \"fast\": true}, \"legs\": [{\"to\": \"B\", \"from\": \"A\", \"km\": 1.5}], \"any\": \"q\\\"x\"}"
+}
+}
+]
+},
+{
+"role": "tool",
+"tool_call_id": "c1",
+"content": "ok"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+]
+},
+"options": {
+"add_generation_prompt": true
+},
+"prompt": "<bos><|turn>system\n<|tool>declaration:plan{description:<|\"|>Plan \"a\" trip\n(all legs)<|\"|>,parameters:{properties:{any:{type:<|\"|>['STRING', 'NULL']<|\"|>},legs:{description:<|\"|>the legs<|\"|>,items:{properties:{from:{type:<|\"|>STRING<|\"|>},km:{type:<|\"|>NUMBER<|\"|>},to:{type:<|\"|>STRING<|\"|>}},required:[<|\"|>from<|\"|>,<|\"|>to<|\"|>],type:<|\"|>OBJECT<|\"|>},type:<|\"|>ARRAY<|\"|>},opts:{description:<|\"|>options<|\"|>,properties:{fast:{description:<|\"|>x<|\"|>,type:<|\"|>BOOLEAN<|\"|>},tags:{items:{type:<|\"|>STRING<|\"|>},type:<|\"|>ARRAY<|\"|>}},required:[<|\"|>fast<|\"|>],type:<|\"|>OBJECT<|\"|>}},required:[<|\"|>legs<|\"|>,<|\"|>opts<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\ngo<turn|>\n<|turn>model\n<|tool_call>call:plan{any:<|\"|>q\"x<|\"|>,legs:[{from:<|\"|>A<|\"|>,km:1.5,to:<|\"|>B<|\"|>}],opts:{fast:true,tags:[<|\"|>a<|\"|>,<|\"|>b<|\"|>]}}<tool_call|><|tool_response>response:plan{value:<|\"|>ok<|\"|>}<tool_response|>"
+},
+{
+"name": "26b/call_unanswered",
+"template": "26b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "Weather?"
+},
+{
+"role": "assistant",
+"content": null,
+"tool_calls": [
+{
+"id": "c1",
+"type": "function",
+"function": {
+"name": "get_weather",
+"arguments": "{\"city\": \"Paris\"}"
+}
+}
+]
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+}
+]
+},
+"options": {
+"add_generation_prompt": true
+},
+"prompt": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Current weather for a city.<|\"|>,parameters:{properties:{city:{description:<|\"|>City name<|\"|>,type:<|\"|>STRING<|\"|>},days:{nullable:true,type:<|\"|>INTEGER<|\"|>},unit:{enum:[<|\"|>c<|\"|>,<|\"|>f<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>"
+},
+{
+"name": "26b/tool_parts",
+"template": "26b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "Weather?"
+},
+{
+"role": "assistant",
+"content": null,
+"tool_calls": [
+{
+"id": "c1",
+"type": "function",
+"function": {
+"name": "get_weather",
+"arguments": "{\"city\": \"Paris\"}"
+}
+}
+]
+},
+{
+"role": "tool",
+"tool_call_id": "c1",
+"content": [
+{
+"type": "text",
+"text": "21"
+},
+{
+"type": "text",
+"text": " C"
+}
+]
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+}
+]
+},
+"options": {
+"add_generation_prompt": true
+},
+"prompt": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Current weather for a city.<|\"|>,parameters:{properties:{city:{description:<|\"|>City name<|\"|>,type:<|\"|>STRING<|\"|>},days:{nullable:true,type:<|\"|>INTEGER<|\"|>},unit:{enum:[<|\"|>c<|\"|>,<|\"|>f<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>21 C<|\"|>}<tool_response|>"
+},
+{
+"name": "31b/plain",
+"template": "31b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "Hello"
+}
+]
+},
+"options": {
+"add_generation_prompt": true
+},
+"prompt": "<bos><|turn>user\nHello<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+},
+{
+"name": "31b/trim",
+"template": "31b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "  Hello \n"
+}
+]
+},
+"options": {
+"add_generation_prompt": true
+},
+"prompt": "<bos><|turn>user\nHello<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+},
+{
+"name": "31b/system",
+"template": "31b",
+"request": {
+"messages": [
+{
+"role": "system",
+"content": "  Be terse. "
+},
+{
+"role": "user",
+"content": "Hi"
+}
+]
+},
+"options": {
+"add_generation_prompt": true
+},
+"prompt": "<bos><|turn>system\nBe terse.<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+},
+{
+"name": "31b/developer",
+"template": "31b",
+"request": {
+"messages": [
+{
+"role": "developer",
+"content": "Be terse."
+},
+{
+"role": "user",
+"content": "Hi"
+}
+]
+},
+"options": {
+"add_generation_prompt": true
+},
+"prompt": "<bos><|turn>system\nBe terse.<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+},
+{
+"name": "31b/system_parts",
+"template": "31b",
+"request": {
+"messages": [
+{
+"role": "system",
+"content": [
+{
+"type": "text",
+"text": "One."
+},
+{
+"type": "text",
+"text": " Two. "
+}
+]
+},
+{
+"role": "user",
+"content": "Hi"
+}
+]
+},
+"options": {
+"add_generation_prompt": true
+},
+"prompt": "<bos><|turn>system\nOne. Two. <turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+},
+{
+"name": "31b/user_parts",
+"template": "31b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": [
+{
+"type": "text",
+"text": "One."
+},
+{
+"type": "text",
+"text": " Two. "
+}
+]
+}
+]
+},
+"options": {
+"add_generation_prompt": true
+},
+"prompt": "<bos><|turn>user\nOne.Two.<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+},
+{
+"name": "31b/turns",
+"template": "31b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "1"
+},
+{
+"role": "assistant",
+"content": "one"
+},
+{
+"role": "user",
+"content": "2"
+},
+{
+"role": "assistant",
+"content": " two "
+},
+{
+"role": "user",
+"content": "3"
+}
+]
+},
+"options": {
+"add_generation_prompt": true
+},
+"prompt": "<bos><|turn>user\n1<turn|>\n<|turn>model\none<turn|>\n<|turn>user\n2<turn|>\n<|turn>model\ntwo<turn|>\n<|turn>user\n3<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+},
+{
+"name": "31b/thinking_on",
+"template": "31b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "Hi"
+}
+]
+},
+"options": {
+"add_generation_prompt": true,
+"enable_thinking": true
+},
+"prompt": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n"
+},
+{
+"name": "31b/thinking_off",
+"template": "31b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "Hi"
+}
+]
+},
+"options": {
+"add_generation_prompt": true,
+"enable_thinking": false
+},
+"prompt": "<bos><|turn>user\nHi<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+},
+{
+"name": "31b/thinking_on_system",
+"template": "31b",
+"request": {
+"messages": [
+{
+"role": "system",
+"content": "Be terse."
+},
+{
+"role": "user",
+"content": "Hi"
+}
+]
+},
+"options": {
+"add_generation_prompt": true,
+"enable_thinking": true
+},
+"prompt": "<bos><|turn>system\n<|think|>\nBe terse.<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n"
+},
+{
+"name": "31b/history_reasoning",
+"template": "31b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "1"
+},
+{
+"role": "assistant",
+"content": "one",
+"reasoning_content": "hm"
+},
+{
+"role": "user",
+"content": "2"
+}
+]
+},
+"options": {
+"add_generation_prompt": true
+},
+"prompt": "<bos><|turn>user\n1<turn|>\n<|turn>model\none<turn|>\n<|turn>user\n2<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+},
+{
+"name": "31b/history_reasoning_in_text",
+"template": "31b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "1"
+},
+{
+"role": "assistant",
+"content": "<|channel>thought\nhm\n<channel|>one"
+},
+{
+"role": "user",
+"content": "2"
+}
+]
+},
+"options": {
+"add_generation_prompt": true
+},
+"prompt": "<bos><|turn>user\n1<turn|>\n<|turn>model\none<turn|>\n<|turn>user\n2<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+},
+{
+"name": "31b/unicode",
+"template": "31b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "naïve 日本語 🙂 x\ttab"
+}
+]
+},
+"options": {
+"add_generation_prompt": true
+},
+"prompt": "<bos><|turn>user\nnaïve 日本語 🙂 x\ttab<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+},
+{
+"name": "31b/markers_in_text",
+"template": "31b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "what is <|turn> and <turn|>?"
+}
+]
+},
+"options": {
+"add_generation_prompt": true
+},
+"prompt": "<bos><|turn>user\nwhat is <|turn> and <turn|>?<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+},
+{
+"name": "31b/empty_assistant",
+"template": "31b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "1"
+},
+{
+"role": "assistant",
+"content": ""
+},
+{
+"role": "user",
+"content": "2"
+}
+]
+},
+"options": {
+"add_generation_prompt": true
+},
+"prompt": "<bos><|turn>user\n1<turn|>\n<|turn>model\n<turn|>\n<|turn>user\n2<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+},
+{
+"name": "31b/no_prompt",
+"template": "31b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "1"
+},
+{
+"role": "assistant",
+"content": "one"
+}
+]
+},
+"options": {
+"add_generation_prompt": false
+},
+"prompt": "<bos><|turn>user\n1<turn|>\n<|turn>model\none<turn|>\n"
+},
+{
+"name": "31b/assistant_last",
+"template": "31b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "1"
+},
+{
+"role": "assistant",
+"content": "one"
+}
+]
+},
+"options": {
+"add_generation_prompt": true
+},
+"prompt": "<bos><|turn>user\n1<turn|>\n<|turn>model\none<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+},
+{
+"name": "31b/two_assistants",
+"template": "31b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "1"
+},
+{
+"role": "assistant",
+"content": "one"
+},
+{
+"role": "assistant",
+"content": "more"
+},
+{
+"role": "user",
+"content": "2"
+}
+]
+},
+"options": {
+"add_generation_prompt": true
+},
+"prompt": "<bos><|turn>user\n1<turn|>\n<|turn>model\nonemore<turn|>\n<|turn>user\n2<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+},
+{
+"name": "31b/tools",
+"template": "31b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "Weather in Paris?"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+}
+]
+},
+"options": {
+"add_generation_prompt": true
+},
+"prompt": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Current weather for a city.<|\"|>,parameters:{properties:{city:{description:<|\"|>City name<|\"|>,type:<|\"|>STRING<|\"|>},days:{nullable:true,type:<|\"|>INTEGER<|\"|>},unit:{enum:[<|\"|>c<|\"|>,<|\"|>f<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather in Paris?<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+},
+{
+"name": "31b/tools_system_thinking",
+"template": "31b",
+"request": {
+"messages": [
+{
+"role": "system",
+"content": "Be terse."
+},
+{
+"role": "user",
+"content": "Weather?"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+}
+]
+},
+"options": {
+"add_generation_prompt": true,
+"enable_thinking": true
+},
+"prompt": "<bos><|turn>system\n<|think|>\nBe terse.<|tool>declaration:get_weather{description:<|\"|>Current weather for a city.<|\"|>,parameters:{properties:{city:{description:<|\"|>City name<|\"|>,type:<|\"|>STRING<|\"|>},days:{nullable:true,type:<|\"|>INTEGER<|\"|>},unit:{enum:[<|\"|>c<|\"|>,<|\"|>f<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:ping{description:<|\"|>No arguments.<|\"|>,parameters:{type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather?<turn|>\n<|turn>model\n"
+},
+{
+"name": "31b/tools_nested",
+"template": "31b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "go"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+]
+},
+"options": {
+"add_generation_prompt": true
+},
+"prompt": "<bos><|turn>system\n<|tool>declaration:plan{description:<|\"|>Plan \"a\" trip\n(all legs)<|\"|>,parameters:{properties:{any:{type:<|\"|>['STRING', 'NULL']<|\"|>},legs:{description:<|\"|>the legs<|\"|>,items:{properties:{from:{type:<|\"|>STRING<|\"|>},km:{type:<|\"|>NUMBER<|\"|>},to:{type:<|\"|>STRING<|\"|>}},required:[<|\"|>from<|\"|>,<|\"|>to<|\"|>],type:<|\"|>OBJECT<|\"|>},type:<|\"|>ARRAY<|\"|>},opts:{description:<|\"|>options<|\"|>,properties:{fast:{description:<|\"|>x<|\"|>,type:<|\"|>BOOLEAN<|\"|>},tags:{items:{type:<|\"|>STRING<|\"|>},type:<|\"|>ARRAY<|\"|>}},required:[<|\"|>fast<|\"|>],type:<|\"|>OBJECT<|\"|>}},required:[<|\"|>legs<|\"|>,<|\"|>opts<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\ngo<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+},
+{
+"name": "31b/call",
+"template": "31b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "Weather?"
+},
+{
+"role": "assistant",
+"content": null,
+"tool_calls": [
+{
+"id": "c1",
+"type": "function",
+"function": {
+"name": "get_weather",
+"arguments": "{\"city\": \"Paris\", \"days\": 2}"
+}
+}
+]
+},
+{
+"role": "tool",
+"tool_call_id": "c1",
+"content": "{\"t\": 21}"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+}
+]
+},
+"options": {
+"add_generation_prompt": true
+},
+"prompt": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Current weather for a city.<|\"|>,parameters:{properties:{city:{description:<|\"|>City name<|\"|>,type:<|\"|>STRING<|\"|>},days:{nullable:true,type:<|\"|>INTEGER<|\"|>},unit:{enum:[<|\"|>c<|\"|>,<|\"|>f<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>,days:2}<tool_call|><|tool_response>response:get_weather{value:<|\"|>{\"t\": 21}<|\"|>}<tool_response|>"
+},
+{
+"name": "31b/call_answered",
+"template": "31b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "Weather?"
+},
+{
+"role": "assistant",
+"content": null,
+"tool_calls": [
+{
+"id": "c1",
+"type": "function",
+"function": {
+"name": "get_weather",
+"arguments": "{\"city\": \"Paris\"}"
+}
+}
+]
+},
+{
+"role": "tool",
+"tool_call_id": "c1",
+"content": "21 C"
+},
+{
+"role": "assistant",
+"content": "It is 21 C."
+},
+{
+"role": "user",
+"content": "And Rome?"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+}
+]
+},
+"options": {
+"add_generation_prompt": true
+},
+"prompt": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Current weather for a city.<|\"|>,parameters:{properties:{city:{description:<|\"|>City name<|\"|>,type:<|\"|>STRING<|\"|>},days:{nullable:true,type:<|\"|>INTEGER<|\"|>},unit:{enum:[<|\"|>c<|\"|>,<|\"|>f<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>21 C<|\"|>}<tool_response|>It is 21 C.<turn|>\n<|turn>user\nAnd Rome?<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+},
+{
+"name": "31b/call_text",
+"template": "31b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "Weather?"
+},
+{
+"role": "assistant",
+"content": "Let me look.",
+"tool_calls": [
+{
+"id": "c1",
+"type": "function",
+"function": {
+"name": "get_weather",
+"arguments": "{\"city\": \"Paris\"}"
+}
+}
+]
+},
+{
+"role": "tool",
+"tool_call_id": "c1",
+"content": "21 C"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+}
+]
+},
+"options": {
+"add_generation_prompt": true
+},
+"prompt": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Current weather for a city.<|\"|>,parameters:{properties:{city:{description:<|\"|>City name<|\"|>,type:<|\"|>STRING<|\"|>},days:{nullable:true,type:<|\"|>INTEGER<|\"|>},unit:{enum:[<|\"|>c<|\"|>,<|\"|>f<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>21 C<|\"|>}<tool_response|>Let me look.<turn|>\n"
+},
+{
+"name": "31b/call_reasoning",
+"template": "31b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "Weather?"
+},
+{
+"role": "assistant",
+"content": null,
+"reasoning_content": "need the tool",
+"tool_calls": [
+{
+"id": "c1",
+"type": "function",
+"function": {
+"name": "get_weather",
+"arguments": "{\"city\": \"Paris\"}"
+}
+}
+]
+},
+{
+"role": "tool",
+"tool_call_id": "c1",
+"content": "21 C"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+}
+]
+},
+"options": {
+"add_generation_prompt": true,
+"enable_thinking": true
+},
+"prompt": "<bos><|turn>system\n<|think|>\n<|tool>declaration:get_weather{description:<|\"|>Current weather for a city.<|\"|>,parameters:{properties:{city:{description:<|\"|>City name<|\"|>,type:<|\"|>STRING<|\"|>},days:{nullable:true,type:<|\"|>INTEGER<|\"|>},unit:{enum:[<|\"|>c<|\"|>,<|\"|>f<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather?<turn|>\n<|turn>model\n<|channel>thought\nneed the tool\n<channel|><|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>21 C<|\"|>}<tool_response|><|channel>thought\n"
+},
+{
+"name": "31b/call_parallel",
+"template": "31b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "Weather?"
+},
+{
+"role": "assistant",
+"content": null,
+"tool_calls": [
+{
+"id": "c1",
+"type": "function",
+"function": {
+"name": "get_weather",
+"arguments": "{\"city\": \"Paris\"}"
+}
+},
+{
+"id": "c2",
+"type": "function",
+"function": {
+"name": "ping",
+"arguments": "{}"
+}
+}
+]
+},
+{
+"role": "tool",
+"tool_call_id": "c1",
+"content": "21 C"
+},
+{
+"role": "tool",
+"tool_call_id": "c2",
+"content": "pong"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+}
+]
+},
+"options": {
+"add_generation_prompt": true
+},
+"prompt": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Current weather for a city.<|\"|>,parameters:{properties:{city:{description:<|\"|>City name<|\"|>,type:<|\"|>STRING<|\"|>},days:{nullable:true,type:<|\"|>INTEGER<|\"|>},unit:{enum:[<|\"|>c<|\"|>,<|\"|>f<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:ping{description:<|\"|>No arguments.<|\"|>,parameters:{type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|><|tool_call>call:ping{}<tool_call|><|tool_response>response:get_weather{value:<|\"|>21 C<|\"|>}<tool_response|><|tool_response>response:ping{value:<|\"|>pong<|\"|>}<tool_response|>"
+},
+{
+"name": "31b/call_parallel_swapped",
+"template": "31b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "Weather?"
+},
+{
+"role": "assistant",
+"content": null,
+"tool_calls": [
+{
+"id": "c1",
+"type": "function",
+"function": {
+"name": "get_weather",
+"arguments": "{\"city\": \"Paris\"}"
+}
+},
+{
+"id": "c2",
+"type": "function",
+"function": {
+"name": "ping",
+"arguments": "{}"
+}
+}
+]
+},
+{
+"role": "tool",
+"tool_call_id": "c2",
+"content": "pong"
+},
+{
+"role": "tool",
+"tool_call_id": "c1",
+"content": "21 C"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+}
+]
+},
+"options": {
+"add_generation_prompt": true
+},
+"prompt": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Current weather for a city.<|\"|>,parameters:{properties:{city:{description:<|\"|>City name<|\"|>,type:<|\"|>STRING<|\"|>},days:{nullable:true,type:<|\"|>INTEGER<|\"|>},unit:{enum:[<|\"|>c<|\"|>,<|\"|>f<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:ping{description:<|\"|>No arguments.<|\"|>,parameters:{type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|><|tool_call>call:ping{}<tool_call|><|tool_response>response:ping{value:<|\"|>pong<|\"|>}<tool_response|><|tool_response>response:get_weather{value:<|\"|>21 C<|\"|>}<tool_response|>"
+},
+{
+"name": "31b/call_chain",
+"template": "31b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "Weather?"
+},
+{
+"role": "assistant",
+"content": null,
+"tool_calls": [
+{
+"id": "c1",
+"type": "function",
+"function": {
+"name": "get_weather",
+"arguments": "{\"city\": \"Paris\"}"
+}
+}
+]
+},
+{
+"role": "tool",
+"tool_call_id": "c1",
+"content": "21 C"
+},
+{
+"role": "assistant",
+"content": null,
+"tool_calls": [
+{
+"id": "c2",
+"type": "function",
+"function": {
+"name": "ping",
+"arguments": "{}"
+}
+}
+]
+},
+{
+"role": "tool",
+"tool_call_id": "c2",
+"content": "pong"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+}
+]
+},
+"options": {
+"add_generation_prompt": true
+},
+"prompt": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Current weather for a city.<|\"|>,parameters:{properties:{city:{description:<|\"|>City name<|\"|>,type:<|\"|>STRING<|\"|>},days:{nullable:true,type:<|\"|>INTEGER<|\"|>},unit:{enum:[<|\"|>c<|\"|>,<|\"|>f<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:ping{description:<|\"|>No arguments.<|\"|>,parameters:{type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>21 C<|\"|>}<tool_response|><|tool_call>call:ping{}<tool_call|><|tool_response>response:ping{value:<|\"|>pong<|\"|>}<tool_response|>"
+},
+{
+"name": "31b/call_nested",
+"template": "31b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "go"
+},
+{
+"role": "assistant",
+"content": null,
+"tool_calls": [
+{
+"id": "c1",
+"type": "function",
+"function": {
+"name": "plan",
+"arguments": "{\"opts\": {\"tags\": [\"a\", \"b\"], \"fast\": true}, \"legs\": [{\"to\": \"B\", \"from\": \"A\", \"km\": 1.5}], \"any\": \"q\\\"x\"}"
+}
+}
+]
+},
+{
+"role": "tool",
+"tool_call_id": "c1",
+"content": "ok"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+]
+},
+"options": {
+"add_generation_prompt": true
+},
+"prompt": "<bos><|turn>system\n<|tool>declaration:plan{description:<|\"|>Plan \"a\" trip\n(all legs)<|\"|>,parameters:{properties:{any:{type:<|\"|>['STRING', 'NULL']<|\"|>},legs:{description:<|\"|>the legs<|\"|>,items:{properties:{from:{type:<|\"|>STRING<|\"|>},km:{type:<|\"|>NUMBER<|\"|>},to:{type:<|\"|>STRING<|\"|>}},required:[<|\"|>from<|\"|>,<|\"|>to<|\"|>],type:<|\"|>OBJECT<|\"|>},type:<|\"|>ARRAY<|\"|>},opts:{description:<|\"|>options<|\"|>,properties:{fast:{description:<|\"|>x<|\"|>,type:<|\"|>BOOLEAN<|\"|>},tags:{items:{type:<|\"|>STRING<|\"|>},type:<|\"|>ARRAY<|\"|>}},required:[<|\"|>fast<|\"|>],type:<|\"|>OBJECT<|\"|>}},required:[<|\"|>legs<|\"|>,<|\"|>opts<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\ngo<turn|>\n<|turn>model\n<|tool_call>call:plan{any:<|\"|>q\"x<|\"|>,legs:[{from:<|\"|>A<|\"|>,km:1.5,to:<|\"|>B<|\"|>}],opts:{fast:true,tags:[<|\"|>a<|\"|>,<|\"|>b<|\"|>]}}<tool_call|><|tool_response>response:plan{value:<|\"|>ok<|\"|>}<tool_response|>"
+},
+{
+"name": "31b/call_unanswered",
+"template": "31b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "Weather?"
+},
+{
+"role": "assistant",
+"content": null,
+"tool_calls": [
+{
+"id": "c1",
+"type": "function",
+"function": {
+"name": "get_weather",
+"arguments": "{\"city\": \"Paris\"}"
+}
+}
+]
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+}
+]
+},
+"options": {
+"add_generation_prompt": true
+},
+"prompt": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Current weather for a city.<|\"|>,parameters:{properties:{city:{description:<|\"|>City name<|\"|>,type:<|\"|>STRING<|\"|>},days:{nullable:true,type:<|\"|>INTEGER<|\"|>},unit:{enum:[<|\"|>c<|\"|>,<|\"|>f<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>"
+},
+{
+"name": "31b/tool_parts",
+"template": "31b",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "Weather?"
+},
+{
+"role": "assistant",
+"content": null,
+"tool_calls": [
+{
+"id": "c1",
+"type": "function",
+"function": {
+"name": "get_weather",
+"arguments": "{\"city\": \"Paris\"}"
+}
+}
+]
+},
+{
+"role": "tool",
+"tool_call_id": "c1",
+"content": [
+{
+"type": "text",
+"text": "21"
+},
+{
+"type": "text",
+"text": " C"
+}
+]
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+}
+]
+},
+"options": {
+"add_generation_prompt": true
+},
+"prompt": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Current weather for a city.<|\"|>,parameters:{properties:{city:{description:<|\"|>City name<|\"|>,type:<|\"|>STRING<|\"|>},days:{nullable:true,type:<|\"|>INTEGER<|\"|>},unit:{enum:[<|\"|>c<|\"|>,<|\"|>f<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>21 C<|\"|>}<tool_response|>"
+}
+],
+"parser": [
+{
+"name": "text",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "q"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+]
+},
+"output": "Hello.\n\nBye.",
+"enable_thinking": null,
+"thinking": false,
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+],
+"expected": {
+"reasoning": null,
+"content": "Hello.\n\nBye.",
+"tool_calls": []
+},
+"reference_tools_called": false
+},
+{
+"name": "empty",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "q"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+]
+},
+"output": "",
+"enable_thinking": null,
+"thinking": false,
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+],
+"expected": {
+"reasoning": null,
+"content": null,
+"tool_calls": []
+},
+"reference_tools_called": false
+},
+{
+"name": "reasoning",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "q"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+]
+},
+"output": "<|channel>thought\nLet me see.\n\nOK.\n<channel|>Hello.",
+"enable_thinking": true,
+"thinking": true,
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+],
+"expected": {
+"reasoning": "Let me see.\n\nOK.",
+"content": "Hello.",
+"tool_calls": []
+},
+"reference_tools_called": false
+},
+{
+"name": "reasoning_empty",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "q"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+]
+},
+"output": "<|channel>thought\n<channel|>Hello.",
+"enable_thinking": null,
+"thinking": false,
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+],
+"expected": {
+"reasoning": null,
+"content": "Hello.",
+"tool_calls": []
+},
+"reference_tools_called": false
+},
+{
+"name": "reasoning_open",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "q"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+]
+},
+"output": "<|channel>thought\nLet me",
+"enable_thinking": true,
+"thinking": true,
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+],
+"expected": {
+"reasoning": "Let me",
+"content": null,
+"tool_calls": []
+},
+"reference_tools_called": false
+},
+{
+"name": "channel_name_cut",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "q"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+]
+},
+"output": "<|channel>thou",
+"enable_thinking": true,
+"thinking": true,
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+],
+"expected": {
+"reasoning": null,
+"content": null,
+"tool_calls": []
+},
+"reference_tools_called": false
+},
+{
+"name": "call",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "q"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+]
+},
+"output": "<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>,days:2}<tool_call|>",
+"enable_thinking": null,
+"thinking": false,
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+],
+"expected": {
+"reasoning": null,
+"content": null,
+"tool_calls": [
+{
+"name": "get_weather",
+"arguments": "{\"city\": \"Paris\", \"days\": 2}"
+}
+]
+},
+"reference_tools_called": true
+},
+{
+"name": "call_reasoning",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "q"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+]
+},
+"output": "<|channel>thought\nI need it.\n<channel|><|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|>",
+"enable_thinking": true,
+"thinking": true,
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+],
+"expected": {
+"reasoning": "I need it.",
+"content": null,
+"tool_calls": [
+{
+"name": "get_weather",
+"arguments": "{\"city\": \"Paris\"}"
+}
+]
+},
+"reference_tools_called": true
+},
+{
+"name": "call_text",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "q"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+]
+},
+"output": "Let me look.\n\n<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|>",
+"enable_thinking": null,
+"thinking": false,
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+],
+"expected": {
+"reasoning": null,
+"content": "Let me look.",
+"tool_calls": [
+{
+"name": "get_weather",
+"arguments": "{\"city\": \"Paris\"}"
+}
+]
+},
+"reference_tools_called": true
+},
+{
+"name": "call_in_reasoning",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "q"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+]
+},
+"output": "<|channel>thought\nhm <|tool_call>call:ping{}<tool_call|>",
+"enable_thinking": true,
+"thinking": true,
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+],
+"expected": {
+"reasoning": "hm",
+"content": null,
+"tool_calls": [
+{
+"name": "ping",
+"arguments": "{}"
+}
+]
+},
+"reference_tools_called": true
+},
+{
+"name": "calls",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "q"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+]
+},
+"output": "<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|><|tool_call>call:ping{}<tool_call|>",
+"enable_thinking": null,
+"thinking": false,
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+],
+"expected": {
+"reasoning": null,
+"content": null,
+"tool_calls": [
+{
+"name": "get_weather",
+"arguments": "{\"city\": \"Paris\"}"
+},
+{
+"name": "ping",
+"arguments": "{}"
+}
+]
+},
+"reference_tools_called": true
+},
+{
+"name": "call_nested",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "q"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+]
+},
+"output": "<|tool_call>call:plan{any:null,legs:[{from:<|\"|>A<|\"|>,km:1.50,to:<|\"|>B<|\"|>},{from:<|\"|>B<|\"|>,to:<|\"|>C, \"D\" } ]<|\"|>}],opts:{fast:true,tags:[]}}<tool_call|>",
+"enable_thinking": null,
+"thinking": false,
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+],
+"expected": {
+"reasoning": null,
+"content": null,
+"tool_calls": [
+{
+"name": "plan",
+"arguments": "{\"any\": null, \"legs\": [{\"from\": \"A\", \"km\": 1.5, \"to\": \"B\"}, {\"from\": \"B\", \"to\": \"C, \\\"D\\\" } ]\"}], \"opts\": {\"fast\": true, \"tags\": []}}"
+}
+]
+},
+"reference_tools_called": true
+},
+{
+"name": "call_marker_in_string",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "q"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+]
+},
+"output": "<|tool_call>call:get_weather{city:<|\"|>a <tool_call|> b\nc<|\"|>}<tool_call|>",
+"enable_thinking": null,
+"thinking": false,
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+],
+"expected": {
+"reasoning": null,
+"content": null,
+"tool_calls": [
+{
+"name": "get_weather",
+"arguments": "{\"city\": \"a <tool_call|> b\\nc\"}"
+}
+]
+},
+"reference_tools_called": true
+},
+{
+"name": "call_long_integer",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "q"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+]
+},
+"output": "<|tool_call>call:get_weather{days:12345678901234567890}<tool_call|>",
+"enable_thinking": null,
+"thinking": false,
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+],
+"expected": {
+"reasoning": null,
+"content": null,
+"tool_calls": [
+{
+"name": "get_weather",
+"arguments": "{\"days\": 12345678901234567890}"
+}
+]
+},
+"reference_tools_called": true
+},
+{
+"name": "call_quoted_keys",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "q"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+]
+},
+"output": "<|tool_call>call:get_weather{<|\"|>city<|\"|>:<|\"|>Paris<|\"|>}<tool_call|>",
+"enable_thinking": null,
+"thinking": false,
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+],
+"expected": {
+"reasoning": null,
+"content": null,
+"tool_calls": [
+{
+"name": "get_weather",
+"arguments": "{\"city\": \"Paris\"}"
+}
+]
+},
+"reference_tools_called": true
+},
+{
+"name": "call_bare_string",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "q"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+]
+},
+"output": "<|tool_call>call:get_weather{city:New York,unit: c }<tool_call|>",
+"enable_thinking": null,
+"thinking": false,
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+],
+"expected": {
+"reasoning": null,
+"content": null,
+"tool_calls": [
+{
+"name": "get_weather",
+"arguments": "{\"city\": \"New York\", \"unit\": \"c\"}"
+}
+]
+},
+"reference_tools_called": true
+},
+{
+"name": "call_typed",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "q"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+]
+},
+"output": "<|tool_call>call:get_weather{city:<|\"|>5<|\"|>,days:<|\"|>3<|\"|>}<tool_call|>",
+"enable_thinking": null,
+"thinking": false,
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+],
+"expected": {
+"reasoning": null,
+"content": null,
+"tool_calls": [
+{
+"name": "get_weather",
+"arguments": "{\"city\": \"5\", \"days\": 3}"
+}
+]
+},
+"reference_tools_called": true
+},
+{
+"name": "call_cut",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "q"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+]
+},
+"output": "<|tool_call>call:get_weather{days:2,city:<|\"|>Par",
+"enable_thinking": null,
+"thinking": false,
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+],
+"expected": {
+"reasoning": null,
+"content": null,
+"tool_calls": [
+{
+"name": "get_weather",
+"arguments": "{\"days\": 2}"
+}
+]
+},
+"reference_tools_called": true
+},
+{
+"name": "call_no_close",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "q"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+]
+},
+"output": "<|tool_call>call:ping{}",
+"enable_thinking": null,
+"thinking": false,
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+],
+"expected": {
+"reasoning": null,
+"content": null,
+"tool_calls": [
+{
+"name": "ping",
+"arguments": "{}"
+}
+]
+},
+"reference_tools_called": true
+},
+{
+"name": "call_unknown",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "q"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+]
+},
+"output": "a <|tool_call>call:nope{}<tool_call|>",
+"enable_thinking": null,
+"thinking": false,
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+],
+"expected": {
+"reasoning": null,
+"content": "a ",
+"tool_calls": []
+},
+"reference_tools_called": false
+},
+{
+"name": "no_tools",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "q"
+}
+]
+},
+"output": "a <|tool_call>call:ping{}<tool_call|> b",
+"enable_thinking": null,
+"thinking": false,
+"tools": null,
+"expected": {
+"reasoning": null,
+"content": "a  b",
+"tool_calls": []
+},
+"reference_tools_called": false
+},
+{
+"name": "text_after_call",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "q"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+]
+},
+"output": "<|tool_call>call:ping{}<tool_call|>\nDone.",
+"enable_thinking": null,
+"thinking": false,
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+],
+"expected": {
+"reasoning": null,
+"content": "Done.",
+"tool_calls": [
+{
+"name": "ping",
+"arguments": "{}"
+}
+]
+},
+"reference_tools_called": true
+},
+{
+"name": "choice_none",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "q"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+],
+"tool_choice": "none"
+},
+"output": " a <|tool_call>call:ping{}<tool_call|> b ",
+"enable_thinking": null,
+"thinking": false,
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+],
+"expected": {
+"reasoning": null,
+"content": " a  b ",
+"tool_calls": []
+},
+"reference_tools_called": false
+},
+{
+"name": "stray_quote",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "q"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+]
+},
+"output": "say <|\"|>hi<|\"|>",
+"enable_thinking": null,
+"thinking": false,
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+],
+"expected": {
+"reasoning": null,
+"content": "say <|\"|>hi<|\"|>",
+"tool_calls": []
+},
+"reference_tools_called": false
+},
+{
+"name": "angles",
+"request": {
+"messages": [
+{
+"role": "user",
+"content": "q"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+]
+},
+"output": "a < b <| c <tool",
+"enable_thinking": null,
+"thinking": false,
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Current weather for a city.",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+]
+},
+"days": {
+"type": "integer",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "ping",
+"description": "No arguments.",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "plan",
+"description": "Plan \"a\" trip\n(all legs)",
+"parameters": {
+"type": "object",
+"properties": {
+"legs": {
+"type": "array",
+"description": "the legs",
+"items": {
+"type": "object",
+"properties": {
+"from": {
+"type": "string"
+},
+"to": {
+"type": "string"
+},
+"km": {
+"type": "number"
+}
+},
+"required": [
+"from",
+"to"
+]
+}
+},
+"opts": {
+"type": "object",
+"description": "options",
+"properties": {
+"fast": {
+"type": "boolean",
+"description": "x"
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+}
+},
+"required": [
+"fast"
+]
+},
+"any": {
+"type": [
+"string",
+"null"
+]
+}
+},
+"required": [
+"legs",
+"opts"
+]
+}
+}
+}
+],
+"expected": {
+"reasoning": null,
+"content": "a < b <| c <tool",
+"tool_calls": []
+},
+"reference_tools_called": false
+}
+]
+}

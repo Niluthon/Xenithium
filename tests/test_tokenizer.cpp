@@ -248,28 +248,33 @@ std::string byte_token_sp(int b) {
 }
 
 // SentencePiece-style decoding rules beyond the golden's random cases (byte runs, the strip, streaming steps).
-void test_detokenizer_sp(const tx::Tokenizer &tok) {
+// special: a special token of the vocabulary; strip: the decoder drops one leading space of the text (Gemma's does not).
+void test_detokenizer_sp(const tx::Tokenizer &tok, const std::string &special, bool strip) {
   auto bt = [&](int b) { return tok.token_id(byte_token_sp(b)); };
   const int32_t e2 = bt(0xE2), x82 = bt(0x82), xac = bt(0xAC), xff = bt(0xFF), hello = tok.token_id("\xE2\x96\x81Hello"),
-                im_end = tok.token_id("<|im_end|>"), a = tok.token_id("a");
+                im_end = tok.token_id(special), a = tok.token_id("a");
+  const std::string sp = strip ? "" : " ";
   CHECK(tok.byte_fallback() && e2 >= 0 && x82 >= 0 && xac >= 0 && xff >= 0 && hello >= 0 && im_end >= 0 && a >= 0, "sp tokens found");
   CHECK(tok.byte_value(e2) == 0xE2 && tok.byte_value(hello) == -1 && tok.byte_value(-1) == -1, "byte_value");
   std::vector<std::string> steps;
-  CHECK(stream(tok, {hello, e2, x82, xac, a}, false, &steps) == "Hello\xE2\x82\xAC" "a", "sp euro");
+  CHECK(stream(tok, {hello, e2, x82, xac, a}, false, &steps) == sp + "Hello\xE2\x82\xAC" "a", "sp euro");
   // the run is held until a text token ends it
-  CHECK(steps.size() == 5 && steps[0] == "Hello" && steps[1].empty() && steps[3].empty() && steps[4] == "\xE2\x82\xAC" "a", "sp euro steps");
+  CHECK(steps.size() == 5 && steps[0] == sp + "Hello" && steps[1].empty() && steps[3].empty() && steps[4] == "\xE2\x82\xAC" "a", "sp euro steps");
   // a run that is not valid UTF-8 as a whole: one U+FFFD per byte, the valid prefix included
   CHECK(tok.decode({e2, x82, xac, xff, a}, false) == "\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD" "a", "sp invalid run");
   // a skipped special token does not end a run
   CHECK(tok.decode({e2, im_end, x82, xac}, true) == "\xE2\x82\xAC", "sp run across a skipped special");
-  CHECK(tok.decode({e2, im_end, x82, xac}, false) == "\xEF\xBF\xBD<|im_end|>\xEF\xBF\xBD\xEF\xBF\xBD", "sp run ended by a kept special");
+  CHECK(tok.decode({e2, im_end, x82, xac}, false) == "\xEF\xBF\xBD" + special + "\xEF\xBF\xBD\xEF\xBF\xBD", "sp run ended by a kept special");
   // one leading space of the whole text
-  CHECK(tok.decode({hello, hello}, false) == "Hello Hello" && tok.decode({im_end, hello}, true) == "Hello", "sp strip");
+  CHECK(tok.decode({hello, hello}, false) == sp + "Hello Hello" && tok.decode({im_end, hello}, true) == sp + "Hello", "sp strip");
 }
 
-int run_model(const std::string &model, const std::string &golden_path, bool sp, bool flint = false) {
+enum class Kind { byte_level, flint, metaspace, gemma };
+
+int run_model(const std::string &model, const std::string &golden_path, Kind kind) {
   if (!exists(model + "/tokenizer.json")) {
-    std::printf("SKIP golden: %s/tokenizer.json not found (set XENITHIUM_TOKENIZER_MODEL%s)\n", model.c_str(), sp ? "_SP" : "");
+    std::printf("SKIP golden: %s/tokenizer.json not found (set XENITHIUM_TOKENIZER_MODEL%s)\n", model.c_str(),
+                kind == Kind::metaspace ? "_SP" : kind == Kind::gemma ? "_GEMMA4" : kind == Kind::flint ? "_FLINT" : "");
     return 0;
   }
   tx::Tokenizer tok;
@@ -340,18 +345,19 @@ int run_model(const std::string &model, const std::string &golden_path, bool sp,
   std::printf("golden: %zu cases, %zu tokens, %zu encode mismatches; %zu decode-only checks, %zu decode mismatches\n",
               n_cases, n_tokens, enc_bad, n_dec, dec_bad);
 
-  if (sp) test_detokenizer_sp(tok);
-  else test_detokenizer(tok, flint);
+  if (kind == Kind::metaspace) test_detokenizer_sp(tok, "<|im_end|>", true);
+  else if (kind == Kind::gemma) test_detokenizer_sp(tok, "<turn|>", false);
+  else test_detokenizer(tok, kind == Kind::flint);
   CHECK(!tok.encode("\xFF\xE2\x82" "abc").empty(), "invalid UTF-8 input encodes (as U+FFFD)");
 
-  // load refuses a split pattern it does not implement (the classic pattern with \p{N} dropped).
-  if (!sp) {
+  // load refuses a split it does not implement (the classic pattern with \p{N} dropped; Gemma's with another behaviour).
+  if (kind != Kind::metaspace) {
     std::string js = read_all(model + "/tokenizer.json");
-    const std::string mark = flint ? R"(\\p{N}{1,3})" : R"(\\p{N}| ?)";
+    const std::string mark = kind == Kind::gemma ? "MergedWithPrevious" : kind == Kind::flint ? R"(\\p{N}{1,3})" : R"(\\p{N}| ?)";
     size_t at = js.find(mark);
     CHECK(at != std::string::npos, "pattern located in tokenizer.json");
     if (at != std::string::npos) {
-      js.replace(at, mark.size(), flint ? R"(\\p{N}{1,4})" : " ?");
+      js.replace(at, mark.size(), kind == Kind::gemma ? "MergedWithNext" : kind == Kind::flint ? R"(\\p{N}{1,4})" : " ?");
       const char *tmp = std::getenv("TMPDIR");
       std::string tmpl = std::string(tmp ? tmp : "/tmp") + "/xenithium-tok-XXXXXX";
       std::vector<char> buf(tmpl.begin(), tmpl.end());
@@ -361,7 +367,7 @@ int run_model(const std::string &model, const std::string &golden_path, bool sp,
         std::ofstream(d + "/tokenizer.json", std::ios::binary) << js;
         tx::Tokenizer other;
         std::string e;
-        CHECK(!other.load(d, e) && e.find("split pattern") != std::string::npos, "refuses an unknown split pattern: %s", e.c_str());
+        CHECK(!other.load(d, e) && e.find(kind == Kind::gemma ? "only Split" : "split pattern") != std::string::npos, "refuses an unknown split pattern: %s", e.c_str());
         std::remove((d + "/tokenizer.json").c_str());
         ::rmdir(d.c_str());
       }
@@ -531,11 +537,14 @@ int main() {
   const char *env = std::getenv("XENITHIUM_TOKENIZER_MODEL"), *env_sp = std::getenv("XENITHIUM_TOKENIZER_MODEL_SP");
   const char *home = std::getenv("HOME");
   const std::string models = std::string(home ? home : "") + "/models/";  // the checkpoints' default folder
-  int rc = run_model(env ? env : models + "qwen38-w4a16", golden("XENITHIUM_TOKENIZER_GOLDEN", "tokenizer_golden.json"), false);
-  rc |= run_model(env_sp ? env_sp : models + "nanbeige43-33b-int4", golden("XENITHIUM_TOKENIZER_GOLDEN_SP", "tokenizer_golden_sp.json"), true);
+  int rc = run_model(env ? env : models + "qwen38-w4a16", golden("XENITHIUM_TOKENIZER_GOLDEN", "tokenizer_golden.json"), Kind::byte_level);
+  rc |= run_model(env_sp ? env_sp : models + "nanbeige43-33b-int4", golden("XENITHIUM_TOKENIZER_GOLDEN_SP", "tokenizer_golden_sp.json"), Kind::metaspace);
   // byte-level with the Flint pre-tokenizer (digit groups, CJK runs, cased words); XENITHIUM_TOKENIZER_MODEL_FLINT overrides
   const char *env_fl = std::getenv("XENITHIUM_TOKENIZER_MODEL_FLINT");
-  rc |= run_model(env_fl ? env_fl : models + "flint-int4", golden("XENITHIUM_TOKENIZER_GOLDEN_FLINT", "tokenizer_golden_flint.json"), false, true);
+  rc |= run_model(env_fl ? env_fl : models + "flint-int4", golden("XENITHIUM_TOKENIZER_GOLDEN_FLINT", "tokenizer_golden_flint.json"), Kind::flint);
+  // SentencePiece-style as Gemma 4 states it (a normalizer, no leading U+2581, no strip); XENITHIUM_TOKENIZER_MODEL_GEMMA4 overrides
+  const char *env_g4 = std::getenv("XENITHIUM_TOKENIZER_MODEL_GEMMA4");
+  rc |= run_model(env_g4 ? env_g4 : models + "gemma4-26b-a4b-qat-w4a16", golden("XENITHIUM_TOKENIZER_GOLDEN_GEMMA4", "tokenizer_golden_gemma4.json"), Kind::gemma);
   // Qwen4 (its checkpoint folder: tokenizer-compat/tokenizer.json); XENITHIUM_TOKENIZER_MODEL_QWEN4 overrides
   const char *env_q4 = std::getenv("XENITHIUM_TOKENIZER_MODEL_QWEN4");
   rc |= run_qwen4(env_q4 ? env_q4 : models + "qwen4-35b-a3b-fp8", golden("XENITHIUM_TOKENIZER_GOLDEN_QWEN4", "tokenizer_golden_qwen4.json"));

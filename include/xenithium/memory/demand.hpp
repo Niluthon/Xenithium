@@ -37,6 +37,7 @@ struct KvDemand {
   int64_t asked_tokens = 0;    // fixed: the pool asked for
   int64_t least_tokens = 0;    // after_experts: the pool's least
   double rings_gib = 0;        // sliding-window rings booked beside the pool's pages
+  bool can_share = true;       // per_slot: the runtime also has a pool the slots share (a refusal then names it)
   // fixed / per_slot / vram_left: VRAM past the other parts the load's first pool check keeps free (it can be negative:
   // VRAM the warm-up takes later is still free then), and what an auto pool leaves free (the reserve)
   double first_check_keep_gib = 0;

@@ -409,6 +409,7 @@ void DenseStore::load(const model::Checkpoint &ck, const std::vector<DenseSpec> 
                   }
                   cts[ii][static_cast<size_t>(r * gs + gr)] = h;
                 }
+                if (sp2.w4_sym) continue;  // ctz holds the 8s it was filled with
                 const auto *pz = reinterpret_cast<const uint32_t *>(buf.data(*it2.src_z[i])) + (sr / 8) * src_gs + g0;
                 for (int64_t gr = 0; gr < gs; ++gr) ctz[ii][static_cast<size_t>(r * gs + gr)] = static_cast<uint8_t>((pz[gr] >> (4 * (sr % 8))) & 15u);
               }

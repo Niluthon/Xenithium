@@ -362,6 +362,48 @@ void split_tables(const m::Checkpoint &ck) {
 
 }  // namespace
 
+// Group-32 symmetric int4 (DenseSpec::w4_sym): weight_packed [n][k/8] + weight_scale [n][k/32], no zero points in the file.
+void symmetric_groups(const fs::path &root) {
+  constexpr int64_t n = 64, k = 256, g = 32;
+  const auto write = [&](const char *name, bool zeros) {
+    uint64_t at = 0;
+    const auto tensor = [&](const char *part, const char *dtype, int64_t d0, int64_t d1, int64_t esize) {
+      const uint64_t from = at;
+      at += static_cast<uint64_t>(d0 * d1 * esize);
+      return "\"p" + std::string(part) + "\":{\"dtype\":\"" + dtype + "\",\"shape\":[" + std::to_string(d0) + "," + std::to_string(d1) + "],\"data_offsets\":[" +
+             std::to_string(from) + "," + std::to_string(at) + "]}";
+    };
+    std::string h = "{" + tensor(".weight_packed", "I32", n, k / 8, 4) + "," + tensor(".weight_scale", "BF16", n, k / g, 2);
+    if (zeros) h += "," + tensor(".weight_zero_point", "I32", n / 8, k / g, 4);
+    h += "}";
+    fs::create_directories(root / name);
+    const fs::path file = root / name / "model.safetensors";
+    std::ofstream o(file, std::ios::binary);
+    for (int i = 0; i < 8; ++i) o.put(static_cast<char>((static_cast<uint64_t>(h.size()) >> (8 * i)) & 0xff));
+    o << h;
+    o.close();
+    fs::resize_file(file, 8 + h.size() + at);
+    return m::Checkpoint::open((root / name).string());
+  };
+  m::DenseSpec s;
+  s.name = "p.weight_packed", s.store = m::DenseSpec::Store::w4, s.w4_layout = m::DenseSpec::W4Layout::ct_zp, s.w4_group = static_cast<int>(g), s.w4_sym = true;
+  s.comp = m::Component::attention, s.layer = 0;
+  const m::Checkpoint sym = write("sym", false), asym = write("asym", true);
+  const auto a = ld::dense_slices(sym, {s}, 1);
+  m::DenseSpec with_zeros = s;
+  with_zeros.w4_sym = false;
+  const auto b = ld::dense_slices(asym, {with_zeros}, 1);
+  expect(a.size() == 1 && b.size() == 1 && a[0].src_z.empty() && !b[0].src_z.empty() && a[0].G == g && a[0].bytes == b[0].bytes &&
+             a[0].scale_off == b[0].scale_off && a[0].zero_off == b[0].zero_off && a[0].payload == b[0].payload,
+         "symmetric group 32: no zero-point tensor read, the card's bytes of the asymmetric layout (G " + std::to_string(a.at(0).G) + ", " + std::to_string(a[0].bytes) +
+             " B, " + std::to_string(b.at(0).bytes) + " B)");
+  std::string msg;
+  expect(throws([&] { (void)ld::dense_slices(asym, {s}, 1); }, &msg) && names(msg, {"p.weight_zero_point", "symmetric"}),
+         "refused: zero points in a checkpoint declared symmetric (" + msg + ")");
+  expect(throws([&] { (void)ld::dense_slices(sym, {with_zeros}, 1); }, &msg) && names(msg, {"weight_zero_point"}),
+         "refused: an asymmetric plan over a checkpoint without zero points (" + msg + ")");
+}
+
 int main() {
   const char *tmp = std::getenv("TMPDIR");
   const fs::path dir = fs::path(tmp ? tmp : "/tmp") / ("xen-test-dense-layout-" + std::to_string(::getpid()));
@@ -376,6 +418,7 @@ int main() {
     guard(ck);
     mlp_columns(ck);
     split_tables(ck);
+    symmetric_groups(dir);
   } catch (const std::exception &e) {
     expect(false, std::string("unexpected exception: ") + e.what());
   }

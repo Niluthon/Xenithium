@@ -37,7 +37,7 @@ const model::TensorInfo *w4_offsets_of(const model::Checkpoint &ck, const std::s
 }
 // The logical n of a packed tensor in its layout.
 int64_t w4_n(const model::TensorInfo &t, W4L layout) { return layout == W4L::gptq ? t.dim(1) : t.dim(0); }
-void w4_check(const model::Checkpoint &ck, const std::string &name, const model::TensorInfo &t, int64_t n, int64_t k, W4L layout) {
+void w4_check(const model::Checkpoint &ck, const std::string &name, const model::TensorInfo &t, int64_t n, int64_t k, W4L layout, bool sym = false) {
   if (layout == W4L::mlx) {  // affine, group 64: codes U8 [n][k/2], scales and biases BF16 [n][k/64]
     const int64_t G = kernels::kW4AffGroup;
     if (t.dtype != model::DType::u8 || t.shape.size() != 2) throw std::runtime_error("dense store: " + name + " must be U8 2-D");
@@ -56,6 +56,11 @@ void w4_check(const model::Checkpoint &ck, const std::string &name, const model:
     const model::TensorInfo *s = ck.find(w4_scale_name(name, layout)), *z = ck.find(w4_zeros_name(name, layout));
     if (!s || (s->dtype != model::DType::bf16 && s->dtype != model::DType::f16) || s->shape != std::vector<int64_t>{n, k / G})
       throw std::runtime_error("dense store: " + w4_scale_name(name, layout) + " missing or not BF16 / F16 [n, k/32]");
+    if (sym) {
+      if (n % 16) throw std::runtime_error("dense store: " + name + " n is not a multiple of 16");
+      if (z) throw std::runtime_error("dense store: " + z->name + " in a checkpoint declared symmetric");
+      return;
+    }
     if (n % 16 || !z || z->dtype != model::DType::i32 || z->shape != std::vector<int64_t>{n / 8, k / G})
       throw std::runtime_error("dense store: " + w4_zeros_name(name, layout) + " missing or not I32 [n/8, k/32] (n a multiple of 16)");
     return;
@@ -158,7 +163,7 @@ void place_rows(const model::Checkpoint &ck, const DenseSpec &sp, int64_t d0, in
     }
   if (layout == W4L::ct_zp) {
     if (!w4 || sp.w4_group != kernels::kW4ZpGroup) throw std::runtime_error("dense store: " + sp.name + ": ct_zp needs Store::w4 with group 32");
-    it.src_z.assign(it.src_rows.size(), &ck.at(w4_zeros_name(sp.name, layout)));
+    if (!sp.w4_sym) it.src_z.assign(it.src_rows.size(), &ck.at(w4_zeros_name(sp.name, layout)));
     it.G = kernels::kW4ZpGroup;
   }
   if (layout == W4L::mlx) {
@@ -180,7 +185,7 @@ void place_rows(const model::Checkpoint &ck, const DenseSpec &sp, int64_t d0, in
     if (a.dtype != t.dtype || ((w4 || w4d) ? w4_k(a, layout) : a.numel() / std::max<int64_t>(1, a.dim(0))) != cols_all)
       throw std::runtime_error("dense store: " + an + " does not match " + sp.name + "'s columns and dtype");
     if (w4 || w4d) {
-      w4_check(ck, an, a, a_n, cols_all, layout);
+      w4_check(ck, an, a, a_n, cols_all, layout, sp.w4_sym);
       it.src_s.push_back(&ck.at(w4_scale_name(an, layout)));
       if (layout == W4L::gptq) it.src_z.push_back(&ck.at(w4_zeros_name(an)));
       if (w4 && layout == W4L::gptq) {
@@ -188,7 +193,7 @@ void place_rows(const model::Checkpoint &ck, const DenseSpec &sp, int64_t d0, in
         if ((o != nullptr) != !it.src_o.empty()) throw std::runtime_error("dense store: " + an + " and " + sp.name + " do not both have offsets");
         if (o) it.src_o.push_back(o);
       }
-      if (layout == W4L::ct_zp || layout == W4L::mlx) it.src_z.push_back(&ck.at(w4_zeros_name(an, layout)));
+      if ((layout == W4L::ct_zp && !sp.w4_sym) || layout == W4L::mlx) it.src_z.push_back(&ck.at(w4_zeros_name(an, layout)));
     }
     if (sp.split == DenseSpec::Split::rows && heads > 0 && heads < C) {
       // fewer heads than cards: this card's head whole
@@ -281,7 +286,7 @@ std::vector<DenseSlice> dense_slices(const model::Checkpoint &ck, const std::vec
     const W4L layout = sp.w4_layout;
     const int64_t d0 = w4 || w4d ? w4_n(t, layout) : t.dim(0);
     const int64_t cols_all = w4 || w4d ? w4_k(t, layout) : t.shape.empty() ? 1 : t.numel() / std::max<int64_t>(1, d0);
-    if (w4 || w4d) w4_check(ck, sp.name, t, d0, cols_all, layout);
+    if (w4 || w4d) w4_check(ck, sp.name, t, d0, cols_all, layout, sp.w4_sym);
     // A matrix source is bf16, or f16 (converted to bf16 at load); raw tensors keep their bytes.
     if (!w4 && !w4d && sp.store != DenseSpec::Store::raw && t.dtype != model::DType::bf16 && t.dtype != model::DType::f16)
       throw std::runtime_error("dense store: " + sp.name + " must be bf16 (or f16, converted at load) to be stored as a matrix");

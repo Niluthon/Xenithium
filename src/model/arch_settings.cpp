@@ -22,15 +22,8 @@ std::string read_text(const std::string &path) {
   return ss.str();
 }
 
-// A block drafter's config.json names its architecture (DFlash 2 or DSpine): the server's test, on the text.
-bool names_block_drafter(const std::string &dir) {
-  const std::string text = read_text(dir + "/config.json");
-  const auto names = [&](std::string_view n) { return text.find("\"" + std::string(n) + "\"") != std::string::npos; };
-  if (names(arch::kDFlash2Arch)) return true;
-  for (const auto n : arch::kDSpineArchs)
-    if (names(n)) return true;
-  return false;
-}
+// A drafter's config.json names its architecture (DFlash 2, DSpine, Gemma 4's assistant): the server's test, on the text.
+bool names_drafter(const std::string &dir) { return arch::names_drafter(read_text(dir + "/config.json")); }
 
 // A trained bank: safetensors with the selector's indexer tensors, not a checkpoint.
 bool holds_trained_bank(const std::string &dir) {
@@ -50,8 +43,8 @@ std::optional<st::PathVerdict> check_model_path(st::PathRole role, const std::st
       if (is_file(dir + "/mtp-dense.safetensors")) return std::nullopt;
       return st::PathVerdict{.message = "no mtp-dense.safetensors: not an MTP drafter checkpoint?", .warning = true};
     case st::PathRole::block_drafter:
-      if (names_block_drafter(dir)) return std::nullopt;
-      return st::PathVerdict{.message = "config.json names no block drafter (" + arch::block_drafter_arch_names() + ")", .warning = true};
+      if (names_drafter(dir)) return std::nullopt;
+      return st::PathVerdict{.message = "config.json names no drafter (" + arch::block_drafter_arch_names() + "; for gemma4 " + std::string(arch::kGemma4AssistantArch) + ")", .warning = true};
     case st::PathRole::select_bank:
       if (holds_trained_bank(dir)) return std::nullopt;
       return st::PathVerdict{.message = "no trained indexer tensors (*.safetensors with _qsa_indexer) in this folder"};

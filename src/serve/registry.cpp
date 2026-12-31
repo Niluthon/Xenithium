@@ -3,6 +3,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "xenithium/arch/gemma4/serve.hpp"
 #include "xenithium/arch/nemochonk/serve.hpp"
 #include "xenithium/arch/qwen35/serve.hpp"
 #include "xenithium/arch/qwen38/serve.hpp"
@@ -17,6 +18,7 @@ const std::vector<BackendEntry> &backend_registry() {
       arch::qwen38::serve_entry(),
       arch::qwen35::serve_entry(),  // also the llama and flint archs
       arch::nemochonk::serve_entry(),
+      arch::gemma4::serve_entry(),
   };
   return entries;
 }

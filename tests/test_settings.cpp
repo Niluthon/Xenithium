@@ -392,6 +392,12 @@ void test_tp_split() {
     }
     expect(!finding_on(check_on(arch, {{"XEN_TP_SPLIT", "even"}}), "XEN_TP_SPLIT"), std::string(arch) + " takes even");
   }
+  // gemma4: one or two cards, bf16 KV, its assistant as the only drafter
+  expect(finding_on(check_on("gemma4", {{"XEN_TP", "4"}}), "XEN_TP") && !finding_on(check_on("gemma4", {{"XEN_TP", "2"}}), "XEN_TP") &&
+             !finding_on(check_on("gemma4", {{"XEN_TP", "1"}, {"XEN_CARD", "1"}}), "XEN_CARD"),
+         "gemma4 runs on two cards, or on one, any of them");
+  expect(finding_on(check_on("gemma4", {{"XEN_TP", "1"}, {"XEN_KV", "int8"}}), "XEN_KV") && !finding_on(check_on("gemma4", {{"XEN_TP", "1"}, {"XEN_KV", "bf16"}}), "XEN_KV"),
+         "gemma4 takes bf16 KV only");
   // the backends' own refusals (an uneven table against the checkpoint and the options) are declared for the docs
   const st::Rule &declared = xenithium::arch::qwen38::backend_rule(xenithium::arch::qwen38::BackendRule::tp_split);
   expect(declared.id == "tp-split.uneven-experts" && declared.backend_checked && declared.keys.front() == "XEN_TP_SPLIT",

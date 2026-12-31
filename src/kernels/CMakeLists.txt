@@ -7,22 +7,23 @@
 # which slows a kernel that does not spill. Both libraries are shared: their device code is compiled once per build.
 
 xenithium_kernel_family(gemm
-  SOURCES int8_gemm.cpp w4a16_gemm.cpp dense.cpp pf_dense.cpp mlp.cpp w4kn_rows.cpp lora.cpp
+  SOURCES int8_gemm.cpp w4a16_gemm.cpp dense.cpp pf_dense.cpp mlp.cpp w4kn_rows.cpp lora.cpp geglu.cpp
   XL      w4a16_rows.cpp onednn_pf.cpp
-  REF     lora_ref.cpp w4a16_ref.cpp)
+  REF     lora_ref.cpp w4a16_ref.cpp geglu_ref.cpp)
 xenithium_kernel_family(attention
   SOURCES gqa.cpp gqa_sel.cpp qsa.cpp kv_copy.cpp
-  XL      gqa_rows.cpp gqa_staged.cpp gqa_fa.cpp gqa_seg.cpp gqa_sdpa.cpp qsa_pf_xmx.cpp
-  REF     qsa_ref.cpp gqa_ref.cpp)
+  XL      gqa_rows.cpp gqa_staged.cpp gqa_fa.cpp gqa_seg.cpp gqa_sdpa.cpp qsa_pf_xmx.cpp gqa_span.cpp
+  REF     qsa_ref.cpp gqa_ref.cpp gqa_span_ref.cpp)
 xenithium_kernel_family(linear_attention
   SOURCES gdn.cpp gdn_rows.cpp gdn_core8.cpp
   XL      gdn_scan.cpp gdn_core16.cpp gdp_rows.cpp)
 xenithium_kernel_family(moe
-  SOURCES moe.cpp moe_rows.cpp moe_aff.cpp moe_fp8.cpp
+  SOURCES moe.cpp moe_rows.cpp moe_aff.cpp moe_fp8.cpp moe_g32.cpp
   XL      moe_rows_gu.cpp moe_aff_rows.cpp moe_rows_fp8_blk.cpp
-  REF     moe_cpu.cpp fp8_experts.cpp tp_blob.cpp)
+  REF     moe_cpu.cpp fp8_experts.cpp tp_blob.cpp moe_g32_ref.cpp)
 xenithium_kernel_family(residual
-  SOURCES rmsnorm.cpp hc.cpp hc_fused.cpp hc_steer.cpp hc_steer_ref.cpp)
+  SOURCES rmsnorm.cpp hc.cpp hc_fused.cpp hc_steer.cpp hc_steer_ref.cpp norm_join.cpp
+  REF     norm_join_ref.cpp)
 xenithium_kernel_family(embed
   SOURCES embed_aff.cpp ple.cpp
   REF     ple_ref.cpp)
@@ -36,8 +37,10 @@ xenithium_kernel_family(encoder
   SOURCES vit.cpp
   XL      vit_onednn.cpp vit_attn_xmx.cpp
   REF     vit_ref.cpp)
-# the vision encoder's own kernels keep the header's rounding points on the card (no contraction / reassociation)
-set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/encoder/vit.cpp PROPERTIES COMPILE_OPTIONS "-fp-model=precise")
+# the vision encoder's own kernels and the norm joins keep their header's rounding points on the card (no contraction /
+# reassociation): their gates compare with the host references bit for bit
+set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/encoder/vit.cpp ${CMAKE_CURRENT_SOURCE_DIR}/residual/norm_join.cpp
+                            PROPERTIES COMPILE_OPTIONS "-fp-model=precise")
 
 # Weight packers and the exact CPU references: host code shared by kernels, loaders and tests. Position-independent:
 # the shared kernel library links the few packers its kernels call (bf16 conversions, the W4 row packer).

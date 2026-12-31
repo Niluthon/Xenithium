@@ -497,8 +497,10 @@ struct Tokenizer::Impl {
   // the text's first piece gets a leading U+2581 (prepend scheme first / always), a character missing from the vocab
   // becomes its UTF-8 bytes' <0xXX> tokens; decoding maps U+2581 back to ' ', joins each run of byte tokens (a run that is
   // not valid UTF-8 as a whole decodes to one U+FFFD per byte) and strips one leading space of the whole text.
+  // The Gemma form says the same mapping as a normalizer, with no leading U+2581 and no strip.
+  enum class Prepend : uint8_t { none, first, always };  // first: only a piece at offset 0 of the text
   bool sp = false;
-  bool sp_prepend_always = false;  // false: prepend scheme "first" (only a piece at offset 0 of the text)
+  Prepend sp_prepend = Prepend::first;
   bool sp_strip = true;  // the decoder's Strip(' ', 1, 0)
   std::vector<int16_t> byte_of;  // sp: id -> the byte of a <0xXX> token, -1 otherwise
   std::array<int32_t, 256> byte_id{};
@@ -560,8 +562,9 @@ bool Tokenizer::Impl::load(const std::string &model_dir, std::string &err) {
   };
   const json::Value *trunc = root.get("truncation");
   if (trunc && !trunc->is_null()) return fail("truncation is not supported");
-  // normalizer: NFC or none
+  // normalizer: NFC or none (or Gemma's ' ' -> U+2581, with its pre_tokenizer: load_sp)
   const json::Value *norm = root.get("normalizer");
+  if (is_type(norm, "Replace")) return load_sp(root, path, err);
   if (!norm || norm->is_null()) nfc = false;
   else if (!is_type(norm, "NFC")) return fail("normalizer: only NFC is supported");
   // pre_tokenizer: Metaspace (SentencePiece-style) or Sequence[Split(<the pattern>, Isolated), ByteLevel(no prefix space,
@@ -853,7 +856,8 @@ bool Tokenizer::Impl::load_added(const json::Value &root, const std::string &pat
 
 // tokenizer.json of a SentencePiece-style BPE (e.g. Nanbeige4.3, LlamaTokenizer): no normaliser, Metaspace(U+2581,
 // prepend first / always, split false), BPE with byte_fallback over the pieces' characters, decoder Sequence[Replace(U+2581
-// -> ' '), ByteFallback, Fuse, Strip(' ', 1, 0)].
+// -> ' '), ByteFallback, Fuse, Strip(' ', 1, 0)]. Or Gemma's form of it: normalizer Replace(' ' -> U+2581), pre_tokenizer
+// Split(' ', MergedWithPrevious), which finds no ' ' left to split at, and no Strip.
 bool Tokenizer::Impl::load_sp(const json::Value &root, const std::string &path, std::string &err) {
   auto fail = [&](const std::string &m) {
     err = path + ": " + m;
@@ -861,13 +865,27 @@ bool Tokenizer::Impl::load_sp(const json::Value &root, const std::string &path, 
   };
   static const std::string kMeta = "\xE2\x96\x81";  // U+2581
   sp = true;
-  if (nfc) return fail("Metaspace pre_tokenizer with a normalizer is not supported");
   const json::Value *pre = root.get("pre_tokenizer");
-  const std::string *rep = pre->get_string("replacement"), *scheme = pre->get_string("prepend_scheme");
-  if (!rep || *rep != kMeta) return fail("Metaspace: only the replacement U+2581 is supported");
-  if (!scheme || (*scheme != "first" && *scheme != "always")) return fail("Metaspace: only prepend_scheme first / always is supported");
-  sp_prepend_always = *scheme == "always";
-  if (!is_false(pre->get("split"))) return fail("Metaspace: split true is not supported");
+  if (const json::Value *norm = root.get("normalizer"); is_type(norm, "Replace")) {
+    const auto text_of = [](const json::Value *v) {
+      const json::Value *p = v->get_object("pattern");
+      return p ? p->get_string("String") : nullptr;
+    };
+    const std::string *from = text_of(norm), *to = norm->get_string("content");
+    if (!from || *from != " " || !to || *to != kMeta) return fail("normalizer: Replace must map ' ' to U+2581");
+    const std::string *at = is_type(pre, "Split") ? text_of(pre) : nullptr, *how = at ? pre->get_string("behavior") : nullptr;
+    if (!at || *at != " " || !how || *how != "MergedWithPrevious" || !is_false(pre->get("invert")))
+      return fail("pre_tokenizer: only Split(' ', MergedWithPrevious) is supported behind the ' ' -> U+2581 normalizer");
+    nfc = false;
+    sp_prepend = Prepend::none;
+  } else {
+    if (nfc) return fail("Metaspace pre_tokenizer with a normalizer is not supported");
+    const std::string *rep = pre->get_string("replacement"), *scheme = pre->get_string("prepend_scheme");
+    if (!rep || *rep != kMeta) return fail("Metaspace: only the replacement U+2581 is supported");
+    if (!scheme || (*scheme != "first" && *scheme != "always")) return fail("Metaspace: only prepend_scheme first / always is supported");
+    sp_prepend = *scheme == "always" ? Prepend::always : Prepend::first;
+    if (!is_false(pre->get("split"))) return fail("Metaspace: split true is not supported");
+  }
   const json::Value *dec = root.get("decoder");
   const json::Value *ds = is_type(dec, "Sequence") ? dec->get_array("decoders") : nullptr;
   if (!ds || ds->arr.size() < 3 || ds->arr.size() > 4 || !is_type(&ds->arr[0], "Replace") || !is_type(&ds->arr[1], "ByteFallback") ||
@@ -1070,7 +1088,7 @@ void Tokenizer::Impl::segment(std::string_view text, std::vector<int32_t> &out, 
       if (ch == ' ') w.append(kMeta);
       else w.push_back(ch);
     }
-    if ((first || sp_prepend_always) && w.compare(0, kMeta.size(), kMeta) != 0) w.insert(0, kMeta);
+    if ((sp_prepend == Prepend::always || (sp_prepend == Prepend::first && first)) && w.compare(0, kMeta.size(), kMeta) != 0) w.insert(0, kMeta);
     bpe_sp(w, out);
     return;
   }

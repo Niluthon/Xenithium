@@ -75,6 +75,7 @@ with, not the engine's name for the family, so several differ from the architect
 | `qwen35` (Qwen3.8-27B) | `qwen3_5` |
 | `llama` (Nanbeige4.3-33B) | `llama` |
 | `flint` (Recursive Flint) | `flint` |
+| `gemma4` (Gemma 4 26B-A4B and 31B, [details](gemma4.md)) | `gemma4` |
 | `nemochonk` (Mistral 5 NemoChonk Nano) | none: recognised by its `params.json` |
 
 A `model_type` no module serves is refused at load with the value it read:
@@ -128,10 +129,15 @@ models](../README.md#supported-models) table use, so a download under that name 
 | `qwen38-27b-dflash2-int4-gptq` (drafter) | `qwen35` | [Launch80/Qwen3.8-27B-DFlash2-Int4-baked-drafter](https://huggingface.co/Launch80/Qwen3.8-27B-DFlash2-Int4-baked-drafter) |
 | `nanbeige43-33b-int4` | `llama` | [Nanbeige/Nanbeige4.3-33B-INT4](https://huggingface.co/Nanbeige/Nanbeige4.3-33B-INT4) |
 | `flint-int4` | `flint` | [RecursiveSI/flint-int4](https://huggingface.co/RecursiveSI/flint-int4) |
+| `gemma4-26b-a4b-qat-w4a16` | `gemma4` | [cyankiwi/gemma-4-26B-A4B-it-qat-AWQ-INT4](https://huggingface.co/cyankiwi/gemma-4-26B-A4B-it-qat-AWQ-INT4) |
+| `gemma4-26b-a4b-qat-assistant` (drafter) | `gemma4` | [google/gemma-4-26B-A4B-it-qat-q4_0-unquantized-assistant](https://huggingface.co/google/gemma-4-26B-A4B-it-qat-q4_0-unquantized-assistant) |
+| `gemma4-31b-qat-w4a16` | `gemma4` | [google/gemma-4-31B-it-qat-w4a16-ct](https://huggingface.co/google/gemma-4-31B-it-qat-w4a16-ct) |
+| `gemma4-31b-qat-assistant` (drafter) | `gemma4` | [google/gemma-4-31B-it-qat-q4_0-unquantized-assistant](https://huggingface.co/google/gemma-4-31B-it-qat-q4_0-unquantized-assistant) |
 | `NemoChonk-Nano-95B-A7B-Preview` | `nemochonk` | [mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) |
 
-A drafter (a `DFlash 2` or `DSpine` block drafter, or the checkpoint's own MTP layer) is a separate checkpoint
-folder of its own, named by `XEN_DRAFTER_MODEL` — download it the same way and give the server both folders.
+A drafter that is a checkpoint of its own (a `DFlash 2` or `DSpine` block drafter, or Gemma 4's assistant) is a
+separate folder, named by `XEN_DRAFTER_MODEL` — download it the same way and give the server both folders. An MTP
+layer is part of its model's checkpoint and needs no folder.
 
 ## Per-model settings
 

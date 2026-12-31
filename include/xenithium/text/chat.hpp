@@ -119,6 +119,12 @@ class ChatFormat {
   // A tool message's text parts reach a Jinja template joined with "\n" into one part (the usual rule for chat templates);
   // false keeps them apart (Qwen4's template concatenates them, as its encoder does).
   virtual bool join_tool_parts() const { return true; }
+  // A Jinja template that loops over content parts gets every content as parts; true hands it a content sent as one
+  // string as that string (Gemma 4's template renders the two differently: a space follows each part of a system turn).
+  virtual bool plain_content() const { return false; }
+  // false: the format has no renderer of its own, its prompts are the checkpoint's Jinja template (open_chat_format then
+  // needs one).
+  virtual bool built_in() const { return true; }
   virtual std::unique_ptr<OutputParser> parser(bool thinking, bool tools) const = 0;
   // Same, given the request's `tools` array (nullptr = the request has none). Prefer this one:
   // each parsed argument is coerced to the type its parameter schema declares

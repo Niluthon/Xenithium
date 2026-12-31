@@ -826,11 +826,15 @@ struct Server::Impl final : core::EventSink {
     think_begin = tok.token_id("<think>");
     if (think_begin < 0) think_begin = tok.token_id("[THINK]");
     if (think_end < 0) think_end = tok.token_id("[/THINK]");
+    if (think_begin < 0) think_begin = tok.token_id("<|channel>");
+    if (think_end < 0) think_end = tok.token_id("<channel|>");
     for (const char* m : {"<think>", "</think>", "<tool_call>", "</tool_call>",
-                          "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "[CALL_ID]"})
+                          "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "[CALL_ID]",
+                          "<|channel>", "<channel|>", "<|tool_call>", "<tool_call|>", "<|\"|>"})
       if (const int32_t id = tok.token_id(m); id >= 0 && tok.is_special(id)) parser_markup.push_back(id);
     im_start = tok.token_id("<|im_start|>");
     if (im_start < 0) im_start = tok.token_id("<|assistant|>");  // role-marker templates (flint): the generation prompt's header
+    if (im_start < 0) im_start = tok.token_id("<|turn>");
     if (im_start < 0) im_start = tok.token_id("<|start|>");      // Muse's native message header (the generation prompt starts one)
   }
 

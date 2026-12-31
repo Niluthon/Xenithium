@@ -1,7 +1,7 @@
 // xenithium-inspect: open a model directory through its architecture module, validate the
 // checkpoint against the arch's expectations, and print the per-card byte budget of a
 // deployment (VRAM fit, hot experts, decode floor). Host-only: no card needed.
-// xenithium-inspect MODEL_DIR [--cards N] [--rows R] [--context N] [--seqs N]
+// xenithium-inspect MODEL_DIR [--cards N] [--rows R] [--context N] [--seqs N] [--prefill-chunk N]
 // [--dense-bytes 1|2] [--kv-bytes 1|2] [--drafter] [--unique-experts U]
 // [--card b70|b65|b60|b50] [--bw GBS] [--vram-gib G] [--reserve-gib G] [--gpu-embed] [--kv-shard heads|tokens]
 // Exit status: 0 = the checkpoint is what the arch serves, 1 = validation problems,
@@ -25,7 +25,7 @@ namespace {
 
 void usage() {
   std::fprintf(stderr,
-               "usage: xenithium-inspect MODEL_DIR [--cards N] [--rows R] [--context N] [--seqs N]\n"
+               "usage: xenithium-inspect MODEL_DIR [--cards N] [--rows R] [--context N] [--seqs N] [--prefill-chunk N]\n"
                "         [--dense-bytes 1|2] [--kv-bytes 1|2] [--drafter] [--unique-experts U]\n"
                "         [--card b70|b65|b60|b50] [--bw GBS] [--vram-gib G] [--reserve-gib G] [--gpu-embed] [--kv-shard heads|tokens]\n");
 }
@@ -54,6 +54,7 @@ int main(int argc, char **argv) {
     else if (a == "--rows") p.rows = std::atoi(next());
     else if (a == "--context") p.context = std::atoll(next());
     else if (a == "--seqs") p.seqs = std::atoi(next());
+    else if (a == "--prefill-chunk") p.prefill_rows = std::atoi(next());
     else if (a == "--dense-bytes") p.dense_bytes = std::atoi(next());
     else if (a == "--kv-bytes") p.kv_bytes = std::atoi(next());
     else if (a == "--drafter") p.drafter = true;

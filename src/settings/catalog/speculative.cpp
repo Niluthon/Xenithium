@@ -54,11 +54,11 @@ constexpr Setting kEntries[] = {
          "Takes: - VRAM for the drafter.\n"
          "KV context (qwen35): the MTP layer keeps its own KV for every token, so the pool holds fewer tokens.\n"
          "Output: the same.\n"
-         "Note: flint has no MTP layer and needs `XEN_DRAFTER_MODEL`."},
+         "Note: flint and gemma4 have no MTP layer and need `XEN_DRAFTER_MODEL`."},
     {.key = "XEN_DRAFTER_MODEL", .flag = "--drafter-model", .label = "DFlash drafter", .group = Group::speculative, .kind = Kind::path,
      .bounds = {.empty_ok = true}, .names = kDrafterModelNames, .bind = bind<&serve::Options::drafter_model>(), .value_hint = "DIR",
      .needs = {Capability::block_drafter}, .moves_memory = true, .path = PathRole::block_drafter,
-     .brief = "A separate block drafter (DFlash 2 or DSpine). On qwen35 it runs alone, or beside the MTP layer (`XEN_DRAFTER_MTP_FROM` above 0). It guesses up to 7 tokens per step, DSpine b16 up to 15.\n"
+     .brief = "A separate block drafter (DFlash 2 or DSpine), or gemma4's assistant checkpoint. On qwen35 it runs alone, or beside the MTP layer (`XEN_DRAFTER_MTP_FROM` above 0). It guesses up to 7 tokens per step, DSpine b16 up to 15.\n"
          "\n"
          "`empty`  the MTP drafter\n"
          "\n"
@@ -74,7 +74,7 @@ constexpr Setting kEntries[] = {
          "with DSpine; flint about 1 GiB; qwen38 about 0.5 GiB.\n"
          "KV context (qwen35 / flint): the drafter's VRAM comes out of the auto KV pool.\n"
          "Output: the same.",
-     .docs = "A separate block drafter (DFlash 2 or DSpine). On qwen35 it runs alone, or beside the MTP layer (`XEN_DRAFTER_MTP_FROM` above 0). It guesses up to 7 tokens per step, DSpine b16 up to "
+     .docs = "A separate block drafter (DFlash 2 or DSpine), or gemma4's assistant checkpoint. On qwen35 it runs alone, or beside the MTP layer (`XEN_DRAFTER_MTP_FROM` above 0). It guesses up to 7 tokens per step, DSpine b16 up to "
         "15.<br><br>`empty`  the MTP drafter<br><br>&bull; qwen35 with DFlash 2 (`qwen38-27b-dflash2`): faster than the MTP layer on every kind "
         "of text, most on maths.<br>&bull; A DFlash 2 drafter with GPTQ int4 Linears (sym, group 128, no act order) loads as it is: its int4 "
         "matrices stay int4, the others are dequantised at load.<br>&bull; qwen35 with DSpine (`qwen38-27b-dspine-b16`, 16-token blocks): with "
@@ -233,7 +233,7 @@ constexpr Setting kEntries[] = {
          "Takes (deeper): - time per step, wasted when they miss.\n"
          "Limits: up to 7 guesses with `XEN_SEG_ROWS` 8, 15 with 16. Streams x (guesses + 1) must fit `XEN_STEP_ROWS`. The Qwen3.8-27B's MTP "
          "drafter alone (no `XEN_DRAFTER_MODEL`) guesses at most 6; deeper entries run at 6.\n"
-         "Note: the adaptive depth picks at or below these. flint runs 8-row steps: `7,3,1,1`.\n"
+         "Note: the adaptive depth picks at or below these. flint runs 8-row steps: `7,3,1,1`. gemma4: `6,4,3,2,2,2,1,1` (26B-A4B), `7,3,1,1` (31B).\n"
          "Output: the same."},
     {.key = "XEN_DRAFTER_WIDE", .flag = "--drafter-wide", .label = "16-row drafts after", .group = Group::speculative, .kind = Kind::integer,
      .bounds = {.lo = 0, .hi = 15, .choices = kDrafterWideChoices}, .bind = bind<&serve::Options::drafter_wide>(), .unit = "accepted", .value_hint = "N",

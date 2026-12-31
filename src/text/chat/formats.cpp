@@ -1086,6 +1086,37 @@ class MistralV15Chat final : public text::ChatFormat {
   }
 };
 
+// Gemma 4: the prompts are the checkpoint's template (JinjaChat over this one); reasoning is off unless asked for, and a
+// reply that reasons opens the channel itself.
+class Gemma4Chat final : public text::ChatFormat {
+ public:
+  bool built_in() const override { return false; }
+  bool plain_content() const override { return true; }
+  bool join_tool_parts() const override { return false; }
+  // tool_choice "none": with the tools in the prompt the model still calls one and the reply would be empty
+  bool exclude_tools_on_none() const override { return true; }
+  bool render(const Value &, const Value *, const text::ChatOptions &, std::string &, std::string &err) const override {
+    return fail(err, "gemma4: the checkpoint's chat template is not loaded");
+  }
+  bool thinking(const Value *v) const override {  // the template's `enable_thinking | default(false)`
+    if (!v || v->is_null()) return false;
+    switch (v->type) {
+      case Type::boolean: return v->b;
+      case Type::number: return v->num != 0;
+      case Type::string: return !v->str.empty();
+      case Type::array: return !v->arr.empty();
+      case Type::object: return !v->obj.empty();
+      default: return false;
+    }
+  }
+  std::unique_ptr<text::OutputParser> parser(bool, bool tools) const override { return make_gemma4_parser(tools, nullptr); }
+  std::unique_ptr<text::OutputParser> parser(bool, const Value *tools) const override {
+    const bool have = tools && !tools->is_null();
+    return make_gemma4_parser(have, have ? tools : nullptr);
+  }
+  std::unique_ptr<text::OutputParser> parser_no_tool_calls(bool) const override { return make_gemma4_parser(false, nullptr, true); }
+};
+
 // The checkpoint's template through the Jinja interpreter, over the normalised conversation.
 class JinjaChat final : public text::ChatFormat {
  public:
@@ -1104,7 +1135,7 @@ class JinjaChat final : public text::ChatFormat {
     for (const auto &m : msgs) {
       Value o = Value::object();
       o.set("role", Value::string(m.role));
-      if (parts) {
+      if (parts && !(m.plain && base_->plain_content())) {
         Value c = Value::array();
         for (size_t k = 0; k < m.parts.size(); ++k) {
           Value part = Value::object();
@@ -1204,6 +1235,7 @@ std::unique_ptr<ChatFormat> make_chat_format(ChatTemplate t) {
   if (t == ChatTemplate::flint) return std::make_unique<Glm47Chat>();
   if (t == ChatTemplate::qwen4) return std::make_unique<Qwen4Chat>();
   if (t == ChatTemplate::mistral_v15) return std::make_unique<MistralV15Chat>();
+  if (t == ChatTemplate::gemma4) return std::make_unique<Gemma4Chat>();
   return std::make_unique<Qwen3Chat>(t);  // muse_glimmer: the Qwen renderer + the atem tool-call parser
 }
 

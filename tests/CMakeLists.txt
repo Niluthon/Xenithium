@@ -109,6 +109,14 @@ xenithium_test(muse-page-select GPU LIBS xenithium_kernels)  # opens no device (
 set_tests_properties(muse-page-select PROPERTIES LABELS host)
 xenithium_test(gqa128 GPU TIMEOUT 600 LIBS xenithium_kernels)
 xenithium_test(gqa-flint GPU TIMEOUT 600 LIBS xenithium_kernels)
+xenithium_test(gqa-span GPU TIMEOUT 300 LIBS xenithium_kernels)
+xenithium_test(norm-join GPU LIBS xenithium_kernels)  # the gain norms and post-norm joins == their host references, bit for bit
+xenithium_test(geglu GPU LIBS xenithium_kernels)  # the GeGLU == its host reference, bit for bit; its table vs gelu_tanh in double
+xenithium_test(moe-g32 GPU LIBS xenithium_kernels)  # int4 group-32 experts with a GeGLU: the router and the experts vs their host references (exact inputs bit for bit)
+xenithium_test(gemma4 LIBS xenithium_model)  # configs, refusals, the drafter against its target
+target_compile_definitions(xenithium-test-gemma4 PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+xenithium_test(gemma4-model GPU TIMEOUT 900 LIBS xenithium_arch xenithium_text xenithium_eval)  # prompt calls, steps and rollbacks of a loaded checkpoint against each other (XEN_GEMMA4_MODEL)
+target_compile_definitions(xenithium-test-gemma4-model PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(moe-aff GPU TIMEOUT 600 LIBS xenithium_kernels)
 xenithium_test(dflash GPU LIBS xenithium_kernels)
 xenithium_test(ple GPU LIBS xenithium_kernels)

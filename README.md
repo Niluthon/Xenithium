@@ -234,6 +234,8 @@ Dense attention scales quadratically with context length by reading the entire K
 | **Nanbeige4.3-33B** | `llama` | 2 / 1 | [`Nanbeige/Nanbeige4.3-33B-INT4`](https://huggingface.co/Nanbeige/Nanbeige4.3-33B-INT4) | *None* |
 | **Qwen4-35B-A3B** | `qwen38` | 2 / 1 | [`Wrapzii/Qwen4-35B-A3B-Abliterated-W4A16-AutoRound`](https://huggingface.co/Wrapzii/Qwen4-35B-A3B-Abliterated-W4A16-AutoRound)<br>*(FP8 as published: [`Qwen/Qwen4-35B-A3B-FP8`](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8); [details](docs/qwen4-35b-a3b.md))* | `self` *(the checkpoint's own MTP layer)*<br>[`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) *(DFlash 2 block drafter)* |
 | **Mistral 5 NemoChonk Nano 95B-A7B** | `nemochonk` | 4 / 2 | [`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | *built in (the checkpoint's MTP layer)* |
+| **Gemma 4 26B-A4B** | `gemma4` | 2 / 1 | [`cyankiwi/gemma-4-26B-A4B-it-qat-AWQ-INT4`](https://huggingface.co/cyankiwi/gemma-4-26B-A4B-it-qat-AWQ-INT4) *(text only; a third party's AWQ quantisation of the QAT weights; [details](docs/gemma4.md))* | [`google/gemma-4-26B-A4B-it-qat-q4_0-unquantized-assistant`](https://huggingface.co/google/gemma-4-26B-A4B-it-qat-q4_0-unquantized-assistant) |
+| **Gemma 4 31B** | `gemma4` | 2 / 1 | [`google/gemma-4-31B-it-qat-w4a16-ct`](https://huggingface.co/google/gemma-4-31B-it-qat-w4a16-ct) *(text only; [details](docs/gemma4.md))* | [`google/gemma-4-31B-it-qat-q4_0-unquantized-assistant`](https://huggingface.co/google/gemma-4-31B-it-qat-q4_0-unquantized-assistant) |
 
 <details>
 <summary><b>🔍 Architectural Capabilities & Recommendations</b></summary>
@@ -244,6 +246,7 @@ Dense attention scales quadratically with context length by reading the entire K
 - **Recursive Flint INT4** *(MoE, 256 experts top-6, sliding-window + full attention with sinks)*: High-throughput INT4 prefill, DFlash 2, full 262K context on a single card.
 - **Nanbeige4.3-33B** *(Dense Llama architecture)*: Multi-row prefill, prefix cache.
 - **Qwen4-35B-A3B** *(the Flash-Next network at hidden 2048, 256 experts top-8)*: two drafters. Its own MTP layer (`XEN_MTP=self`), or the DFlash 2 block drafter [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (`XEN_DRAFTER_MODEL`, on by default; 8-token blocks, which the engine runs as 8-row segments on its own). The DFlash 2 drafter was trained against the NVFP4 build of this network, so its acceptance on other quantisations is not verified here. Every expert stays in VRAM on two cards; the published FP8 checkpoint loads as it is (W8A16 experts, the quality reference).
+- **Gemma 4** *(26B-A4B: MoE, 128 experts top-8 beside a dense MLP; 31B: dense; sliding-window + full attention)*: one or two cards, text only, bf16 KV, the assistant drafter, no prefix cache. Presets: `models/presets/gemma4-26b-a4b.env`, `gemma4-31b.env`.
 - **Mistral 5 NemoChonk Nano 95B-A7B** *(MoE, 512 experts top-10, recurrent GDP layers + sparse attention)*: two or four cards; MTP drafter of depth 3, step graphs, prefix cache, Pixtral image input (PNG / JPEG), up to 1M tokens of context (fewer slots, or some experts in host RAM). Preset: `models/presets/nemochonk-nano-95b-a7b.env` (four cards: `XEN_TP=4`).
 
 > *Note on Weights & Licenses:* Checkpoints and drafters are licensed separately by their respective upstream creators. Refer to [docs/models.md](docs/models.md) for downloading instructions.
@@ -470,6 +473,7 @@ curl -s http://localhost:8000/v1/chat/completions \
 | :--- | :--- |
 | 📖 [Model Setup Guide](docs/models.md) | Checkpoint layouts, directory structures, and downloading steps |
 | 🧠 [Muse-Glimmer-1.5-30B](docs/muse-glimmer.md) | GPTQ int4 recipe, vision + DFlash 2 setup, and measured benchmarks |
+| 💎 [Gemma 4](docs/gemma4.md) | Checkpoints and drafters, limits, measured speed and accuracy |
 | 🧪 [CPU Kernels](docs/cpu-kernels.md) | Host references for the Muse-Glimmer attention / W4A16 kernels and the other kernel families |
 | ⚙️ [Server Environment & Flags](docs/server-env.md) | Complete reference of environment variables, CLI flags, and tuning parameters |
 | 🧭 [Web Console Guide](docs/console.md) | Build, start / stop / restart, access from the network, API keys, every screen |
@@ -491,7 +495,7 @@ curl -s http://localhost:8000/v1/chat/completions \
 xenithium-repo/
 ├── include/xenithium/       # Public C++ headers
 ├── src/
-│   ├── arch/                # Architecture definitions (qwen35, qwen38, flint, llama, nemochonk)
+│   ├── arch/                # Architecture definitions (qwen35, qwen38, flint, llama, nemochonk, gemma4)
 │   ├── kernels/             # SYCL & ESIMD kernels (gemm, attention, moe, comm, drafter)
 │   ├── model/               # Model weights loaders, safetensors, placement
 │   ├── rt/                  # Level Zero hardware runtime & multi-GPU TP fabric

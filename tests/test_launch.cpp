@@ -1099,7 +1099,8 @@ void test_app(const std::string &root) {
   mkdir(models.c_str(), 0755);
   for (const auto &[name, type] : std::vector<std::pair<std::string, std::string>>{
            {"moe-a", "qwen4_exp"}, {"dense-b", "qwen3_5"}, {"other-c", "gemma3"}, {"moe-a-mtp", "qwen4_exp"},
-           {"moe-a-dflash2", "DFlash2DraftModel"}, {"dense-b-dspine", "DFlashDraftModel"}, {"dense-b-dspine2", "DSpineDraftModel"}}) {
+           {"moe-a-dflash2", "DFlash2DraftModel"}, {"dense-b-dspine", "DFlashDraftModel"}, {"dense-b-dspine2", "DSpineDraftModel"},
+           {"other-c-assistant", "Gemma4AssistantForCausalLM"}}) {
     mkdir((models + "/" + name).c_str(), 0755);
     write(models + "/" + name + "/config.json", "{\"model_type\": \"" + type + "\"}");
   }
@@ -1122,8 +1123,8 @@ void test_app(const std::string &root) {
     else if (m.arch == "nemochonk") ++nemo;
     else if (m.arch.empty()) ++none;
   }
-  expect(q38 == 1 && q35 == 1 && none == 1 && nemo == 1 && drafters == 1 && dflashes == 3,
-         "model scan: arch from the registry over config.json and params.json, MTP and DFlash drafters told apart");
+  expect(q38 == 1 && q35 == 1 && none == 2 && nemo == 1 && drafters == 1 && dflashes == 3,
+         "model scan: arch from the registry over config.json and params.json, MTP and DFlash drafters told apart; another arch's own drafter is not a DFlash one");
   const ModelInfo nemo_p = probe_model(models + "/nemo-p");
   expect(nemo_p.has_config && nemo_p.error.empty() && nemo_p.layers == 3 && nemo_p.hidden == 128 && nemo_p.experts == 8 &&
              nemo_p.moe_inter == 64 && nemo_p.moe_layers == 3 && nemo_p.max_positions == 131072,

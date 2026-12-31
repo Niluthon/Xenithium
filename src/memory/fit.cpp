@@ -110,7 +110,7 @@ bool fit_pool(const Demand &d, double card_gib, Plan &p) {
     // a pool of a set size names the largest that fits here; the slots and the max context that fit are the fix
     const std::string fix = kv.sizing == PoolSizing::fixed
                                 ? std::format("XEN_KV_POOL_TOKENS={} holds at most {} tokens here (auto takes what fits)", kv.asked_tokens, have * kv.page_tokens)
-                            : kv.sizing == PoolSizing::per_slot ? std::string("share the KV pool: XEN_KV_POOL_TOKENS auto")
+                            : kv.sizing == PoolSizing::per_slot && kv.can_share ? std::string("share the KV pool: XEN_KV_POOL_TOKENS auto")
                                                                 : std::string();
     p.findings.push_back(kv_exceeds_card(what, need_gib, free_gib, fix));
     return false;

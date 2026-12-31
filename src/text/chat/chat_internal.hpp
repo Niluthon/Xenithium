@@ -49,6 +49,7 @@ struct Message {
   const Value *reasoning = nullptr;
   std::vector<ToolCall> calls;
   const Value *tool_call_id = nullptr;  // a tool message's tool_call_id, as sent
+  bool plain = false;  // the content was sent as one string, not as parts
 
   // What the template's render_content prints: the parts with no separator.
   std::string content() const {
@@ -230,5 +231,8 @@ std::unique_ptr<text::OutputParser> make_qwen3_parser(bool thinking, bool tools,
 std::unique_ptr<text::OutputParser> make_muse_parser(bool thinking, bool tools, const Value *schemas);
 // The GLM-4.7 reasoning + tool-call parsers (flint). suppress: tool_choice "none".
 std::unique_ptr<text::OutputParser> make_glm47_parser(bool thinking, bool tools, const Value *schemas, bool suppress = false);
+
+// Gemma 4: thought channels and <|tool_call>call:NAME{...} calls. suppress: tool_choice "none".
+std::unique_ptr<text::OutputParser> make_gemma4_parser(bool tools, const Value *schemas, bool suppress = false);
 
 }  // namespace xenithium:text:chat:detail
