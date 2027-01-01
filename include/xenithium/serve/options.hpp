@@ -224,6 +224,7 @@ struct Options {
   std::string queue_policy = "fifo";
   double queue_aging_s = 10, queue_timeout_s = 0;
   int idle_timeout_s = 300;
+  int auto_unload_s = 0;  // > 0: the server runs as a supervisor and kills its model child after this many idle seconds
   int sse_keepalive_ms = 5000;
   std::string cors_origin = "*";
   double log_interval_s = 10;

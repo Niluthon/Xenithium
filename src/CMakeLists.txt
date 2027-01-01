@@ -77,6 +77,11 @@ add_library(xenithium_serve STATIC core/engine.cpp core/sampler.cpp core/stub_en
 xenithium_host(xenithium_serve)
 target_link_libraries(xenithium_serve PUBLIC xenithium_text Threads::Threads)
 
+# Host-only supervisor for XEN_AUTO_UNLOAD_S.
+add_library(xenithium_supervise STATIC supervise/supervisor.cpp)
+xenithium_host(xenithium_supervise)
+target_link_libraries(xenithium_supervise PUBLIC xenithium_serve)
+
 add_library(xenithium_eval STATIC eval/logprobs.cpp eval/reference.cpp)
 xenithium_host(xenithium_eval)
 target_link_libraries(xenithium_eval PUBLIC xenithium_util)
