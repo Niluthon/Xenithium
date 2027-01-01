@@ -12,6 +12,7 @@ constexpr std::string_view kMaxQueueWords[] = {"auto"};
 constexpr Choice kQueuePolicyChoices[] = {{"fifo", "fifo (arrival order)"}, {"sjf", "sjf (smallest max_tokens)"}};
 constexpr Choice kQueueTimeoutNames[] = {{"0", "forever"}};
 constexpr Choice kIdleTimeoutNames[] = {{"0", "never"}};
+constexpr Choice kAutoUnloadNames[] = {{"0", "off"}};
 constexpr Choice kSseKeepaliveNames[] = {{"0", "off"}};
 
 constexpr Setting kEntries[] = {
@@ -45,6 +46,15 @@ constexpr Setting kEntries[] = {
          "Note: a request itself must arrive within 30 s plus a second per 16 KiB of it (HTTP 408 otherwise); its body may be "
          "64 MiB, 16 MiB on a server without image or video input (HTTP 413). The server keeps "
          "as many connections as its descriptor limit allows less 64, one address other than this machine at most half of them."},
+    {.key = "XEN_AUTO_UNLOAD_S", .flag = "--auto-unload-s", .label = "Auto-unload after idle", .group = Group::queue, .kind = Kind::integer, .bounds = {.lo = 0},
+     .names = kAutoUnloadNames, .bind = bind<&serve::Options::auto_unload_s>(), .unit = "s", .value_hint = "S", .stub_reads = true,
+     .brief = "Seconds without a request before the model process is stopped to free VRAM and let the GPUs idle. The server "
+         "keeps listening and restarts the model on the next request.\n"
+         "\n"
+         "`0`  off\n"
+         "\n"
+         "Note: when enabled, a supervisor process owns the listening port and runs the model in a child process. Requests "
+         "arriving while the model reloads wait until it is ready, or are dropped if the client disconnects."},
     {.key = "XEN_SSE_KEEPALIVE_MS", .flag = "--sse-keepalive-ms", .label = "SSE keep-alive", .group = Group::queue, .kind = Kind::integer, .bounds = {.lo = 0},
      .names = kSseKeepaliveNames, .bind = bind<&serve::Options::sse_keepalive_ms>(), .unit = "ms", .value_hint = "MS", .stub_reads = true,
      .brief = "Milliseconds a streaming response (chat, completions, responses) may stay silent before the server sends an SSE "

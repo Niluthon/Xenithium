@@ -10,7 +10,7 @@ add_custom_target(xenithium-build-rev
   BYPRODUCTS ${XENITHIUM_BUILD_REV_CPP}
   COMMENT "Reading the build's git revision"
   VERBATIM)
-xenithium_tool(xenithium-server SOURCES server/main.cpp server/options.cpp ${XENITHIUM_BUILD_REV_CPP} LIBS xenithium_gpu_engine)
+xenithium_tool(xenithium-server SOURCES server/main.cpp server/options.cpp ${XENITHIUM_BUILD_REV_CPP} LIBS xenithium_gpu_engine xenithium_supervise)
 add_dependencies(xenithium-server xenithium-build-rev)
 
 # Compiles a client's grammar in a process the server can stop (server/grammar_checker.hpp); the server runs it from

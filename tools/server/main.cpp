@@ -35,6 +35,7 @@
 #include "xenithium/model/weights_id.hpp"
 #include "xenithium/serve/backend.hpp"
 #include "xenithium/server/server.hpp"
+#include "xenithium/supervise/supervisor.hpp"
 #include "xenithium/text/chat.hpp"
 #include "xenithium/text/tokenizer.hpp"
 #include "xenithium/text/xgrammar_constraint.hpp"
@@ -258,6 +259,30 @@ int server_main(int argc, char **argv) {
       std::fprintf(stderr, "%s\n", e.what());
       return 2;
     }
+  }
+
+  // With auto-unload enabled, this process supervises the listening port and runs the model in a child process.
+  if (o.auto_unload_s > 0 && !xenithium::supervise::is_child()) {
+    xenithium::supervise::Config scfg;
+    scfg.host = o.host;
+    scfg.port = o.port;
+    scfg.auto_unload_s = o.auto_unload_s;
+    scfg.child_args = std::vector<std::string>(argv + 1, argv + argc);
+    scfg.served_name = o.served_name;
+    scfg.admin_token = o.admin_token;
+    scfg.loopback_admin = o.loopback_admin;
+    scfg.cors_origin = o.cors_origin;
+    xenithium::supervise::Supervisor supervisor(std::move(scfg));
+    std::string serr;
+    if (!supervisor.listen(serr)) {
+      std::fprintf(stderr, "server: %s\n", serr.c_str());
+      return 1;
+    }
+    std::fprintf(stderr, "server: supervisor on http://%s:%d (model %s; the model child is stopped after %d idle s)\n", o.host.c_str(), o.port, o.served_name.c_str(),
+                 o.auto_unload_s);
+    supervisor.run();
+    std::fprintf(stderr, "server: supervisor stopped\n");
+    return 0;
   }
 
   text::Tokenizer tok;

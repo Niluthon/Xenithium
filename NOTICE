@@ -21,6 +21,14 @@ implementation https://github.com/liranringel/ddtree (MIT licensed). No code fro
 with Xenithium; should any ever be incorporated, this file must additionally carry its copyright notice and
 license text as the MIT license requires.
 
+llama.cpp — the two-process router layout of the auto-unload server (src/supervise/, tools/server/main.cpp).
+The layout — a parent that owns the listening port and runs the model in child processes over loopback, spawned on
+demand — and the observation that a live process keeps the GPU out of its idle power state are the work of the
+llama.cpp authors (MIT licensed), https://github.com/ggml-org/llama.cpp, discussed at
+https://github.com/ggml-org/llama.cpp/issues/36453. Xenithium's idle behaviour is process exit rather than
+in-process unload, and its supervisor opens no GPU device fds; neither is part of that design. No code from that
+repository is distributed with Xenithium; the implementation here is Xenithium's own.
+
 OpenCAST — the activation steering of `--steering` (src/model/ocast.cpp, src/kernels/residual/hc_steer*).
 The `.ocast` format, the steering's arithmetic and the rules of its routes, profiles and thinking budgets are the work
 of Code000 and follow the RadianceOpenCast plugin, https://github.com/Code000-211/RadianceOpenCast (Apache License 2.0);
