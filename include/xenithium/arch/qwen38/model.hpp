@@ -46,6 +46,7 @@
 #include "xenithium/arch/qwen38/flag_seq.hpp"
 #include "xenithium/arch/qwen38/head.hpp"
 #include "xenithium/arch/qwen38/moe.hpp"
+#include "xenithium/arch/qwen38/pf_merge.hpp"
 #include "xenithium/model/ocast.hpp"
 #include "xenithium/model/route_counts.hpp"
 #include "xenithium/model/vision.hpp"
@@ -813,6 +814,17 @@ class Model {
   // OTHER slots may run; nothing else may (no other prefill, no step on this slot). prefill_abort()
   // drops a pending call (the slot's state is then undefined: begin_sequence before reuse).
   void prefill_begin(const int32_t *tokens, int n, int32_t next_after = -1);
+  // One call for several slots (core::StepModel::prefill_begin_many; pf_merge.hpp): each slot's rows, state and first token
+  // as its own prefill_begin leaves them. Only where the rows run by owner (four cards, or two with prefill_owner_rows_tp2)
+  // and without the MTP layer, whose prompt pass reads one sequence. After the call member i's row of the head is row i.
+  struct PrefillSeg {
+    int slot = 0;
+    std::span<const int32_t> tokens;
+  };
+  [[nodiscard]] int prefill_merge_rows() const;  // a shared call's most rows; 0: this load's calls take one sequence
+  [[nodiscard]] int prefill_merge_max() const;   // its most sequences
+  [[nodiscard]] bool prefill_mergeable(int slot, std::span<const int32_t> tokens) const;
+  void prefill_begin(std::span<const PrefillSeg> segs);
   bool prefill_advance(int layers);
   bool prefill_pending() const { return pf_run_ != nullptr; }
   void prefill_abort();
@@ -1111,7 +1123,9 @@ class Model {
   void dec_feature(int c, int rows, int feature);  // a drafter feature (dflash_feature) into the step's features
   void dec_final_mix(int rows);                    // the final mixer; every card ends with every row
   struct PfRun;  // a prefill call between its parts (prefill.cpp)
-  void pf_start(const int32_t *tokens, int m, int row_base, const std::function<void(int, int)> &on_rows, int32_t next_after);
+  void pf_start(const int32_t *tokens, int m, int row_base, const std::function<void(int, int)> &on_rows, int32_t next_after,
+                std::span<const pf_merge::Member> members = {});
+  void pf_finish_members();   // pf_finish of a call for several sequences
   void pf_layers(int count);  // the next `count` layers of the pending call
   // Prompt-call graphs (prefill.cpp): the next `count` layers from a recorded graph when the call has one (recorded
   // here on the call's kPfGraphRecordAt-th run), else pf_layers. A recorded graph serves every call with the same key:
@@ -1161,6 +1175,8 @@ class Model {
   bool pf_reads_every_row() const;               // the call's end reads every row (logprobs, on_rows, the MTP pass), not the last slice
   void pf_lane_mixers(int layer, PfMixer which); // per lane: its pending sum, the mixer on each card's own rows, the output shared
   void pf_lane_attention(int lane, int layer);   // GDN or QSA over the lane's rows; its sum stays pending
+  void pf_members_attention(int layer);           // pf_lane_attention of a call for several sequences
+  void pf_members_ple(int layer);                 // pf_owner_ple of one
   void pf_lanes_moe(int lane0, int count, int layer);  // one MoE call over `count` lanes' rows; each lane's sum stays pending
   // The lane's pending sum, each card's own rows (false: none pending). into null: its two launches a card
   // (pair_split_finish); else into[c] = card c's sum for the next mixer's first launch to wait for and make itself.
@@ -1177,8 +1193,12 @@ class Model {
   void pf_gdn_owner_init();
   void pf_ready_peer_targets();  // the prefill's peer copy targets mapped on the other cards (two or four cards)
   // each card's own rows of the lane to the other cards; written: per card the event of its last kernel that writes them
-  // (empty = the copies follow everything on the card's queue so far)
-  void pf_lane_share(int lane, std::span<const PfShared> sets, std::span<const sycl::event> written = {}, int tail = 0);
+  // (empty = the copies follow everything on the card's queue so far). A wait passes on its own number only, so a card's
+  // next write to a line must come after every other card read this one: between two shares of a lane stands a module sum,
+  // for which each card sends its part after it has waited here. ple: the n-gram block's share has no sum behind it (the
+  // attention mixer shares the lane next), so it goes over the selection's lines (Pf::sel); pf_lane_wait(PfReader::ple)
+  // reads those.
+  void pf_lane_share(int lane, std::span<const PfShared> sets, std::span<const sycl::event> written = {}, int tail = 0, bool ple = false);
   // What reads a lane's shared rows (the profile's split of their waits); qsa_select = the top-512 selection's rows.
   enum class PfReader { gdn, qsa, qsa_select, moe, ple, state, kCount };
   void pf_lane_wait(int lane, PfReader reader);  // each card waits for the other owners' rows of the lane's last share
@@ -1433,6 +1453,11 @@ class Model {
       return {P + delta, P + delta, P + delta};
     }
     void keep(int64_t P, const Thw &v) { thw[static_cast<size_t>(P % kernels::kQsaCompress)] = v; }
+    // the state after a call of `rows` text rows (at least kQsaCompress of them) from position P0
+    void advance_text(int64_t P0, int rows) {
+      end = P0 + rows;
+      for (int64_t P = end - kernels::kQsaCompress; P < end; ++P) keep(P, {P + delta, P + delta, P + delta});
+    }
   };
   // The snapshot store (host buffers allocated on first use and kept), a device staging buffer per card, the fork's
   // page pairs per card.

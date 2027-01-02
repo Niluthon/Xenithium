@@ -277,6 +277,11 @@ void test_needs() {
          "needs: qwen38 alone reads the long prompts' parts");
   expect(!unused_on("qwen38", "XEN_PREFILL_LONG_PARTS", {{"XEN_PREFILL_LONG_PARTS", "on"}, {"XEN_PREFILL_PART_MS", "0"}}).empty(),
          "needs: long prompts in parts only while calls run in parts");
+  expect(unused_on("qwen38", "XEN_PREFILL_MERGE", {{"XEN_Q38_TP", "4"}}).empty() &&
+             unused_on("qwen38", "XEN_PREFILL_MERGE", {{"XEN_Q38_TP", "2"}, {"XEN_PREFILL_OWNER_ROWS", "1"}}).empty() &&
+             !unused_on("qwen38", "XEN_PREFILL_MERGE", {{"XEN_Q38_TP", "2"}}).empty() &&
+             !unused_on("qwen38", "XEN_PREFILL_MERGE", {{"XEN_Q38_TP", "4"}, {"XEN_MTP", "self"}}).empty(),
+         "needs: qwen38 shares a prompt call where rows run by owner, without the MTP drafter");
   expect(unused_on("qwen38", "XEN_KV", {{"XEN_STUB", "1"}}) == "not used by the stub engine", "needs: the stub engine reads a few settings only");
   expect(unused_on("", "XEN_HOT", {}).empty(), "needs: the open profile reads every setting");
   const st::Values launched = st::launch_values({{"XEN_QUEUE_POLICY", "fifo"}, {"XEN_QUEUE_AGING", "99"}}, xenithium::model::arch_settings("qwen35"));

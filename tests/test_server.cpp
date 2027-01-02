@@ -10951,6 +10951,76 @@ void test_controls_paused_drafts() {
          "controls: drafting off reaches a request paused in host memory (" + std::to_string(e.stats().spec_draft_tokens - drafted) + " drafts verified after it)");
 }
 
+// A change taken between the parts of a shared prompt call, beside a long prompt whose calls are whole chunks in parts (long)
+// or the stall budget's: every reply stays the request's own. lost: a member is cancelled in the same turn and a wait between
+// the cards expires in the rest of the call.
+void test_controls_shared_call() {
+  constexpr int kLong = 5;  // request 5: a prompt of several calls; 2 to 4 share one
+  const auto prompt = [](int id) { return id == kLong ? prompt_of(70, 700) : prompt_of(30 + id, 40 + 20 * id); };
+  core::SamplingParams p;
+  p.temperature = 0, p.ignore_eos = true, p.max_tokens = 40;
+  std::map<int, std::vector<int32_t>> alone;
+  for (int id = 2; id <= kLong; ++id) {
+    FakeModel fm(1, 2048, 256, kVocab);
+    core::BatchConfig bc;
+    bc.log_interval_s = 0;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    e.submit(1, prompt(id), p);
+    c.wait(1, 30);
+    e.stop();
+    alone[id] = c.toks[1];
+  }
+  for (const bool long_parts : {false, true})
+    for (const bool lost : {false, true}) {
+      const std::string who = std::string("controls: between the parts of a shared prompt call") + (long_parts ? ", long prompts in parts" : "") + (lost ? ", a wait expires in it" : "") + ": ";
+      FakeModel fm(6, 2048, 256, kVocab);
+      fm.pool_pages = 1024;
+      fm.depth = 3;
+      fm.split_layers = 64;
+      fm.merge_max = 8;
+      fm.long_parts = long_parts;
+      fm.fault_rushed = lost;
+      core::BatchConfig bc;
+      bc.log_interval_s = 0;
+      bc.prefill_merge = 8;
+      bc.prefill_part_ms = 1e-6;  // every call beside decoding in parts of one layer
+      core::BatchEngine e(fm, bc);
+      Collect c;
+      e.start(&c);
+      core::SamplingParams beside = p;
+      beside.max_tokens = 1500;
+      e.submit(1, prompt_of(0, 6), beside);
+      fm.step_hold.arm();
+      bool held = fm.step_hold.wait_held(std::chrono::seconds(10));
+      for (int id = 2; id <= kLong; ++id) e.submit(static_cast<uint64_t>(id), prompt(id), p);
+      fm.part_hold.arm();
+      fm.step_hold.release();
+      held = held && fm.part_hold.wait_held(std::chrono::seconds(10));
+      core::ControlValues v = e.controls()->start;
+      v.drafting = false, v.prefill_stall_ms = 5;
+      e.control(v);
+      if (lost) e.cancel(3);
+      fm.part_hold.release();
+      {
+        std::unique_lock<std::mutex> lk(c.mu);
+        c.cv.wait_for(lk, std::chrono::seconds(30), [&] { return c.fin.count(2) && c.fin.count(4) && c.fin.count(kLong) && (lost || c.fin.count(3)); });
+      }
+      const core::Stats st = e.stats();
+      const bool taken = e.controls()->applied_revision == 1;
+      e.cancel(1);
+      e.stop();
+      bool same = true;
+      for (int id = 2; id <= kLong; ++id)
+        if (!(lost && id == 3)) same = same && c.toks[static_cast<uint64_t>(id)] == alone[id];
+      // (the long prompt may already stand on the slot the cancelled request left: it then starts again with the two that stayed)
+      const bool again = lost ? st.wire_recomputed == 2 || st.wire_recomputed == 3 : st.wire_recomputed == 0;
+      expect(held && taken && fm.merge_rushed == (lost ? 1 : 0) && again, who + "the change and the cancel came inside the call (" + std::to_string(st.wire_recomputed) + " computed again)");
+      expect(same && fm.errors == 0, who + "every reply is the request's own (" + std::to_string(fm.errors) + " slot misuses)");
+    }
+}
+
 // GET and POST /xenithium/v1/control: admins only, unknown while the setting is off; a change is whole or refused with the key
 // and the reason.
 void test_controls_route(const std::string &tokdir) {
@@ -11687,6 +11757,7 @@ int main() {
   test_long_prompt_parts();
   test_controls_engine();
   test_controls_paused_drafts();
+  test_controls_shared_call();
   test_prefill_inputs();
   test_warm_up();
   test_constraint(dir);

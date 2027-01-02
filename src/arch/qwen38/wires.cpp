@@ -85,7 +85,8 @@ std::string Model::wires_lines(const std::vector<WireWords::Hit> &hits) {
       return l;
     };
     s += (s.empty() ? "" : "; ") + std::string(sel ? "selection" : "lane") + " lines " + std::to_string(lane) + " on card " + std::to_string(h.card) + ": sums" +
-         line(k::kPairSplitRecvWord) + ", shares" + line(k::kPairSplitOutWord) + ", last sent " + std::to_string(sel ? pf_seq_.last_select(lane) : pf_seq_.last_lane(lane));
+         line(k::kPairSplitRecvWord) + ", shares" + line(k::kPairSplitOutWord) + ", last sent " +
+         (sel ? std::to_string(pf_seq_.last_lists(lane)) + " and " + std::to_string(pf_seq_.last_select(lane)) : std::to_string(pf_seq_.last_lane(lane)));
   }
   return s;
 }
@@ -147,7 +148,8 @@ void Model::wires_check_prompt(bool end) {
                   .ms = since(R.wire_t0),
                   .limit_ms = limit_ms(cards_[0]->pf.pw.wait_cycles),
                   .detail = wires_lines(r.hits)};
-  r.seqs.push_back({R.slot, R.m, R.pos0});
+  if (R.members.empty()) r.seqs.push_back({R.slot, R.m, R.pos0});
+  for (const pf_merge::Member &mb : R.members) r.seqs.push_back({mb.slot, mb.rows, mb.pos});
   wires_count(r.hits);
   const bool bad = std::ranges::any_of(r.hits, [](const WireWords::Hit &h) { return (wires::kDrafter >> h.wire & 1) == 0; });
   const std::string what = wires::text(r);
@@ -160,7 +162,7 @@ void Model::wires_check_prompt(bool end) {
   }
   std::vector<int> slots;
   for (const auto &q : r.seqs) slots.push_back(q.slot);
-  prefill_abort();  // marks the slot
+  prefill_abort();  // marks the slots
   if (end) step_parity_ ^= 1;  // the head holds the call's indices already, as after a good call
   wires_reset(false, true);
   throw util::WireTimeoutError(what, std::move(slots), true);

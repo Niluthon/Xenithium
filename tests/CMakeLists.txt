@@ -32,6 +32,7 @@ xenithium_test(muse-cpu-kernels LIBS xenithium_pack)  # host CPU kernels: Muse p
 xenithium_test(adapter LIBS xenithium_model)  # a PEFT LoRA directory: refusals by name, the qwen35 placement on one and two cards
 xenithium_test(dense-layout LIBS xenithium_model)  # a dense plan's slices per card on a synthetic checkpoint: the equal split, span tables, the MLP's columns and their guard
 xenithium_test(qsa-host LIBS xenithium_pack)
+xenithium_test(pf-merge-host)  # qwen38: the plan of a prompt call for several sequences
 xenithium_test(pad-groups-host)  # the drafter's segment groups at the context limit
 xenithium_test(wires-host)  # qwen38: the error words of the waits between the cards, and the report of one that expired
 xenithium_test(flag-seq-host)  # qwen38: the numbers on the prompt path's flag lines, per line
