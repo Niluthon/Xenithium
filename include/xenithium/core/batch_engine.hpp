@@ -285,6 +285,11 @@ class StepModel {
     return true;
   }
   virtual void prefill_inputs_abort() {}
+  // That work may need memory it shares with the KV pool (the image encoder on lent pages). Asked before a prompt gets its
+  // slot: true = it has the memory and keeps it until this prompt's work is done (or needs none); false = sequences hold
+  // pages there (kv_blocks_inputs): parked ones leave for it, and while running ones do the prompt waits.
+  virtual bool prefill_inputs_room(const int32_t *tokens, int n) { (void)tokens, (void)n; return true; }
+  virtual bool kv_blocks_inputs(int slot) const { (void)slot; return false; }
   // One prefill call for several requests (EngineConfig::prefill_merge). A model whose call
   // can carry several sequences answers prefill_merge_max() > 1; prefill_mergeable(slot, tokens, n) = this slot's
   // call of n rows may share a call (it must be the call the slot would run alone: the model keeps a sequence's rows
@@ -410,6 +415,7 @@ class StepModel {
   // Work the model does while the engine has nothing to run (qwen38: KV lending's refills), at most `budget`
   // units per call (a few ms); returns the units done (0: none left). The engine calls it until 0 or a request arrives.
   virtual int idle_work(int budget) { (void)budget; return 0; }
+  virtual double idle_work_in_s() const { return -1; }  // an idle engine calls idle_work again after so long (< 0: when it is idle next)
   // The live expert exchange: why none runs (empty: one does), and holding it. Paused, no new round starts (one that
   // started is finished); the reads made meanwhile are not counted when it goes on. Called between steps.
   virtual std::string expert_exchange_missing() const { return "this model has no expert exchange"; }
@@ -1072,6 +1078,7 @@ class BatchEngine final : public Engine {
   // need not wait.
   bool inputs_wait(Req &r, double budget_ms);
   void inputs_part(double budget_ms);  // the next part of the pending work (budget_ms <= 0: the rest)
+  bool inputs_room(const std::vector<int32_t> &T);  // StepModel::prefill_inputs_room, parked sequences leaving for it
   void inputs_drop(uint64_t id);       // id leaves (cancel, preemption): the work pending for it is dropped
   void pf_group_read();
   bool pf_group_leave(uint64_t id);
